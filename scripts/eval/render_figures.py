@@ -9,7 +9,7 @@ import os
 import pathlib
 import sys
 import tempfile
-os.environ.setdefault('MPLCONFIGDIR',str(pathlib.Path(tempfile.gettempdir())/'hbfsim-eval-mpl'))
+os.environ.setdefault('MPLCONFIGDIR',str(pathlib.Path(tempfile.gettempdir())/'hbfsim-mpl'))
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt

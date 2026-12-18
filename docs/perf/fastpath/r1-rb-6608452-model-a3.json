@@ -1,0 +1,146 @@
+{
+ "schema": "hbfsim.fastpath.v1",
+ "tier": "model",
+ "round": "r1",
+ "package": "rb",
+ "commit": "6608452de2d5f64b28e2f4a47d66596c3f1d7aa9",
+ "base_commit": "e36f199",
+ "dirty": false,
+ "build": {
+  "dir": "<scratch>/build/rb/fast",
+  "flags": "CUDA ON; MQSim, timing futures, thermal, SASS lifter, UCIe OFF; CMAKE_BUILD_TYPE empty"
+ },
+ "bpftime_build": "<scratch>/build/int-w2/bpftime",
+ "env": {
+  "gpu": "RTX PRO 6000 Blackwell Server Edition",
+  "captured": "run",
+  "note": "compute apps taken after the lock in each cell directory (compute-apps.csv)"
+ },
+ "profile": {
+  "file": "configs/profiles/arch/a3.json",
+  "overrides": "read_latency_ns (top level and pool 0) per case"
+ },
+ "workload": {
+  "model": "Qwen3-30B",
+  "prompts": 1,
+  "input_len": 2,
+  "output_len": 2,
+  "registration": "experts of all 48 layers (w13, w2)",
+  "policy": "partial",
+  "request_accounting": false,
+  "warmup_requests": 1,
+  "fast_impl": "settle (HBFSIM_FAST_IMPL=settle)",
+  "driver": "adapters/vllm/run_timing.sh with the run_arch_smoke cell argv minus --request-accounting"
+ },
+ "cases": [
+  {
+   "name": "native",
+   "mode": "native",
+   "read_latency_ns": 0,
+   "repeats": 3,
+   "generation_s_median": 0.08852594299969496,
+   "generation_s_min": 0.08774261600046884,
+   "generation_s_max": 0.09021330499672331,
+   "generation_slowdown": 1.0,
+   "tokens_equal": true,
+   "critical_wait_ns_per_request": null,
+   "realized_wait_ns_per_request": null,
+   "wait_events_per_request": null,
+   "modeled_generation_s": 0.08852594299969496
+  },
+  {
+   "name": "zero_injected",
+   "mode": "zero_injected",
+   "read_latency_ns": 20000,
+   "repeats": 3,
+   "generation_s_median": 0.6392368809974869,
+   "generation_s_min": 0.6331677480047802,
+   "generation_s_max": 0.6404494889939087,
+   "generation_slowdown": 7.22089886124895,
+   "tokens_equal": true,
+   "critical_wait_ns_per_request": 9105408,
+   "realized_wait_ns_per_request": 0,
+   "wait_events_per_request": 192,
+   "modeled_generation_s": 0.09763135099969496
+  },
+  {
+   "name": "nominal",
+   "mode": "nominal (apply)",
+   "read_latency_ns": 20000,
+   "repeats": 3,
+   "generation_s_median": 0.6367805609988864,
+   "generation_s_min": 0.631859474000521,
+   "generation_s_max": 0.6420186940013082,
+   "generation_slowdown": 7.193151966775215,
+   "tokens_equal": true,
+   "critical_wait_ns_per_request": 9105408,
+   "realized_wait_ns_per_request": 9108640,
+   "wait_events_per_request": 192,
+   "modeled_generation_s": 0.09763135099969496,
+   "measured_added_ns": -2456319.99860052,
+   "expected_added_ns": 9105408
+  },
+  {
+   "name": "accumulate",
+   "mode": "accumulate",
+   "read_latency_ns": 20000,
+   "repeats": 1,
+   "generation_s_median": 0.6413249320030445,
+   "generation_s_min": 0.6413249320030445,
+   "generation_s_max": 0.6413249320030445,
+   "generation_slowdown": 7.24448574363398,
+   "tokens_equal": true,
+   "critical_wait_ns_per_request": 9105408,
+   "realized_wait_ns_per_request": 0,
+   "wait_events_per_request": 192,
+   "modeled_generation_s": 0.09763135099969496
+  },
+  {
+   "name": "nominal-L2ms",
+   "mode": "nominal (apply)",
+   "read_latency_ns": 2000000,
+   "repeats": 1,
+   "generation_s_median": 0.8157578270038357,
+   "generation_s_min": 0.8157578270038357,
+   "generation_s_max": 0.8157578270038357,
+   "generation_slowdown": 9.214901297426977,
+   "tokens_equal": true,
+   "critical_wait_ns_per_request": 768000000,
+   "realized_wait_ns_per_request": 768003040,
+   "wait_events_per_request": 192,
+   "modeled_generation_s": 0.856525942999695,
+   "measured_added_ns": 178511140.0022288,
+   "expected_added_ns": 768000000
+  },
+  {
+   "name": "zero-L2ms",
+   "mode": "zero_injected",
+   "read_latency_ns": 2000000,
+   "repeats": 1,
+   "generation_s_median": 0.6372466870016069,
+   "generation_s_min": 0.6372466870016069,
+   "generation_s_max": 0.6372466870016069,
+   "generation_slowdown": 7.198417383747075,
+   "tokens_equal": true,
+   "critical_wait_ns_per_request": 768000000,
+   "realized_wait_ns_per_request": 0,
+   "wait_events_per_request": 192,
+   "modeled_generation_s": 0.856525942999695
+  }
+ ],
+ "host_bound_evidence": {
+  "tool": "nsys --trace=cuda on one zero_injected cell at commit b9c8b31 (same settle path for these single-wave launches), analysed with the int3 nsys-ana script",
+  "generation_window_s": 0.6759,
+  "kernel_busy_in_window_s": 0.019297,
+  "gpu_idle_between_kernels_s": 0.652773,
+  "kernels_in_window": 1750,
+  "fused_moe_launches": 192,
+  "fused_moe_gpu_s": 0.011039
+ },
+ "verdict": {
+  "correctness_a": true,
+  "correctness_b": null,
+  "correctness_c": null,
+  "correctness_c_note": "nominal minus zero does not equal the modeled delay at this tier: the instrumented process is host-bound (GPU idle 96.6% of the generation window), so the GPU-side delay overlaps host time. The GPU did wait the modeled delay (realized_wait_ns equals critical_wait_ns). Modeled time = native generation + critical_wait_ns."
+ }
+}

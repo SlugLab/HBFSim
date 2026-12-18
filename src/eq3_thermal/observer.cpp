@@ -79,16 +79,18 @@ void ActivityObserver::consume(const ObservedEvent& e) {
   }
   if(e.phase==Phase::Start) {
     check(!active_.contains(e.operation_id),"operation already active");
-    check(std::none_of(journal_.begin(),journal_.end(),[&](const auto& x){return x.operation_id==e.operation_id&&x.phase==Phase::Start;}),"operation start already consumed");
-    check(std::none_of(terminals_.begin(),terminals_.end(),[&](const auto& x){return x.operation_id==e.operation_id;}),"start after terminal event");
-    active_.emplace(e.operation_id,e);
+    // Indexed lookups: the journal and terminal lists grow with every
+    // request, so scanning them made a long run quadratic.
+    check(!started_operations_.contains(e.operation_id),"operation start already consumed");
+    check(!terminal_operations_.contains(e.operation_id),"start after terminal event");
+    active_.emplace(e.operation_id,e);started_operations_.insert(e.operation_id);
   } else if(e.phase==Phase::End) {
     check(active_.erase(e.operation_id)==1,"end without active operation");
   } else if(terminal(e.phase)) {
-    check(std::none_of(terminals_.begin(),terminals_.end(),[&](const auto& x){return x.operation_id==e.operation_id;}),"duplicate terminal operation");
+    check(!terminal_operations_.contains(e.operation_id),"duplicate terminal operation");
     if(e.phase==Phase::Complete) check(!active_.contains(e.operation_id),"completion before activity end");
     else active_.erase(e.operation_id); // failure/cancel retains already integrated energy
-    terminals_.push_back(e);
+    terminals_.push_back(e);terminal_operations_.insert(e.operation_id);
   }
   journal_.push_back(e);
 }
@@ -142,11 +144,15 @@ void ActivityObserver::restore(const ObserverCheckpoint& s) {
   time_ns_=s.time_ns;next_energy_id_=s.next_energy_id;seen_=s.seen;active_=s.active;
   pending_=s.pending;journal_=s.journal;terminals_=s.terminals;energy_j_=s.energy_j;
   external_energy_j_=s.external_energy_j;
+  started_operations_.clear();terminal_operations_.clear();
+  for(const auto& e:journal_)if(e.phase==Phase::Start)started_operations_.insert(e.operation_id);
+  for(const auto& e:terminals_)terminal_operations_.insert(e.operation_id);
 }
 void ActivityObserver::reset() {
   if(auto* m=runtime_.model())m->reset();
   time_ns_=0;next_energy_id_=1;
   seen_.clear();active_.clear();pending_.clear();journal_.clear();terminals_.clear();
+  started_operations_.clear();terminal_operations_.clear();
   for(auto& [id,e]:energy_j_)e=0;
   external_energy_j_=0;
 }

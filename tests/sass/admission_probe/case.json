@@ -1,0 +1,33 @@
+{
+ "name": "admission_probe",
+ "kernel": "hbfsim_admission_probe",
+ "grid": [
+  256,
+  1,
+  1
+ ],
+ "block": [
+  256,
+  1,
+  1
+ ],
+ "shared_bytes": 0,
+ "parameters_source": "hand-written: out, in + 8 (the kernel loads at -8), n = 65536",
+ "parameters_hex": "0000000001000000080000000200000000000100",
+ "buffers": [
+  {
+   "name": "out",
+   "historical_base": "0x100000000",
+   "bytes": 131072,
+   "init": "zero"
+  },
+  {
+   "name": "in",
+   "historical_base": "0x200000000",
+   "bytes": 131080,
+   "init": {
+    "kind": "random_bytes"
+   }
+  }
+ ]
+}

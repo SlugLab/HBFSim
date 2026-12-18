@@ -1,0 +1,998 @@
+diff --git a/attach/nv_attach_impl/nv_attach_fatbin_record.cpp b/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
+index 0b434fa..1327f12 100644
+--- a/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
++++ b/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
+@@ -1,6 +1,7 @@
+ #include "nv_attach_fatbin_record.hpp"
+ #include "nvptx_opt_policy.hpp"
+ #include "nv_attach_module_load_provenance.hpp"
++#include "sass_recovered_binding.hpp"
+ #include "cuda.h"
+ #include "nvPTXCompiler.h"
+ #include "nv_attach_utils.hpp"
+@@ -454,6 +455,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
+ 					throw std::runtime_error(
+ 						"Module load provenance rejected");
+ 				}
++				hbfsim_sass::internal_load_scope internal_load;
+ 				load_result = cuModuleLoadDataEx(
+ 					&module, compiled_elf.data(),
+ 					std::size(options), options, option_values);
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+index 6afef9f..f2000e8 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -287,6 +287,27 @@ cudaError_t cuda_runtime_function__cudaMemcpyFromSymbol(
+ cudaError_t cuda_runtime_function__cudaMemcpyFromSymbolAsync(
+ 	void *dst, const void *symbol, size_t count, size_t offset,
+ 	cudaMemcpyKind kind, cudaStream_t stream = 0);
++CUresult cuda_driver_function__cuModuleLoadData(CUmodule *module,
++						const void *image);
++CUresult cuda_driver_function__cuModuleLoadDataEx(CUmodule *module,
++						  const void *image,
++						  unsigned int count,
++						  CUjit_option *options,
++						  void **values);
++CUresult cuda_driver_function__cuModuleLoadFatBinary(CUmodule *module,
++						     const void *image);
++CUresult cuda_driver_function__cuModuleGetFunction(CUfunction *function,
++						   CUmodule module,
++						   const char *name);
++CUresult cuda_driver_function__cuModuleUnload(CUmodule module);
++}
++
++// Present in agents that read HBFSIM_ENABLE_SASS_LIFTER and
++// HBFSIM_SASS_DISCOVERY_DIR themselves; scripts/run_with_bpftime.sh checks it.
++extern "C" __attribute__((visibility("default"))) int
++hbfsim_sass_recovered_binding_abi_v1()
++{
++	return 1;
+ }
+ 
+ nv_attach_impl::nv_attach_impl()
+@@ -566,6 +587,23 @@ nv_attach_impl::nv_attach_impl()
+ 	replace_hook_once("cuLaunchKernelEx_ptsz",
+ 			  (gpointer)&cuda_driver_function__cuLaunchKernelEx_ptsz,
+ 			  hook_state.orig_cu_launch_kernel_ex_ptsz);
++	if (sass_hooks_requested()) {
++		replace_hook_once("cuModuleLoadData",
++				  (gpointer)&cuda_driver_function__cuModuleLoadData,
++				  hook_state.orig_cu_module_load_data);
++		replace_hook_once("cuModuleLoadDataEx",
++				  (gpointer)&cuda_driver_function__cuModuleLoadDataEx,
++				  hook_state.orig_cu_module_load_data_ex);
++		replace_hook_once("cuModuleLoadFatBinary",
++				  (gpointer)&cuda_driver_function__cuModuleLoadFatBinary,
++				  hook_state.orig_cu_module_load_fat_binary);
++		replace_hook_once("cuModuleGetFunction",
++				  (gpointer)&cuda_driver_function__cuModuleGetFunction,
++				  hook_state.orig_cu_module_get_function);
++		replace_hook_once("cuModuleUnload",
++				  (gpointer)&cuda_driver_function__cuModuleUnload,
++				  hook_state.orig_cu_module_unload);
++	}
+ 	replace_hook_once(
+ 		"cuGraphAddKernelNode",
+ 		(gpointer)&cuda_driver_function__cuGraphAddKernelNode_v1,
+@@ -2590,5 +2628,283 @@ void nv_attach_impl::start_late_bootstrap_async()
+ 	}
+ }
+ 
+-} // namespace bpftime::attach
+ 
++bool nv_attach_impl::sass_hooks_requested()
++{
++	const char *dir = std::getenv("HBFSIM_SASS_DISCOVERY_DIR");
++	const char *sw = std::getenv("HBFSIM_ENABLE_SASS_LIFTER");
++	return (dir != nullptr && dir[0] != '\0') ||
++	       (sw != nullptr && std::strcmp(sw, "1") == 0);
++}
++
++void nv_attach_impl::sass_init_once()
++{
++	std::call_once(sass_once, [this]() {
++		const auto digest = [](const void *data, size_t size) {
++			return sha256(data, size);
++		};
++		if (const char *dir = std::getenv("HBFSIM_SASS_DISCOVERY_DIR");
++		    dir != nullptr && dir[0] == '/') {
++			sass_discovery = std::make_unique<hbfsim_sass::discovery>(
++				dir, digest);
++			SPDLOG_INFO("SASS discovery writes PTX-less module images to {}", dir);
++		} else if (dir != nullptr && dir[0] != '\0') {
++			SPDLOG_ERROR("HBFSIM_SASS_DISCOVERY_DIR must be absolute: {}", dir);
++		}
++		const char *sw = std::getenv("HBFSIM_ENABLE_SASS_LIFTER");
++		if (sw != nullptr && std::strcmp(sw, "1") == 0) {
++			const char *manifest =
++				std::getenv("HBFSIM_SASS_RECOVERED_MANIFEST");
++			if (manifest == nullptr || manifest[0] != '/') {
++				SPDLOG_ERROR(
++					"HBFSIM_ENABLE_SASS_LIFTER=1 needs HBFSIM_SASS_RECOVERED_MANIFEST (absolute path); no recovered kernel is bound");
++			} else {
++				std::ifstream in(manifest, std::ios::binary);
++				std::stringstream text;
++				text << in.rdbuf();
++				if (!in.good() && !in.eof()) {
++					SPDLOG_ERROR("cannot read {}", manifest);
++				} else {
++					sass_manifest_text = text.str();
++					sass_manifest_dir =
++						std::filesystem::path(manifest).parent_path();
++					sass_binding_enabled = true;
++					SPDLOG_INFO("SASS recovered binding enabled from {}",
++						    manifest);
++				}
++			}
++		}
++		sass_active.store(sass_discovery != nullptr || sass_binding_enabled,
++				  std::memory_order_release);
++	});
++}
++
++void nv_attach_impl::sass_log_binding(const std::string &line)
++{
++	if (sass_manifest_dir.empty())
++		return;
++	hbfsim_sass::append_line(sass_manifest_dir / "bindings.jsonl", line);
++}
++
++void nv_attach_impl::sass_note_module(CUmodule module, const void *image)
++{
++	if (module == nullptr || hbfsim_sass::internal_load_depth() > 0)
++		return;
++	sass_init_once();
++	if (!sass_active.load(std::memory_order_acquire))
++		return;
++	std::optional<std::string> sha;
++	if (sass_discovery) {
++		sha = sass_discovery->record_module(image);
++	} else {
++		const auto info = hbfsim_sass::inspect_image(image);
++		if (info.format != hbfsim_sass::image_format::unknown &&
++		    !info.has_ptx && info.bytes != 0)
++			sha = sha256(info.data, info.bytes);
++	}
++	if (!sha)
++		return;
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	sass_module_sha[module] = *sha;
++}
++
++void nv_attach_impl::sass_forget_module(CUmodule module)
++{
++	if (!sass_active.load(std::memory_order_acquire))
++		return;
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	sass_module_sha.erase(module);
++}
++
++void nv_attach_impl::sass_note_function(CUmodule module, const char *name,
++					CUfunction function)
++{
++	if (module == nullptr || name == nullptr || function == nullptr ||
++	    hbfsim_sass::internal_load_depth() > 0 ||
++	    !sass_active.load(std::memory_order_acquire))
++		return;
++	std::string sha;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		auto found = sass_module_sha.find(module);
++		if (found == sass_module_sha.end())
++			return;
++		sha = found->second;
++		sass_function_identity[function] = { name, sha };
++		if (sass_bindings.count(function) != 0)
++			return;
++	}
++	if (sass_discovery)
++		sass_discovery->record_function(name, sha);
++	if (!sass_binding_enabled)
++		return;
++	hbfsim_sass::variant v;
++	hbfsim_sass::lookup_status status = hbfsim_sass::lookup_status::invalid;
++	try {
++		status = hbfsim_sass::find_variant(
++			nlohmann::json::parse(sass_manifest_text), sass_manifest_dir,
++			name, sha, v);
++	} catch (const std::exception &error) {
++		SPDLOG_ERROR("recovered-variants manifest invalid: {}", error.what());
++	}
++	const auto status_name =
++		status == hbfsim_sass::lookup_status::found ? "found" :
++		status == hbfsim_sass::lookup_status::no_variant ? "no_variant" :
++		status == hbfsim_sass::lookup_status::not_admitted ? "not_admitted" :
++								      "invalid_manifest";
++	if (status != hbfsim_sass::lookup_status::found) {
++		if (status != hbfsim_sass::lookup_status::no_variant)
++			sass_log_binding(
++				std::string("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"not_bound\",\"kernel\":\"") +
++				hbfsim_sass::json_escape(name) + "\",\"image_sha256\":\"" + sha +
++				"\",\"reason\":\"" + status_name + "\"}");
++		return;
++	}
++	const int result = sass_bind(function, v);
++	sass_log_binding(
++		std::string("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"") +
++		(result == 0 ? "bound" : "bind_failed") + "\",\"kernel\":\"" +
++		hbfsim_sass::json_escape(name) + "\",\"image_sha256\":\"" + sha +
++		"\",\"recovered_ptx_sha256\":\"" + v.recovered_ptx_sha256 +
++		"\",\"source\":\"sass_recovered\",\"result\":" + std::to_string(result) + "}");
++}
++
++// Loads the recovered PTX through the same path as native PTX (HBF pass,
++// compile, provenance-scoped load), then publishes the exact original ->
++// recovered alias through bind_ptx_variant and the launch gate.
++int nv_attach_impl::sass_bind(CUfunction original, const hbfsim_sass::variant &v)
++{
++	std::ifstream in(v.recovered_ptx, std::ios::binary);
++	if (!in)
++		return -10;
++	std::string text((std::istreambuf_iterator<char>(in)), {});
++	if (sha256(text.data(), text.size()) != v.recovered_ptx_sha256)
++		return -11;
++	std::vector<std::pair<std::size_t, std::size_t>> layout;
++	for (size_t index = 0;; ++index) {
++		size_t offset = 0, size = 0;
++		const auto rc = cuFuncGetParamInfo(original, index, &offset, &size);
++		if (rc == CUDA_ERROR_INVALID_VALUE)
++			break;
++		if (rc != CUDA_SUCCESS || index > 4096)
++			return -12;
++		layout.emplace_back(offset, size);
++	}
++	{
++		hbfsim_sass::internal_load_scope internal_load;
++		try {
++			auto record = std::make_unique<fatbin_record>();
++			record->original_ptx[v.recovered_ptx_sha256 + ".ptx"] = text;
++			record->module_pool = module_pool;
++			record->ptx_pool = ptx_pool;
++			record->try_loading_ptxs(*this);
++			std::size_t found = 0;
++			for (std::size_t i = 0; i < record->ptxs.size() &&
++						i < record->original_ptx_sha256_by_module.size();
++			     ++i) {
++				CUfunction patched = nullptr;
++				if (cuModuleGetFunction(&patched, record->ptxs[i]->module_ptr,
++							v.kernel.c_str()) == CUDA_SUCCESS &&
++				    patched != nullptr) {
++					record_patched_kernel_variant(
++						record->original_ptx_sha256_by_module[i],
++						v.kernel, patched);
++					++found;
++				}
++			}
++			fatbin_records.emplace_back(std::move(record));
++			if (found == 0)
++				return -13;
++		} catch (const std::exception &error) {
++			SPDLOG_ERROR("recovered kernel {} failed to load: {}", v.kernel,
++				     error.what());
++			return -14;
++		}
++	}
++	const int result =
++		bind_ptx_variant(original, text.data(), text.size(), v.kernel.c_str());
++	if (result != 0)
++		return result;
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	sass_bindings[original] = sass_binding{ v, std::move(layout) };
++	return 0;
++}
++
++bool nv_attach_impl::sass_bound(CUfunction original)
++{
++	if (!sass_active.load(std::memory_order_acquire))
++		return false;
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	return sass_bindings.count(original) != 0;
++}
++
++void nv_attach_impl::sass_note_unmodeled_launch(CUfunction function)
++{
++	if (!sass_active.load(std::memory_order_acquire) || !sass_discovery)
++		return;
++	std::pair<std::string, std::string> identity;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		auto found = sass_function_identity.find(function);
++		if (found == sass_function_identity.end() ||
++		    sass_bindings.count(function) != 0)
++			return;
++		identity = found->second;
++	}
++	sass_discovery->record_unmodeled_launch(identity.first, identity.second);
++}
++
++bool nv_attach_impl::sass_prepare_launch(CUfunction original,
++					 const unsigned grid[3],
++					 const unsigned block[3],
++					 unsigned shared_bytes,
++					 void **&kernel_params, void **&extra,
++					 std::vector<unsigned char> &packed,
++					 std::vector<void *> &params,
++					 bool &replaced)
++{
++	replaced = false;
++	if (!sass_active.load(std::memory_order_acquire))
++		return true;
++	const sass_binding *binding = nullptr;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		auto found = sass_bindings.find(original);
++		if (found == sass_bindings.end())
++			return true;
++		binding = &found->second; // entries are never erased
++	}
++	if (kernel_params != nullptr) {
++		packed = hbfsim_sass::pack_parameters(kernel_params, binding->layout);
++	} else if (extra != nullptr) {
++		const void *buffer = nullptr;
++		std::size_t size = 0;
++		for (void **cursor = extra; *cursor != CU_LAUNCH_PARAM_END; cursor += 2) {
++			if (*cursor == CU_LAUNCH_PARAM_BUFFER_POINTER)
++				buffer = cursor[1];
++			else if (*cursor == CU_LAUNCH_PARAM_BUFFER_SIZE)
++				size = *static_cast<std::size_t *>(cursor[1]);
++		}
++		if (buffer == nullptr)
++			return false;
++		packed.assign(static_cast<const unsigned char *>(buffer),
++			      static_cast<const unsigned char *>(buffer) + size);
++	} else {
++		return false;
++	}
++	if (!hbfsim_sass::in_domain(binding->v, grid, block, shared_bytes, packed)) {
++		sass_log_binding(
++			std::string("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"refused_outside_domain\",\"kernel\":\"") +
++			hbfsim_sass::json_escape(binding->v.kernel) + "\",\"image_sha256\":\"" +
++			binding->v.image_sha256 + "\"}");
++		return false;
++	}
++	if (!hbfsim_sass::recovered_parameters(packed, binding->v, params))
++		return false;
++	kernel_params = params.data();
++	extra = nullptr;
++	replaced = true;
++	return true;
++}
++
++} // namespace bpftime::attach
+diff --git a/attach/nv_attach_impl/nv_attach_impl.hpp b/attach/nv_attach_impl/nv_attach_impl.hpp
+index f2883a0..cf75b68 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.hpp
++++ b/attach/nv_attach_impl/nv_attach_impl.hpp
+@@ -25,6 +25,7 @@
+ #include <sys/syscall.h>
+ #include <sys/wait.h>
+ #include "nv_attach_fatbin_record.hpp"
++#include "sass_recovered_binding.hpp"
+ #include <tuple>
+ #include <variant>
+ #include <vector>
+@@ -149,6 +150,12 @@ struct nv_attach_hook_state {
+ 	std::atomic<void *> orig_cu_graph_kernel_node_set_params_v2{ nullptr };
+ 	std::atomic<void *> orig_cuda_memcpy_from_symbol{ nullptr };
+ 	std::atomic<void *> orig_cuda_memcpy_from_symbol_async{ nullptr };
++	// SASS discovery and recovered binding (sass_recovered_binding.hpp).
++	std::atomic<void *> orig_cu_module_load_data{ nullptr };
++	std::atomic<void *> orig_cu_module_load_data_ex{ nullptr };
++	std::atomic<void *> orig_cu_module_load_fat_binary{ nullptr };
++	std::atomic<void *> orig_cu_module_get_function{ nullptr };
++	std::atomic<void *> orig_cu_module_unload{ nullptr };
+ 
+ 	// Whether Frida replace hooks have been installed in this process.
+ 	std::atomic<bool> replacements_installed{ false };
+@@ -219,6 +226,25 @@ class nv_attach_impl final : public base_attach_impl {
+ 	void record_patched_launch(cudaStream_t stream);
+ 	void record_original_cufunction_name(CUfunction function,
+ 					     const std::string &kernel_name);
++	// SASS discovery (HBFSIM_SASS_DISCOVERY_DIR) and binding of admitted
++	// recovered kernels (HBFSIM_ENABLE_SASS_LIFTER=1 with
++	// HBFSIM_SASS_RECOVERED_MANIFEST); see sass_recovered_binding.hpp.
++	static bool sass_hooks_requested();
++	void sass_note_module(CUmodule module, const void *image);
++	void sass_forget_module(CUmodule module);
++	void sass_note_function(CUmodule module, const char *name,
++				CUfunction function);
++	// Unmodeled launch of a discovered kernel: recorded once.
++	void sass_note_unmodeled_launch(CUfunction function);
++	// Parameters for the recovered kernel bound to original. Returns false
++	// when the launch must be refused (outside the admitted domain); sets
++	// replaced when kernel_params/extra were rewritten.
++	bool sass_prepare_launch(CUfunction original, const unsigned grid[3],
++				 const unsigned block[3], unsigned shared_bytes,
++				 void **&kernel_params, void **&extra,
++				 std::vector<unsigned char> &packed,
++				 std::vector<void *> &params, bool &replaced);
++	bool sass_bound(CUfunction original);
+ 	std::optional<std::string>
+ 	find_original_kernel_name(CUfunction function) const;
+ 			// Late attach support: attempt to discover already-loaded CUDA fatbins and
+@@ -288,6 +314,24 @@ class nv_attach_impl final : public base_attach_impl {
+ 	void *original_cuda_memcpy_from_symbol_async = nullptr;
+ 
+ 	    private:
++		void sass_init_once();
++		int sass_bind(CUfunction original, const hbfsim_sass::variant &v);
++		void sass_log_binding(const std::string &line);
++		std::once_flag sass_once;
++		std::mutex sass_mutex;
++		std::atomic<bool> sass_active{ false };
++		bool sass_binding_enabled = false;
++		std::unique_ptr<hbfsim_sass::discovery> sass_discovery;
++		std::filesystem::path sass_manifest_dir;
++		std::string sass_manifest_text;
++		std::map<CUmodule, std::string> sass_module_sha;
++		std::map<CUfunction, std::pair<std::string, std::string>>
++			sass_function_identity;
++		struct sass_binding {
++			hbfsim_sass::variant v;
++			std::vector<std::pair<std::size_t, std::size_t>> layout;
++		};
++		std::map<CUfunction, sass_binding> sass_bindings;
+ 		void record_patched_launch_event(CUstream stream);
+ 		void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
+ 		void clear_patched_state_for_next_session();
+diff --git a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+index 689dda7..ba2304e 100644
+--- a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+@@ -1298,6 +1298,7 @@ static CUresult cu_launch_kernel_common(
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+ 		if (no_alias_action == strict_launch_action::original) {
++			impl->sass_note_unmodeled_launch(original_func);
+ 			const CUresult result =
+ 				original(func, grid_dim_x, grid_dim_y, grid_dim_z,
+ 					 block_dim_x, block_dim_y, block_dim_z,
+@@ -1320,6 +1321,22 @@ static CUresult cu_launch_kernel_common(
+ 					  CUDA_ERROR_NOT_SUPPORTED);
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
++		std::vector<unsigned char> sass_packed;
++		std::vector<void *> sass_params;
++		bool sass_replaced = false;
++		{
++			const unsigned grid[3] = { grid_dim_x, grid_dim_y, grid_dim_z };
++			const unsigned block[3] = { block_dim_x, block_dim_y, block_dim_z };
++			if (!impl->sass_prepare_launch(original_func, grid, block,
++						       shared_mem_bytes, kernel_params,
++						       extra, sass_packed, sass_params,
++						       sass_replaced)) {
++				strict_bridge_log("cuLaunchKernel", 2, false, original_func,
++						  nullptr, nullptr, "REJECTED",
++						  CUDA_ERROR_NOT_SUPPORTED);
++				return CUDA_ERROR_NOT_SUPPORTED;
++			}
++		}
+ 		func = *patched;
+ 		impl->record_patched_launch(
+ 			reinterpret_cast<cudaStream_t>(stream));
+@@ -1357,11 +1374,25 @@ static CUresult cu_launch_kernel_common(
+ 		if (gate_decision == 0)
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		if (gate_decision > 1) {
++			std::vector<unsigned char> sass_packed;
++			std::vector<void *> sass_params;
++			bool sass_replaced = false;
++			const unsigned grid[3] = { grid_dim_x, grid_dim_y, grid_dim_z };
++			const unsigned block[3] = { block_dim_x, block_dim_y, block_dim_z };
++			if (!impl->sass_prepare_launch(func, grid, block, shared_mem_bytes,
++						       kernel_params, extra, sass_packed,
++						       sass_params, sass_replaced))
++				return CUDA_ERROR_NOT_SUPPORTED;
+ 			func = *patched;
+ 			impl->record_patched_launch(
+ 				reinterpret_cast<cudaStream_t>(stream));
++			return original(func, grid_dim_x, grid_dim_y, grid_dim_z,
++					block_dim_x, block_dim_y, block_dim_z,
++					shared_mem_bytes, stream, kernel_params, extra);
+ 		}
++		impl->sass_note_unmodeled_launch(func);
+ 	} else {
++		impl->sass_note_unmodeled_launch(func);
+ 		auto kernel_name = cuda_graph_maybe_get_kernel_name_from_cufunction(
+ 			*impl, func);
+ 		if (kernel_name) {
+@@ -1378,6 +1409,83 @@ static CUresult cu_launch_kernel_common(
+ 			kernel_params, extra);
+ }
+ 
++// SASS discovery and recovered binding: the module hooks are installed only
++// when HBFSIM_SASS_DISCOVERY_DIR or HBFSIM_ENABLE_SASS_LIFTER=1 is set.
++extern "C" CUresult cuda_driver_function__cuModuleLoadData(CUmodule *module,
++							   const void *image)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<CUresult (*)(CUmodule *, const void *)>(
++		state->orig_cu_module_load_data.load(std::memory_order_acquire));
++	if (original == nullptr)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const CUresult result = original(module, image);
++	if (result == CUDA_SUCCESS && module != nullptr)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_module(*module, image);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuModuleLoadDataEx(
++	CUmodule *module, const void *image, unsigned int count,
++	CUjit_option *options, void **values)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<CUresult (*)(
++		CUmodule *, const void *, unsigned int, CUjit_option *, void **)>(
++		state->orig_cu_module_load_data_ex.load(std::memory_order_acquire));
++	if (original == nullptr)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const CUresult result = original(module, image, count, options, values);
++	if (result == CUDA_SUCCESS && module != nullptr)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_module(*module, image);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuModuleLoadFatBinary(CUmodule *module,
++								const void *image)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<CUresult (*)(CUmodule *, const void *)>(
++		state->orig_cu_module_load_fat_binary.load(std::memory_order_acquire));
++	if (original == nullptr)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const CUresult result = original(module, image);
++	if (result == CUDA_SUCCESS && module != nullptr)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_module(*module, image);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuModuleGetFunction(CUfunction *function,
++							      CUmodule module,
++							      const char *name)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<CUresult (*)(CUfunction *, CUmodule, const char *)>(
++		state->orig_cu_module_get_function.load(std::memory_order_acquire));
++	if (original == nullptr)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const CUresult result = original(function, module, name);
++	if (result == CUDA_SUCCESS && function != nullptr)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_function(module, name, *function);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuModuleUnload(CUmodule module)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<CUresult (*)(CUmodule)>(
++		state->orig_cu_module_unload.load(std::memory_order_acquire));
++	if (original == nullptr)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++		impl->sass_forget_module(module);
++	return original(module);
++}
++
+ extern "C" CUresult cuda_driver_function__cuLaunchKernel(
+ 	CUfunction func, unsigned int gridDimX, unsigned int gridDimY,
+ 	unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
+diff --git a/attach/nv_attach_impl/sass_recovered_binding.hpp b/attach/nv_attach_impl/sass_recovered_binding.hpp
+new file mode 100644
+index 0000000..8263ce5
+--- /dev/null
++++ b/attach/nv_attach_impl/sass_recovered_binding.hpp
+@@ -0,0 +1,398 @@
++// SPDX-License-Identifier: MIT
++// HBFSim: discovery of module images without PTX and binding of recovered
++// (SASS -> PTX) kernels. Header-only so the logic can be tested on the CPU
++// with a fake driver (tests/integration/test_sass_workflow.py).
++//
++// Discovery (HBFSIM_SASS_DISCOVERY_DIR=<dir>): a module image loaded through
++// cuModuleLoadData/Ex/FatBinary that carries no PTX is saved once as
++// <dir>/<sha256>.bin, and discovery.jsonl gets one line per image, per
++// (kernel, image) looked up, and per (kernel, image) launched without a
++// recovered binding.
++//
++// Binding (HBFSIM_ENABLE_SASS_LIFTER=1, HBFSIM_SASS_RECOVERED_MANIFEST=<file>):
++// recovered-variants.json (tools/sass_runtime) names, per recovered kernel,
++// the kernel symbol, the SHA-256 of the image it came from, the recovered
++// PTX file and an admission result. Only variants whose admission status is
++// "passed" and that carry a parameter byte map and a launch domain are bound.
++#pragma once
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace hbfsim_sass
++{
++
++using sha256_fn = std::function<std::string(const void *, std::size_t)>;
++
++enum class image_format { unknown, elf, fatbin, ptx_text };
++
++struct image_info {
++	image_format format = image_format::unknown;
++	const unsigned char *data = nullptr;
++	std::size_t bytes = 0;
++	bool has_ptx = false;
++};
++
++inline const char *format_name(image_format format)
++{
++	switch (format) {
++	case image_format::elf:
++		return "elf";
++	case image_format::fatbin:
++		return "fatbin";
++	case image_format::ptx_text:
++		return "ptx";
++	default:
++		return "unknown";
++	}
++}
++
++template <typename T> inline T read_le(const unsigned char *p)
++{
++	T value;
++	std::memcpy(&value, p, sizeof(T));
++	return value;
++}
++
++// Size and kind of an image handed to cuModuleLoadData*. The driver API does
++// not pass a size: an ELF ends at the furthest of its section headers and
++// section contents, a fatbin at header_size + payload size. A
++// __fatBinC_Wrapper_t (magic 0x466243b1) points at the fatbin.
++inline image_info inspect_image(const void *image)
++{
++	const auto *p = static_cast<const unsigned char *>(image);
++	image_info info;
++	if (p == nullptr)
++		return info;
++	if (read_le<std::uint32_t>(p) == 0x466243b1u) {
++		const void *inner = read_le<const void *>(p + 8);
++		return inspect_image(inner);
++	}
++	if (p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F') {
++		if (p[4] != 2)
++			return info; // only 64-bit cubins
++		const auto shoff = read_le<std::uint64_t>(p + 0x28);
++		const auto shentsize = read_le<std::uint16_t>(p + 0x3a);
++		const auto shnum = read_le<std::uint16_t>(p + 0x3c);
++		const auto phoff = read_le<std::uint64_t>(p + 0x20);
++		const auto phentsize = read_le<std::uint16_t>(p + 0x36);
++		const auto phnum = read_le<std::uint16_t>(p + 0x38);
++		std::size_t end = 0x40;
++		end = std::max<std::size_t>(end, shoff + std::size_t(shentsize) * shnum);
++		end = std::max<std::size_t>(end, phoff + std::size_t(phentsize) * phnum);
++		for (std::uint16_t i = 0; i < shnum && shentsize >= 0x40; ++i) {
++			const unsigned char *sh = p + shoff + std::size_t(i) * shentsize;
++			const auto type = read_le<std::uint32_t>(sh + 0x4);
++			const auto off = read_le<std::uint64_t>(sh + 0x18);
++			const auto size = read_le<std::uint64_t>(sh + 0x20);
++			if (type != 8 /* SHT_NOBITS */)
++				end = std::max<std::size_t>(end, off + size);
++		}
++		info.format = image_format::elf;
++		info.data = p;
++		info.bytes = end;
++		return info;
++	}
++	if (read_le<std::uint32_t>(p) == 0xBA55ED50u) {
++		const auto header = read_le<std::uint16_t>(p + 6);
++		const auto payload = read_le<std::uint64_t>(p + 8);
++		info.format = image_format::fatbin;
++		info.data = p;
++		info.bytes = header + payload;
++		for (std::size_t at = header; at + 16 <= info.bytes;) {
++			const unsigned char *entry = p + at;
++			const auto kind = read_le<std::uint16_t>(entry);
++			const auto entry_header = read_le<std::uint32_t>(entry + 4);
++			const auto entry_size = read_le<std::uint64_t>(entry + 8);
++			if (entry_header == 0)
++				break;
++			if (kind == 1)
++				info.has_ptx = true;
++			at += entry_header + entry_size;
++		}
++		return info;
++	}
++	// PTX text starts with a directive, a comment or white space.
++	const unsigned char c = p[0];
++	if (c == '.' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
++		info.format = image_format::ptx_text;
++		info.data = p;
++		info.bytes = std::strlen(reinterpret_cast<const char *>(p));
++		info.has_ptx = true;
++	}
++	return info;
++}
++
++inline std::string json_escape(const std::string &text)
++{
++	std::string out;
++	for (unsigned char c : text) {
++		if (c == '"' || c == '\\') {
++			out += '\\';
++			out += static_cast<char>(c);
++		} else if (c < 0x20) {
++			char buf[8];
++			std::snprintf(buf, sizeof(buf), "\\u%04x", c);
++			out += buf;
++		} else {
++			out += static_cast<char>(c);
++		}
++	}
++	return out;
++}
++
++// Appends one line with a single write(2) on an O_APPEND descriptor.
++inline bool append_line(const std::filesystem::path &path, const std::string &line)
++{
++	const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++	if (fd < 0)
++		return false;
++	const std::string text = line + "\n";
++	const bool ok = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
++	::close(fd);
++	return ok;
++}
++
++// Loads made by the agent itself (patched and recovered modules) are not
++// application images and are never recorded.
++inline int &internal_load_depth()
++{
++	static thread_local int depth = 0;
++	return depth;
++}
++
++struct internal_load_scope {
++	internal_load_scope() { ++internal_load_depth(); }
++	~internal_load_scope() { --internal_load_depth(); }
++	internal_load_scope(const internal_load_scope &) = delete;
++	internal_load_scope &operator=(const internal_load_scope &) = delete;
++};
++
++class discovery {
++    public:
++	discovery(std::filesystem::path dir, sha256_fn sha256)
++		: dir_(std::move(dir)), sha256_(std::move(sha256))
++	{
++	}
++
++	const std::filesystem::path &dir() const { return dir_; }
++
++	// SHA-256 of a PTX-less image, saved once; nullopt for PTX or unknown images.
++	std::optional<std::string> record_module(const void *image)
++	{
++		const auto info = inspect_image(image);
++		if (info.format == image_format::unknown || info.has_ptx || info.bytes == 0)
++			return std::nullopt;
++		const auto sha = sha256_(info.data, info.bytes);
++		std::lock_guard<std::mutex> guard(mutex_);
++		if (!saved_.insert(sha).second)
++			return sha;
++		std::error_code ec;
++		std::filesystem::create_directories(dir_, ec);
++		const auto target = dir_ / (sha + ".bin");
++		if (!std::filesystem::exists(target, ec)) {
++			const auto tmp = dir_ / (sha + ".bin.tmp." + std::to_string(::getpid()));
++			{
++				std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++				out.write(reinterpret_cast<const char *>(info.data),
++					  static_cast<std::streamsize>(info.bytes));
++			}
++			std::filesystem::rename(tmp, target, ec);
++		}
++		append_line(dir_ / "discovery.jsonl",
++			    std::string("{\"schema\":\"hbfsim.sass_discovery.v1\",\"event\":\"module\",") +
++				    "\"image_sha256\":\"" + sha + "\",\"path\":\"" +
++				    json_escape(target.string()) + "\",\"bytes\":" +
++				    std::to_string(info.bytes) + ",\"format\":\"" +
++				    format_name(info.format) + "\"}");
++		return sha;
++	}
++
++	bool record_function(const std::string &kernel, const std::string &sha)
++	{
++		return once("function", kernel, sha);
++	}
++
++	bool record_unmodeled_launch(const std::string &kernel, const std::string &sha)
++	{
++		return once("unmodeled_launch", kernel, sha);
++	}
++
++    private:
++	bool once(const char *event, const std::string &kernel, const std::string &sha)
++	{
++		std::lock_guard<std::mutex> guard(mutex_);
++		if (!logged_.insert({ event, kernel + "\n" + sha }).second)
++			return false;
++		return append_line(dir_ / "discovery.jsonl",
++				   std::string("{\"schema\":\"hbfsim.sass_discovery.v1\",\"event\":\"") +
++					   event + "\",\"kernel\":\"" + json_escape(kernel) +
++					   "\",\"image_sha256\":\"" + sha + "\"}");
++	}
++
++	std::filesystem::path dir_;
++	sha256_fn sha256_;
++	std::mutex mutex_;
++	std::set<std::string> saved_;
++	std::set<std::pair<std::string, std::string>> logged_;
++};
++
++struct byte_range {
++	std::size_t source_offset = 0;
++	std::size_t bytes = 0;
++};
++
++struct launch_domain {
++	unsigned grid[3]{};
++	unsigned block[3]{};
++	unsigned shared_bytes = 0;
++	std::vector<unsigned char> parameters; // pointer slots zeroed
++	std::vector<std::size_t> pointer_offsets;
++};
++
++struct variant {
++	std::string kernel;
++	std::string image_sha256;
++	std::string recovered_ptx_sha256;
++	std::filesystem::path recovered_ptx;
++	std::vector<byte_range> byte_map;
++	std::vector<launch_domain> domains;
++};
++
++enum class lookup_status { found, no_variant, not_admitted, invalid };
++
++inline std::vector<unsigned char> from_hex(const std::string &hex)
++{
++	std::vector<unsigned char> out;
++	auto nibble = [](char c) -> int {
++		if (c >= '0' && c <= '9')
++			return c - '0';
++		if (c >= 'a' && c <= 'f')
++			return c - 'a' + 10;
++		return -1;
++	};
++	for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
++		const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
++		if (hi < 0 || lo < 0)
++			return {};
++		out.push_back(static_cast<unsigned char>(hi * 16 + lo));
++	}
++	return out;
++}
++
++// Json is nlohmann::json (a template parameter keeps this header free of the
++// include path of the json library).
++template <typename Json>
++inline lookup_status find_variant(const Json &manifest, const std::filesystem::path &base,
++				  const std::string &kernel, const std::string &image_sha256,
++				  variant &out)
++{
++	if (!manifest.is_object() ||
++	    manifest.value("schema", "") != "hbfsim.sass_recovered_variants.v1" ||
++	    !manifest.contains("variants") || !manifest["variants"].is_array())
++		return lookup_status::invalid;
++	bool seen = false;
++	for (const auto &row : manifest["variants"]) {
++		if (!row.is_object() || row.value("kernel", "") != kernel ||
++		    row.value("source_image_sha256", "") != image_sha256)
++			continue;
++		seen = true;
++		if (!row.contains("admission") || !row["admission"].is_object() ||
++		    row["admission"].value("status", "") != "passed")
++			continue;
++		const auto &admission = row["admission"];
++		if (!admission.contains("parameter_byte_map") ||
++		    !admission["parameter_byte_map"].is_array() ||
++		    !admission.contains("domains") || !admission["domains"].is_array() ||
++		    admission["domains"].empty())
++			return lookup_status::invalid;
++		variant v;
++		v.kernel = kernel;
++		v.image_sha256 = image_sha256;
++		v.recovered_ptx_sha256 = row.value("recovered_ptx_sha256", "");
++		v.recovered_ptx = base / row.value("recovered_ptx", "");
++		for (const auto &m : admission["parameter_byte_map"])
++			v.byte_map.push_back({ m.value("source_offset", std::size_t(0)),
++					       m.value("bytes", std::size_t(0)) });
++		for (const auto &d : admission["domains"]) {
++			launch_domain domain;
++			for (int i = 0; i < 3; ++i) {
++				domain.grid[i] = d["grid"][i].template get<unsigned>();
++				domain.block[i] = d["block"][i].template get<unsigned>();
++			}
++			domain.shared_bytes = d.value("shared_bytes", 0u);
++			domain.parameters = from_hex(d.value("parameters_hex", ""));
++			for (const auto &o : d["pointer_offsets"])
++				domain.pointer_offsets.push_back(o.template get<std::size_t>());
++			v.domains.push_back(std::move(domain));
++		}
++		if (v.recovered_ptx_sha256.size() != 64 || v.byte_map.empty())
++			return lookup_status::invalid;
++		out = std::move(v);
++		return lookup_status::found;
++	}
++	return seen ? lookup_status::not_admitted : lookup_status::no_variant;
++}
++
++// The packed parameter block of a launch, from cuLaunchKernel's kernelParams
++// (one pointer per parameter) and the original kernel's (offset, size) list.
++inline std::vector<unsigned char>
++pack_parameters(void **kernel_params,
++		const std::vector<std::pair<std::size_t, std::size_t>> &layout)
++{
++	std::size_t end = 0;
++	for (const auto &[offset, size] : layout)
++		end = std::max(end, offset + size);
++	std::vector<unsigned char> packed(end, 0);
++	for (std::size_t i = 0; i < layout.size(); ++i)
++		std::memcpy(packed.data() + layout[i].first, kernel_params[i], layout[i].second);
++	return packed;
++}
++
++// True when the launch lies in one of the domains the variant was admitted for.
++inline bool in_domain(const variant &v, const unsigned grid[3], const unsigned block[3],
++		      unsigned shared_bytes, const std::vector<unsigned char> &packed)
++{
++	for (const auto &d : v.domains) {
++		if (std::memcmp(d.grid, grid, sizeof(d.grid)) != 0 ||
++		    std::memcmp(d.block, block, sizeof(d.block)) != 0 ||
++		    d.shared_bytes != shared_bytes || d.parameters.size() != packed.size())
++			continue;
++		std::vector<unsigned char> masked = packed;
++		for (auto offset : d.pointer_offsets)
++			if (offset + 8 <= masked.size())
++				std::memset(masked.data() + offset, 0, 8);
++		if (masked == d.parameters)
++			return true;
++	}
++	return false;
++}
++
++// kernelParams for the recovered kernel: pointers into the packed block.
++inline bool recovered_parameters(std::vector<unsigned char> &packed, const variant &v,
++				 std::vector<void *> &out)
++{
++	out.clear();
++	for (const auto &range : v.byte_map) {
++		if (range.source_offset + range.bytes > packed.size())
++			return false;
++		out.push_back(packed.data() + range.source_offset);
++	}
++	return true;
++}
++
++} // namespace hbfsim_sass
+diff --git a/runtime/agent/agent.version b/runtime/agent/agent.version
+index b9ade9d..75a197e 100644
+--- a/runtime/agent/agent.version
++++ b/runtime/agent/agent.version
+@@ -7,6 +7,6 @@ libcudart.so.12 {
+ libcudart.so.13 {
+ } libcudart.so.12;
+ BPFTIME_AGENT_1.0 {
+-    global: injected_with_frida; bpftime_hooked_main; bpftime_agent_main; bpftime_agent_control; bpftime_nv_bind_ptx_variant; bpftime_nv_strict_bridge_capabilities_v1; bpftime_nv_strict_direct_cu_launch_kernel_v1; syscall_callback; _bpftime__setup_syscall_trace_callback;
++    global: injected_with_frida; bpftime_hooked_main; bpftime_agent_main; bpftime_agent_control; bpftime_nv_bind_ptx_variant; bpftime_nv_strict_bridge_capabilities_v1; bpftime_nv_strict_direct_cu_launch_kernel_v1; hbfsim_sass_recovered_binding_abi_v1; syscall_callback; _bpftime__setup_syscall_trace_callback;
+     local: *;
+ } libcudart.so.13;

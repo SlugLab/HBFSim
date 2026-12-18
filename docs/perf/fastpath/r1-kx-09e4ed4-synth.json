@@ -1,0 +1,2097 @@
+{
+ "schema": "hbfsim.fastpath.v1",
+ "tier": "synthetic",
+ "package": "kx",
+ "round": "r1",
+ "commit": "09e4ed47d27441b26fef8ad1102b904dd120dbf5",
+ "dirty": false,
+ "note": "before the loop-free tail (pkg/s0 + pkg/rc merged on integration/main)",
+ "build": {
+  "dir": "<scratch>/build/kx/base",
+  "cmake_flags": {
+   "CMAKE_BUILD_TYPE": "Release",
+   "CMAKE_CUDA_ARCHITECTURES": "120",
+   "HBFSIM_ENABLE_CUDA": "ON",
+   "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+   "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+   "HBFSIM_ENABLE_MQSIM": "OFF",
+   "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+   "HBFSIM_ENABLE_THERMAL": "OFF",
+   "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+   "HBFSIM_ENABLE_UCIE": "OFF"
+  },
+  "build_type": "Release"
+ },
+ "bpftime_build": null,
+ "env": {
+  "gpu": "RTX PRO 6000",
+  "compute_apps_before": []
+ },
+ "profile": "synthetic single channel and one a3-parameter pool (see raw.cases[].model)",
+ "command": "flock <lock> <build>/tests/gpu/wait_stats_live_test --cases all --json <file>",
+ "cases": [
+  {
+   "name": "legacy",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": null,
+   "median_ms": 8.18796,
+   "zero_injected_ms": 0.154983,
+   "expected_added_ns": 8000000,
+   "measured_added_ns": 8000000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T1",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.01328,
+   "median_ms": 8.17408,
+   "zero_injected_ms": 0.157024,
+   "expected_added_ns": 8000000,
+   "measured_added_ns": 8000000,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T1r",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": null,
+   "median_ms": 8.17024,
+   "zero_injected_ms": null,
+   "expected_added_ns": 16000000,
+   "measured_added_ns": 16000000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T2",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.01408,
+   "median_ms": 0.498976,
+   "zero_injected_ms": 0.27136,
+   "expected_added_ns": 320000,
+   "measured_added_ns": 320000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T2b",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.0224,
+   "median_ms": 0.811904,
+   "zero_injected_ms": 0.702368,
+   "expected_added_ns": 320000,
+   "measured_added_ns": 320000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T2-a3",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.013952,
+   "median_ms": 9.49853,
+   "zero_injected_ms": 9.5329,
+   "expected_added_ns": 320000,
+   "measured_added_ns": 9326965,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T2b-a3",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.022368,
+   "median_ms": 61.7076,
+   "zero_injected_ms": 61.0526,
+   "expected_added_ns": 320000,
+   "measured_added_ns": 61501610,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T3",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.051008,
+   "median_ms": 65.2436,
+   "zero_injected_ms": 1.15264,
+   "expected_added_ns": 64000000,
+   "measured_added_ns": 8000000,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T3b",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.06128,
+   "median_ms": 2.2848,
+   "zero_injected_ms": 2.11334,
+   "expected_added_ns": 880000,
+   "measured_added_ns": 80000,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T3c",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.030496,
+   "median_ms": 1.32662,
+   "zero_injected_ms": 1.08512,
+   "expected_added_ns": 640000,
+   "measured_added_ns": 320000,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T4",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.011168,
+   "median_ms": 4.21318,
+   "zero_injected_ms": 0.16544,
+   "expected_added_ns": 4194304,
+   "measured_added_ns": 4045696,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T5a",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 0.010368,
+   "median_ms": 8.16944,
+   "zero_injected_ms": 0.156864,
+   "expected_added_ns": 8000000,
+   "measured_added_ns": 8000000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T5b",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 15.7737,
+   "median_ms": 17.0102,
+   "zero_injected_ms": 16.0234,
+   "expected_added_ns": 1000000,
+   "measured_added_ns": 2000000,
+   "pass": false,
+   "contended": false
+  },
+  {
+   "name": "T6",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": null,
+   "median_ms": 8.18103,
+   "zero_injected_ms": null,
+   "expected_added_ns": 8000000,
+   "measured_added_ns": 16000000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T7n1",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 1.98656,
+   "median_ms": 2.03475,
+   "zero_injected_ms": null,
+   "expected_added_ns": null,
+   "measured_added_ns": 200000,
+   "pass": null,
+   "contended": false
+  },
+  {
+   "name": "T7n8",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 1.98813,
+   "median_ms": 2.02323,
+   "zero_injected_ms": null,
+   "expected_added_ns": null,
+   "measured_added_ns": 200000,
+   "pass": null,
+   "contended": false
+  },
+  {
+   "name": "T7n32",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": 1.99434,
+   "median_ms": 2.24358,
+   "zero_injected_ms": null,
+   "expected_added_ns": null,
+   "measured_added_ns": 200000,
+   "pass": null,
+   "contended": false
+  },
+  {
+   "name": "T8",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": null,
+   "median_ms": 1.02565,
+   "zero_injected_ms": null,
+   "expected_added_ns": 70000000,
+   "measured_added_ns": 70000000,
+   "pass": true,
+   "contended": false
+  },
+  {
+   "name": "T9",
+   "mode": "native,nominal,zero_injected",
+   "launches": 1,
+   "native_ms": null,
+   "median_ms": null,
+   "zero_injected_ms": 0.2704,
+   "expected_added_ns": null,
+   "measured_added_ns": 320000,
+   "pass": true,
+   "contended": false
+  }
+ ],
+ "verdict": {
+  "correctness_a": null,
+  "correctness_b": false,
+  "correctness_c": null,
+  "red": [
+   "T1",
+   "T2-a3",
+   "T2b-a3",
+   "T3",
+   "T3b",
+   "T3c",
+   "T4",
+   "T5b"
+  ]
+ },
+ "raw": {
+  "schema": "hbfsim.wait_synth.v1",
+  "exposed_source": "critical_wait_ns",
+  "seconds": 17.2606,
+  "red": [
+   "T1",
+   "T2-a3",
+   "T2b-a3",
+   "T3",
+   "T3b",
+   "T3c",
+   "T4",
+   "T5b"
+  ],
+  "with_unavailable_checks": [
+   "T1",
+   "T1r",
+   "T2",
+   "T2b",
+   "T2-a3",
+   "T2b-a3",
+   "T3",
+   "T3b",
+   "T3c",
+   "T4",
+   "T5a",
+   "T5b",
+   "T6",
+   "T8",
+   "T9"
+  ],
+  "status": "FAIL",
+  "cases": [
+   {
+    "id": "legacy",
+    "kernel": "original wait_stats_live kernel: 8 x 256 threads, k 16, then 1024 x 256 threads, k 128 zero-injected",
+    "model": "single channel: read 500000 ns, transfer 5 ns per 4 KiB request, nominal",
+    "truth_ns": 8000000,
+    "exposed_ns": 8000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "as in the original test",
+    "native_ms": null,
+    "nominal_ms": 8.18796,
+    "zero_injected_ms": 0.154983,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "nominal wait_events == W*k",
+      "rule": "exact",
+      "available": true,
+      "measured": 1024,
+      "lo": 1024,
+      "hi": 1024,
+      "pass": true
+     },
+     {
+      "name": "nominal critical within 5% of k*d",
+      "rule": "+-5%",
+      "available": true,
+      "measured": 8000000,
+      "lo": 7600000,
+      "hi": 8400000,
+      "pass": true
+     },
+     {
+      "name": "nominal charged within 5% of k*d*W",
+      "rule": "+-5%",
+      "available": true,
+      "measured": 512000000,
+      "lo": 486400000,
+      "hi": 537600000,
+      "pass": true
+     },
+     {
+      "name": "nominal realized in (charge/2, 2*charge)",
+      "rule": "(charged/2, 2 x charged)",
+      "available": true,
+      "measured": 511423136,
+      "lo": 256000001,
+      "hi": 1023999999,
+      "pass": true
+     },
+     {
+      "name": "nominal kernel >= k*d",
+      "rule": ">= k*d",
+      "available": true,
+      "measured": 8187957,
+      "lo": 8000000,
+      "hi": 1e+18,
+      "pass": true
+     },
+     {
+      "name": "critical summed over two launches",
+      "rule": "+-5%",
+      "available": true,
+      "measured": 16000000,
+      "lo": 15200000,
+      "hi": 16800000,
+      "pass": true
+     },
+     {
+      "name": "zero_injected realized",
+      "rule": "exact",
+      "available": true,
+      "measured": 0,
+      "lo": 0,
+      "hi": 0,
+      "pass": true
+     },
+     {
+      "name": "zero_injected wait_events == W*k",
+      "rule": "exact",
+      "available": true,
+      "measured": 1024,
+      "lo": 1024,
+      "hi": 1024,
+      "pass": true
+     },
+     {
+      "name": "zero_injected charged within 5% of k*d*W",
+      "rule": "+-5%",
+      "available": true,
+      "measured": 512000000,
+      "lo": 486400000,
+      "hi": 537600000,
+      "pass": true
+     },
+     {
+      "name": "zero_injected wall < 10% of nominal",
+      "rule": "< 0.10 x nominal",
+      "available": true,
+      "measured": 154983,
+      "lo": 0,
+      "hi": 818796,
+      "pass": true
+     },
+     {
+      "name": "large zero_injected run: every access counted",
+      "rule": "exact",
+      "available": true,
+      "measured": 1048576,
+      "lo": 1048576,
+      "hi": 1048576,
+      "pass": true
+     },
+     {
+      "name": "large run > 1,000,000 accesses",
+      "rule": "> 1,000,000",
+      "available": true,
+      "measured": 1048576,
+      "lo": 1000001,
+      "hi": 1e+18,
+      "pass": true
+     },
+     {
+      "name": "large run realized",
+      "rule": "exact",
+      "available": true,
+      "measured": 0,
+      "lo": 0,
+      "hi": 0,
+      "pass": true
+     }
+    ],
+    "unavailable": [],
+    "info": {}
+   },
+   {
+    "id": "T1",
+    "kernel": "8 x 256 threads, 0 B dynamic shared, k 16, 564 blocks resident, 1 group(s)",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 8000000,
+    "exposed_ns": 8000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exact",
+    "native_ms": 0.01328,
+    "nominal_ms": 8.17408,
+    "zero_injected_ms": 0.157024,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 1024,
+      "lo": 1024,
+      "hi": 1024,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 512000000,
+      "lo": 512000000,
+      "hi": 512000000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 8000000,
+      "lo": 8000000,
+      "hi": 8000000,
+      "pass": true
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "realized_wait_ns",
+      "rule": "[charged, 1.01 x charged]",
+      "available": true,
+      "measured": 511432992,
+      "lo": 512000000,
+      "hi": 517120000,
+      "pass": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "exposed_hi_ns",
+     "single_wave_launches",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "64",
+     "resident_blocks": "564",
+     "groups": "1",
+     "wait_events": "1024",
+     "charged_wait_ns": "512000000",
+     "realized_wait_ns": "511432992",
+     "exposed_wait_ns(critical_wait_ns)": "8000000",
+     "fast_requests": "1024",
+     "fast_modeled_ns": "512000000",
+     "per_launch_exposed_ns(wait track)": "8000000"
+    }
+   },
+   {
+    "id": "T1r",
+    "kernel": "T1 launched twice on the same counters",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 16000000,
+    "exposed_ns": 16000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exact",
+    "native_ms": null,
+    "nominal_ms": 8.17024,
+    "zero_injected_ms": null,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "exposed_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 16000000,
+      "lo": 16000000,
+      "hi": 16000000,
+      "pass": true
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 1024000000,
+      "lo": 1024000000,
+      "hi": 1024000000,
+      "pass": true
+     },
+     {
+      "name": "launches",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "launches"
+    ],
+    "info": {
+     "wait_events": "2048",
+     "charged_wait_ns": "1024000000",
+     "realized_wait_ns": "1022881664",
+     "exposed_wait_ns(critical_wait_ns)": "16000000",
+     "fast_requests": "2048",
+     "fast_modeled_ns": "1024000000",
+     "per_launch_exposed_ns(wait track)": "8000000,8000000"
+    }
+   },
+   {
+    "id": "T2",
+    "kernel": "1504 x 32 threads, 0 B dynamic shared, k 16, 4512 blocks resident, 1 group(s)",
+    "model": "single channel: read 20000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 320000,
+    "exposed_ns": 320000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exact",
+    "native_ms": 0.01408,
+    "nominal_ms": 0.498976,
+    "zero_injected_ms": 0.27136,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 24064,
+      "lo": 24064,
+      "hi": 24064,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 481280000,
+      "lo": 481280000,
+      "hi": 481280000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 320000,
+      "lo": 320000,
+      "hi": 320000,
+      "pass": true
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "nominal_kernel_ms",
+      "rule": "<= 0.5 ms",
+      "available": true,
+      "measured": 0.498976,
+      "lo": 0,
+      "hi": 0.5,
+      "pass": true
+     },
+     {
+      "name": "real_span_ns",
+      "rule": "<= 400,000",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "exposed_hi_ns",
+     "single_wave_launches",
+     "real_span_ns",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "1504",
+     "resident_blocks": "4512",
+     "groups": "1",
+     "wait_events": "24064",
+     "charged_wait_ns": "481280000",
+     "realized_wait_ns": "464674784",
+     "exposed_wait_ns(critical_wait_ns)": "320000",
+     "fast_requests": "24064",
+     "fast_modeled_ns": "481280000",
+     "per_launch_exposed_ns(wait track)": "320000"
+    }
+   },
+   {
+    "id": "T2b",
+    "kernel": "512 x 256 threads, 0 B dynamic shared, k 16, 564 blocks resident, 1 group(s)",
+    "model": "single channel: read 20000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 320000,
+    "exposed_ns": 320000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exact",
+    "native_ms": 0.0224,
+    "nominal_ms": 0.811904,
+    "zero_injected_ms": 0.702368,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 65536,
+      "lo": 65536,
+      "hi": 65536,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 1310720000,
+      "lo": 1310720000,
+      "hi": 1310720000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 320000,
+      "lo": 320000,
+      "hi": 320000,
+      "pass": true
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "real_span_ns",
+      "rule": "<= 420,000",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "exposed_hi_ns",
+     "single_wave_launches",
+     "real_span_ns",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "4096",
+     "resident_blocks": "564",
+     "groups": "1",
+     "wait_events": "65536",
+     "charged_wait_ns": "1310720000",
+     "realized_wait_ns": "959762176",
+     "exposed_wait_ns(critical_wait_ns)": "320000",
+     "fast_requests": "65536",
+     "fast_modeled_ns": "1310720000",
+     "per_launch_exposed_ns(wait track)": "320000"
+    }
+   },
+   {
+    "id": "T2-a3",
+    "kernel": "1504 x 32 threads, 0 B dynamic shared, k 16, 4512 blocks resident, 1 group(s)",
+    "model": "pool a3: read 20000 ns, bandwidth 1536000000000 B/s, 1 stack, per_launch_page filter, nominal",
+    "truth_ns": 320000,
+    "exposed_ns": 9326965,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exposed in [k x floor, k x (floor + warps x transfer)]",
+    "native_ms": 0.013952,
+    "nominal_ms": 9.49853,
+    "zero_injected_ms": 9.5329,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 24064,
+      "lo": 24064,
+      "hi": 24064,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 8497551835,
+      "lo": 481280000,
+      "hi": 481280000,
+      "pass": false
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "[k x floor, k x (floor + warps x transfer)]",
+      "available": true,
+      "measured": 9326965,
+      "lo": 320000,
+      "hi": 392192,
+      "pass": false
+     },
+     {
+      "name": "charged_pages(fast_requests)",
+      "rule": "exact",
+      "available": true,
+      "measured": 24064,
+      "lo": 24064,
+      "hi": 24064,
+      "pass": true
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "exposed_hi_ns",
+     "single_wave_launches",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "1504",
+     "resident_blocks": "4512",
+     "groups": "1",
+     "wait_events": "24064",
+     "charged_wait_ns": "8497551835",
+     "realized_wait_ns": "97522560",
+     "exposed_wait_ns(critical_wait_ns)": "9326965",
+     "fast_requests": "24064",
+     "fast_modeled_ns": "481280000",
+     "per_launch_exposed_ns(wait track)": "9326965",
+     "per_page_transfer_ns": "3"
+    }
+   },
+   {
+    "id": "T2b-a3",
+    "kernel": "512 x 256 threads, 0 B dynamic shared, k 16, 564 blocks resident, 1 group(s)",
+    "model": "pool a3: read 20000 ns, bandwidth 1536000000000 B/s, 1 stack, per_launch_page filter, nominal",
+    "truth_ns": 320000,
+    "exposed_ns": 61501610,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exposed in [k x floor, k x (floor + warps x transfer)]",
+    "native_ms": 0.022368,
+    "nominal_ms": 61.7076,
+    "zero_injected_ms": 61.0526,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 65536,
+      "lo": 65536,
+      "hi": 65536,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 185043770796,
+      "lo": 1310720000,
+      "hi": 1310720000,
+      "pass": false
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "[k x floor, k x (floor + warps x transfer)]",
+      "available": true,
+      "measured": 61501610,
+      "lo": 320000,
+      "hi": 516608,
+      "pass": false
+     },
+     {
+      "name": "charged_pages(fast_requests)",
+      "rule": "exact",
+      "available": true,
+      "measured": 65536,
+      "lo": 65536,
+      "hi": 65536,
+      "pass": true
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "exposed_hi_ns",
+     "single_wave_launches",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "4096",
+     "resident_blocks": "564",
+     "groups": "1",
+     "wait_events": "65536",
+     "charged_wait_ns": "185043770796",
+     "realized_wait_ns": "109734656",
+     "exposed_wait_ns(critical_wait_ns)": "61501610",
+     "fast_requests": "65536",
+     "fast_modeled_ns": "1310720000",
+     "per_launch_exposed_ns(wait track)": "61501610",
+     "per_page_transfer_ns": "3"
+    }
+   },
+   {
+    "id": "T3",
+    "kernel": "3008 x 32 threads, 49152 B dynamic shared, k 16, 376 blocks resident, 8 group(s)",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 64000000,
+    "exposed_ns": 8000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "+-1%",
+    "native_ms": 0.051008,
+    "nominal_ms": 65.2436,
+    "zero_injected_ms": 1.15264,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 48128,
+      "lo": 48128,
+      "hi": 48128,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 24064000000,
+      "lo": 24064000000,
+      "hi": 24064000000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "+-1%",
+      "available": true,
+      "measured": 8000000,
+      "lo": 63360000,
+      "hi": 64640000,
+      "pass": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "max_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "resident_milli",
+      "rule": "[370,000, 380,000]",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "single_wave_launches",
+     "max_wait_ns",
+     "resident_milli",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "3008",
+     "resident_blocks": "376",
+     "groups": "8",
+     "wait_events": "48128",
+     "charged_wait_ns": "24064000000",
+     "realized_wait_ns": "24037385376",
+     "exposed_wait_ns(critical_wait_ns)": "8000000",
+     "fast_requests": "48128",
+     "fast_modeled_ns": "24064000000",
+     "per_launch_exposed_ns(wait track)": "8000000"
+    }
+   },
+   {
+    "id": "T3b",
+    "kernel": "48000 x 32 threads, 0 B dynamic shared, k 4, 4512 blocks resident, 11 group(s)",
+    "model": "single channel: read 20000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 880000,
+    "exposed_ns": 80000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "+-5%",
+    "native_ms": 0.06128,
+    "nominal_ms": 2.2848,
+    "zero_injected_ms": 2.11334,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 192000,
+      "lo": 192000,
+      "hi": 192000,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 3840000000,
+      "lo": 3840000000,
+      "hi": 3840000000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "+-5%",
+      "available": true,
+      "measured": 80000,
+      "lo": 836000,
+      "hi": 924000,
+      "pass": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "single_wave_launches",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "48000",
+     "resident_blocks": "4512",
+     "groups": "11",
+     "wait_events": "192000",
+     "charged_wait_ns": "3840000000",
+     "realized_wait_ns": "2558441088",
+     "exposed_wait_ns(critical_wait_ns)": "80000",
+     "fast_requests": "192000",
+     "fast_modeled_ns": "3840000000",
+     "per_launch_exposed_ns(wait track)": "80000"
+    }
+   },
+   {
+    "id": "T3c",
+    "kernel": "6016 x 32 threads, 0 B dynamic shared, k 16, 4512 blocks resident, 2 group(s)",
+    "model": "single channel: read 20000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 640000,
+    "exposed_ns": 320000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "+-5%",
+    "native_ms": 0.030496,
+    "nominal_ms": 1.32662,
+    "zero_injected_ms": 1.08512,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 96256,
+      "lo": 96256,
+      "hi": 96256,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 1925120000,
+      "lo": 1925120000,
+      "hi": 1925120000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "+-5%",
+      "available": true,
+      "measured": 320000,
+      "lo": 608000,
+      "hi": 672000,
+      "pass": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "single_wave_launches",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "6016",
+     "resident_blocks": "4512",
+     "groups": "2",
+     "wait_events": "96256",
+     "charged_wait_ns": "1925120000",
+     "realized_wait_ns": "1431449472",
+     "exposed_wait_ns(critical_wait_ns)": "320000",
+     "fast_requests": "96256",
+     "fast_modeled_ns": "1925120000",
+     "per_launch_exposed_ns(wait track)": "320000"
+    }
+   },
+   {
+    "id": "T4",
+    "kernel": "8 x 256 threads, 0 B dynamic shared, k 16, 564 blocks resident, 1 group(s)",
+    "model": "single channel: read 100000 ns, transfer 4096 ns per 4 KiB request, nominal",
+    "truth_ns": 4194304,
+    "exposed_ns": 4045696,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exposed in [0.98, 1.00] x truth",
+    "native_ms": 0.011168,
+    "nominal_ms": 4.21318,
+    "zero_injected_ms": 0.16544,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 1024,
+      "lo": 1024,
+      "hi": 1024,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "[0.98, 1.00] x truth",
+      "available": true,
+      "measured": 4045696,
+      "lo": 4110420.0,
+      "hi": 4194304,
+      "pass": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "[0.97, 1.00] x 260,177,920",
+      "available": true,
+      "measured": 250778784,
+      "lo": 252373000.0,
+      "hi": 260177920,
+      "pass": false
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "1,000 +-24",
+      "available": false
+     },
+     {
+      "name": "real_span_ns",
+      "rule": "[1.00, 1.01] x truth",
+      "available": false
+     },
+     {
+      "name": "absorbed_ns",
+      "rule": "<= 1,000 x 3,000",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "real_span_ns",
+     "absorbed_ns",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "64",
+     "resident_blocks": "564",
+     "groups": "1",
+     "wait_events": "1024",
+     "charged_wait_ns": "250778784",
+     "realized_wait_ns": "250219360",
+     "exposed_wait_ns(critical_wait_ns)": "4045696",
+     "fast_requests": "1024",
+     "fast_modeled_ns": "102400000",
+     "per_launch_exposed_ns(wait track)": "4045696"
+    }
+   },
+   {
+    "id": "T5a",
+    "kernel": "8 x 256 threads, 0 B dynamic shared, k 16 (odd warps 4), 564 blocks resident, 1 group(s)",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 8000000,
+    "exposed_ns": 8000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "+0.1% / -0",
+    "native_ms": 0.010368,
+    "nominal_ms": 8.16944,
+    "zero_injected_ms": 0.156864,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 640,
+      "lo": 640,
+      "hi": 640,
+      "pass": true
+     },
+     {
+      "name": "warps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 320000000,
+      "lo": 320000000,
+      "hi": 320000000,
+      "pass": true
+     },
+     {
+      "name": "floor_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "queue_bound_events",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_wait_ns",
+      "rule": "+0.1% / -0",
+      "available": true,
+      "measured": 8000000,
+      "lo": 8000000,
+      "hi": 8008000.0,
+      "pass": true
+     },
+     {
+      "name": "max_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "single_wave_launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "warps",
+     "wait_steps",
+     "floor_wait_ns",
+     "queue_bound_events",
+     "max_wait_ns",
+     "exposed_hi_ns",
+     "single_wave_launches",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "warps": "64",
+     "resident_blocks": "564",
+     "groups": "1",
+     "wait_events": "640",
+     "charged_wait_ns": "320000000",
+     "realized_wait_ns": "319651520",
+     "exposed_wait_ns(critical_wait_ns)": "8000000",
+     "fast_requests": "640",
+     "fast_modeled_ns": "320000000",
+     "per_launch_exposed_ns(wait track)": "8000000"
+    }
+   },
+   {
+    "id": "T5b",
+    "kernel": "64 one-warp blocks; blocks 0-31: 4 reads; blocks 32-63: read, spin 19873508 iterations, read",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 1000000,
+    "exposed_ns": 2000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exposed +-0.5%; wall(nominal) - wall(native) +-3%",
+    "native_ms": 15.7737,
+    "nominal_ms": 17.0102,
+    "zero_injected_ms": 16.0234,
+    "recorded_only": false,
+    "pass": false,
+    "checks": [
+     {
+      "name": "exposed_wait_ns",
+      "rule": "+-0.5%",
+      "available": true,
+      "measured": 2000000,
+      "lo": 995000,
+      "hi": 1005000.0,
+      "pass": false
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 96000000,
+      "lo": 96000000,
+      "hi": 96000000,
+      "pass": true
+     },
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 192,
+      "lo": 192,
+      "hi": 192,
+      "pass": true
+     },
+     {
+      "name": "native_kernel_ms",
+      "rule": ">= 15 ms",
+      "available": true,
+      "measured": 15.7737,
+      "lo": 15,
+      "hi": 1000000000,
+      "pass": true
+     },
+     {
+      "name": "wall_nominal_minus_native_ms",
+      "rule": "+-3%",
+      "available": true,
+      "measured": 1.23651,
+      "lo": 0.97,
+      "hi": 1.03,
+      "pass": false
+     },
+     {
+      "name": "max_wait_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "exposed_hi_ns",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "wait_steps",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "max_wait_ns",
+     "exposed_hi_ns",
+     "wait_steps",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "wait_events": "192",
+     "charged_wait_ns": "96000000",
+     "realized_wait_ns": "95887552",
+     "exposed_wait_ns(critical_wait_ns)": "2000000",
+     "fast_requests": "192",
+     "fast_modeled_ns": "96000000",
+     "per_launch_exposed_ns(wait track)": "2000000"
+    }
+   },
+   {
+    "id": "T6",
+    "kernel": "two streams, each 376 x 32 threads, k 16, launched back to back",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 8000000,
+    "exposed_ns": 16000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "each launch exact; totals exact; host wall of the pair <= 9 ms",
+    "native_ms": null,
+    "nominal_ms": 8.18103,
+    "zero_injected_ms": null,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "per_launch_records",
+      "rule": "exact",
+      "available": true,
+      "measured": 2,
+      "lo": 2,
+      "hi": 2,
+      "pass": true
+     },
+     {
+      "name": "launch_0_exposed_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 8000000,
+      "lo": 8000000,
+      "hi": 8000000,
+      "pass": true
+     },
+     {
+      "name": "launch_1_exposed_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 8000000,
+      "lo": 8000000,
+      "hi": 8000000,
+      "pass": true
+     },
+     {
+      "name": "exposed_wait_ns(total)",
+      "rule": "exact",
+      "available": true,
+      "measured": 16000000,
+      "lo": 16000000,
+      "hi": 16000000,
+      "pass": true
+     },
+     {
+      "name": "host_wall_pair_ms",
+      "rule": "<= 9 ms",
+      "available": true,
+      "measured": 8.18103,
+      "lo": 0,
+      "hi": 9,
+      "pass": true
+     },
+     {
+      "name": "launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "overlap_steps",
+      "rule": "> 0",
+      "available": false
+     },
+     {
+      "name": "slot_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "slot_key_errors",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "launches",
+     "overlap_steps",
+     "slot_conflicts",
+     "entry_conflicts",
+     "slot_key_errors"
+    ],
+    "info": {
+     "wait_events": "12032",
+     "charged_wait_ns": "6016000000",
+     "realized_wait_ns": "6009214624",
+     "exposed_wait_ns(critical_wait_ns)": "16000000",
+     "fast_requests": "12032",
+     "fast_modeled_ns": "6016000000",
+     "per_launch_exposed_ns(wait track)": "8000000,8000000"
+    }
+   },
+   {
+    "id": "T7n1",
+    "kernel": "188 x 1024 threads; the first 1 warps of each block read once (200 us), then every warp spins 126193 iterations",
+    "model": "single channel: read 200000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": null,
+    "exposed_ns": 200000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "recorded only (no analytic truth); V5 margin = max(10 us, native spread + nominal spread)",
+    "native_ms": 1.98656,
+    "nominal_ms": 2.03475,
+    "zero_injected_ms": null,
+    "recorded_only": true,
+    "pass": null,
+    "checks": [],
+    "unavailable": [],
+    "info": {
+     "wait_events": "188",
+     "charged_wait_ns": "37600000",
+     "realized_wait_ns": "36916416",
+     "exposed_wait_ns(critical_wait_ns)": "200000",
+     "fast_requests": "188",
+     "fast_modeled_ns": "37600000",
+     "per_launch_exposed_ns(wait track)": "200000",
+     "physical_ns(wall nominal - wall native)": "48191.90502166748",
+     "physical_over_exposed": "0.2409595251083374",
+     "v5_margin_ns": "44128.060340881348",
+     "native_ms_min": "1.9843200445175171",
+     "native_ms_max": "1.990496039390564",
+     "nominal_ms_min": "1.9990719556808472",
+     "nominal_ms_max": "2.0370240211486816",
+     "spin_iters": "126193",
+     "v5_would_invalidate": "true",
+     "scheme_expected_exposed_ns": "200000"
+    }
+   },
+   {
+    "id": "T7n8",
+    "kernel": "188 x 1024 threads; the first 8 warps of each block read once (200 us), then every warp spins 126256 iterations",
+    "model": "single channel: read 200000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": null,
+    "exposed_ns": 200000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "recorded only (no analytic truth); V5 margin = max(10 us, native spread + nominal spread)",
+    "native_ms": 1.98813,
+    "nominal_ms": 2.02323,
+    "zero_injected_ms": null,
+    "recorded_only": true,
+    "pass": null,
+    "checks": [],
+    "unavailable": [],
+    "info": {
+     "wait_events": "1504",
+     "charged_wait_ns": "300800000",
+     "realized_wait_ns": "293387488",
+     "exposed_wait_ns(critical_wait_ns)": "200000",
+     "fast_requests": "1504",
+     "fast_modeled_ns": "300800000",
+     "per_launch_exposed_ns(wait track)": "200000",
+     "physical_ns(wall nominal - wall native)": "35104.036331176758",
+     "physical_over_exposed": "0.17552018165588379",
+     "v5_margin_ns": "17727.971076965332",
+     "native_ms_min": "1.9824639558792114",
+     "native_ms_max": "1.9904639720916748",
+     "nominal_ms_min": "2.0209600925445557",
+     "nominal_ms_max": "2.0306880474090576",
+     "spin_iters": "126256",
+     "v5_would_invalidate": "true",
+     "scheme_expected_exposed_ns": "200000"
+    }
+   },
+   {
+    "id": "T7n32",
+    "kernel": "188 x 1024 threads; the first 32 warps of each block read once (200 us), then every warp spins 126607 iterations",
+    "model": "single channel: read 200000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": null,
+    "exposed_ns": 200000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "recorded only (no analytic truth); V5 margin = max(10 us, native spread + nominal spread)",
+    "native_ms": 1.99434,
+    "nominal_ms": 2.24358,
+    "zero_injected_ms": null,
+    "recorded_only": true,
+    "pass": null,
+    "checks": [],
+    "unavailable": [],
+    "info": {
+     "wait_events": "6016",
+     "charged_wait_ns": "1203200000",
+     "realized_wait_ns": "1185786272",
+     "exposed_wait_ns(critical_wait_ns)": "200000",
+     "fast_requests": "6016",
+     "fast_modeled_ns": "1203200000",
+     "per_launch_exposed_ns(wait track)": "200000",
+     "physical_ns(wall nominal - wall native)": "249247.90859222412",
+     "physical_over_exposed": "1.2462395429611206",
+     "v5_margin_ns": "26335.835456848145",
+     "native_ms_min": "1.9915519952774048",
+     "native_ms_max": "1.9983999729156494",
+     "nominal_ms_min": "2.2346880435943604",
+     "nominal_ms_max": "2.2541759014129639",
+     "spin_iters": "126607",
+     "v5_would_invalidate": "false",
+     "scheme_expected_exposed_ns": "200000"
+    }
+   },
+   {
+    "id": "T8",
+    "kernel": "70 launches of 8 x 256 threads, k 2",
+    "model": "single channel: read 500000 ns, transfer 4 ns per 4 KiB request, nominal",
+    "truth_ns": 70000000,
+    "exposed_ns": 70000000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "exact",
+    "native_ms": null,
+    "nominal_ms": 1.02565,
+    "zero_injected_ms": null,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "exposed_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 70000000,
+      "lo": 70000000,
+      "hi": 70000000,
+      "pass": true
+     },
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 8960,
+      "lo": 8960,
+      "hi": 8960,
+      "pass": true
+     },
+     {
+      "name": "charged_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 4480000000,
+      "lo": 4480000000,
+      "hi": 4480000000,
+      "pass": true
+     },
+     {
+      "name": "launches",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "entry_conflicts",
+      "rule": "exact",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "launches",
+     "entry_conflicts"
+    ],
+    "info": {
+     "wait_events": "8960",
+     "charged_wait_ns": "4480000000",
+     "realized_wait_ns": "4474994112",
+     "exposed_wait_ns(critical_wait_ns)": "70000000",
+     "fast_requests": "8960",
+     "fast_modeled_ns": "4480000000",
+     "per_launch_exposed_ns(wait track)": "1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000,1000000"
+    }
+   },
+   {
+    "id": "T9",
+    "kernel": "T2 shape (1,504 x 32 threads, k 16) under zero-injected wait",
+    "model": "single channel: read 20000 ns, transfer 4 ns per 4 KiB request, zero_injected",
+    "truth_ns": null,
+    "exposed_ns": 320000,
+    "exposed_source": "critical_wait_ns",
+    "tolerance": "realized 0; wait_mode 1; the harness rejects the cell (V1)",
+    "native_ms": null,
+    "nominal_ms": null,
+    "zero_injected_ms": 0.2704,
+    "recorded_only": false,
+    "pass": true,
+    "checks": [
+     {
+      "name": "realized_wait_ns",
+      "rule": "exact",
+      "available": true,
+      "measured": 0,
+      "lo": 0,
+      "hi": 0,
+      "pass": true
+     },
+     {
+      "name": "wait_events",
+      "rule": "exact",
+      "available": true,
+      "measured": 24064,
+      "lo": 24064,
+      "hi": 24064,
+      "pass": true
+     },
+     {
+      "name": "wait_mode",
+      "rule": "exact",
+      "available": false
+     },
+     {
+      "name": "collect.py rejects the cell (V1)",
+      "rule": "harness test, not this binary",
+      "available": false
+     }
+    ],
+    "unavailable": [
+     "wait_mode",
+     "collect.py rejects the cell (V1)"
+    ],
+    "info": {
+     "wait_events": "24064",
+     "charged_wait_ns": "481280000",
+     "realized_wait_ns": "0",
+     "exposed_wait_ns(critical_wait_ns)": "320000",
+     "fast_requests": "24064",
+     "fast_modeled_ns": "481280000",
+     "per_launch_exposed_ns(wait track)": "320000",
+     "charged_over_T2_nominal": "1"
+    }
+   }
+  ]
+ }
+}

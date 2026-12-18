@@ -1,0 +1,265 @@
+{
+ "_meta": {
+  "purpose": "Default parameter file of scripts/eval/arch/gen_profiles.py for the HBF architecture comparison. Only the keys the generator reads are kept; every value carries a status and, where one exists, a public source.",
+  "status_vocabulary": {
+   "spec": "published standard or specification",
+   "vendor": "vendor product page, datasheet, or model publisher config",
+   "measured": "our own run (or a published measurement by others, marked source_kind=published)",
+   "scenario": "value fixed by the evaluation design, not a device fact",
+   "assumed": "no verifiable source; reasoning given in note"
+  }
+ },
+ "params": {
+  "hbf_page_bytes": {
+   "value": 4096,
+   "unit": "B",
+   "status": "spec",
+   "note": "4 KiB page as the interleaving unit; the spec stripes 4KiB*N*16 across channels.",
+   "source": {
+    "kind": "local",
+    "path": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+    "lines": "9985-9988",
+    "quote": "4KiB * N * 16 pages are accessed in parallel in one HBF read latency time"
+   }
+  },
+  "hbf_read_latency": {
+   "value": 0.00002,
+   "unit": "s",
+   "status": "assumed",
+   "note": "The OCP specification defers every time-dimension quantity to vendor datasheets. 20 us is the upper end of the page read latency range swept by TileLens (arXiv:2607.04031). Swept {2,10,20,50} us in EQ5a.",
+   "source": {
+    "kind": "public",
+    "url": "https://arxiv.org/pdf/2607.04031",
+    "quote": "we sweep the NAND page read latency across 1, 2, 5, 10, and 20 µs"
+   }
+  },
+  "hbf_cube_capacity": {
+   "value": 549755813888,
+   "unit": "B",
+   "status": "spec",
+   "source": {
+    "kind": "local",
+    "path": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+    "lines": "1105-1108",
+    "quote": "Total Cube Size",
+    "context": "lines 1105-1108: 'Total Cube Size' / '512' / 'GiB'"
+   }
+  },
+  "hbm_budget_default": {
+   "value": 0.5,
+   "unit": "fraction of model bytes",
+   "status": "scenario",
+   "note": "Default HBM budget = 0.5 of the model bytes; EQ4b sweeps 0.125..0.875."
+  },
+  "hbf_grade_default": {
+   "value": "sg2",
+   "unit": "speed grade key",
+   "status": "assumed",
+   "note": "Middle speed grade of Table 4; swept SG1..SG3 in EQ5b."
+  },
+  "hbf_bw_sg1": {
+   "value": 384000000000,
+   "unit": "B/s per cube",
+   "status": "spec",
+   "source": {
+    "kind": "local",
+    "path": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+    "lines": "1111-1160",
+    "quote": "0.384",
+    "table": "OCP HBF base die spec v0.7.0, Table 4 'HBF UCIe-A Configuration for Speed Grade'",
+    "context": "Table 4 rows extracted one cell per line by pdftotext: 'Maximum User Bandwidth (TB/s)' then 0.384 (SG1), 1.536 (SG2), 3.072 (SG3)"
+   }
+  },
+  "hbf_bw_sg2": {
+   "value": 1536000000000,
+   "unit": "B/s per cube",
+   "status": "spec",
+   "source": {
+    "kind": "local",
+    "path": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+    "lines": "1111-1160",
+    "quote": "1.536",
+    "table": "Table 4, Speed Grade 2"
+   }
+  },
+  "hbf_bw_sg3": {
+   "value": 3072000000000,
+   "unit": "B/s per cube",
+   "status": "spec",
+   "source": {
+    "kind": "local",
+    "path": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+    "lines": "1150-1160",
+    "quote": "3.072",
+    "table": "Table 4, Speed Grade 3"
+   }
+  },
+  "hbf_stacks_default": {
+   "value": 1,
+   "unit": "stacks",
+   "status": "assumed",
+   "note": "One HBF cube attached to the package. With SG2 one cube (1.536 TB/s) is close to the GPU's own 1.597 TB/s, so A3 isolates latency rather than a bandwidth deficit. Swept in EQ5b."
+  },
+  "gpu_mem_bw": {
+   "value": 1597000000000,
+   "unit": "B/s",
+   "status": "vendor",
+   "note": "RTX PRO 6000 Blackwell Server Edition GDDR7; plays the HBM tier (A0 and the HBM side of A1/A2/A4).",
+   "source": {
+    "kind": "public",
+    "url": "https://www.nvidia.com/en-us/data-center/rtx-pro-6000-blackwell-server-edition/",
+    "quote": "1597 GB/s",
+    "context": "spec table row 'Memory Bandwidth' (text line 7864-7867)"
+   }
+  },
+  "pcie6_x16_bw_dir": {
+   "value": 128000000000,
+   "unit": "B/s per direction",
+   "status": "spec",
+   "source_grade": "secondary (Wikipedia summary of the PCI-SIG announcement; PCI-SIG and Business Wire returned HTTP 403)",
+   "source": {
+    "kind": "public",
+    "url": "https://en.wikipedia.org/wiki/PCI_Express",
+    "quote": "GB/s in each direction in a 16-lane configuration",
+    "context": "text lines 5445-5452: '... increase to 64 GT/s, yielding 128 GB/s in each direction in a 16-lane configuration'"
+   }
+  },
+  "nvlink_c2c_bw_dir": {
+   "value": 450000000000,
+   "unit": "B/s per direction",
+   "status": "vendor",
+   "source": {
+    "kind": "public",
+    "url": "https://developer.nvidia.com/blog/nvidia-grace-hopper-superchip-architecture-in-depth/",
+    "quote": "Up to 900 GB/s total bandwidth, 450 GB/s/dir."
+   }
+  },
+  "pcie_link_rtt": {
+   "value": 0.000001,
+   "unit": "s",
+   "status": "assumed",
+   "note": "No fetched source gives a PCIe read round-trip time. 1 us is an order-of-magnitude placeholder for a switch-attached device read; it is small next to the 20 us media latency, so the A4 result is insensitive to it."
+  },
+  "nvlink_link_rtt": {
+   "value": 5e-7,
+   "unit": "s",
+   "status": "assumed",
+   "note": "No fetched source; placeholder half of the PCIe value, for a chip-to-chip coherent link."
+  },
+  "nvme_read_latency": {
+   "value": 0.00007,
+   "unit": "s",
+   "status": "vendor",
+   "note": "Sandisk SN861 (PCIe Gen5 enterprise U.2), footnote 5: 'Average random latency at 4KiB, QD=1'. Includes the drive's own PCIe traversal.",
+   "source": {
+    "kind": "public",
+    "url": "https://documents.sandisk.com/content/dam/asset-library/en_us/assets/public/sandisk/product/internal-drives/sn861-nvme-ssd/data-sheet-sandisk-sn861-nvme-ssd-u2.pdf",
+    "quote": "Read Latency (µS)",
+    "context": "row 'Read Latency (µS)5' = 70 for every capacity (text lines 194-200); footnote line 434 'Average random latency at 4KiB, QD=1'"
+   }
+  },
+  "nvme_drive_bw_20": {
+   "value": 20000000000,
+   "unit": "B/s per drive",
+   "status": "scenario",
+   "note": "Comparison scenario: NVMe at 20 GB/s and 100 GB/s per drive, as a single drive and as an array."
+  },
+  "nvme_drive_bw_100": {
+   "value": 100000000000,
+   "unit": "B/s per drive",
+   "status": "scenario",
+   "note": "Same comparison scenario; 100 GB/s per drive is a future-drive point."
+  }
+ },
+ "models": {
+  "Qwen3-30B": {
+   "status": "vendor",
+   "hf_id": "Qwen/Qwen3-30B-A3B",
+   "check": {
+    "total_bytes_expected": 61064245248,
+    "source": "docs/50-integration/hf-inventory-adapter-plan.md: total tensor payload 61,064,245,248 bytes (BF16)"
+   }
+  },
+  "OLMoE-1B-7B": {
+   "status": "vendor",
+   "hf_id": "allenai/OLMoE-1B-7B-0924",
+   "check": {
+    "total_bytes_expected": 13838323712,
+    "source": "README.md, OLMoE paragraph: 147 deduplicated storages totaling 13,838,323,712 bytes"
+   }
+  }
+ },
+ "architectures": {
+  "_note": "'cache' = HBM holds an LRU cache of expert pages (Che approximation); 'static' = software places the most popular experts in HBM.",
+  "A0": {
+   "label": "A0 All-HBM",
+   "hbm": "all",
+   "far": null,
+   "policy": "none"
+  },
+  "A1": {
+   "label": "A1 HBM-cached HBF",
+   "hbm": "cache",
+   "far": "hbf_onpkg_chain",
+   "policy": "lru_cache",
+   "path": "HBF read through the chain link that shares HBM I/O (bandwidth min(HBF, HBM)); fill writes spend HBM bandwidth; serialized"
+  },
+  "A2": {
+   "label": "A2 Side-by-side",
+   "hbm": "static",
+   "far": "hbf_onpkg_direct",
+   "policy": "static_hot",
+   "path": "HBF and HBM stream concurrently; time = max(channel times)"
+  },
+  "A3": {
+   "label": "A3 HBF-only",
+   "hbm": "none",
+   "far": "hbf_onpkg_direct",
+   "policy": "all_far",
+   "path": "weights and KV in HBF"
+  },
+  "A4-PCIe": {
+   "label": "A4-PCIe",
+   "hbm": "cache",
+   "far": "hbf_offpkg",
+   "link": "pcie6_x16_bw_dir",
+   "rtt": "pcie_link_rtt",
+   "policy": "lru_cache"
+  },
+  "A4-NVLink": {
+   "label": "A4-NVLink",
+   "hbm": "cache",
+   "far": "hbf_offpkg",
+   "link": "nvlink_c2c_bw_dir",
+   "rtt": "nvlink_link_rtt",
+   "policy": "lru_cache"
+  },
+  "NVMe-1x20": {
+   "label": "NVMe-1x20",
+   "hbm": "cache",
+   "far": "nvme",
+   "drives": 1,
+   "drive_bw": "nvme_drive_bw_20",
+   "link": "pcie6_x16_bw_dir",
+   "policy": "lru_cache"
+  },
+  "NVMe-4x20": {
+   "label": "NVMe-4x20",
+   "hbm": "cache",
+   "far": "nvme",
+   "drives": 4,
+   "drive_bw": "nvme_drive_bw_20",
+   "link": "pcie6_x16_bw_dir",
+   "policy": "lru_cache"
+  },
+  "NVMe-1x100": {
+   "label": "NVMe-1x100",
+   "hbm": "cache",
+   "far": "nvme",
+   "drives": 1,
+   "drive_bw": "nvme_drive_bw_100",
+   "link": "pcie6_x16_bw_dir",
+   "policy": "lru_cache"
+  }
+ }
+}

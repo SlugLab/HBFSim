@@ -1,0 +1,36 @@
+{
+  "aggregate_bandwidth_bytes_per_s": 1000000000000000,
+  "capacity_bytes": 1099511627776,
+  "channel_transfer_rate_mtps": 1600,
+  "channel_width_bits": 8,
+  "channels": 32,
+  "charge_filter": "none",
+  "dies_per_channel": 8,
+  "hbfsim_arch": {
+    "id": "eq1-L10us",
+    "kind": "eq1_latency_only",
+    "note": "bandwidth 1 PB/s and queue depth 4096 are test-fixture values chosen so the run measures latency exposure only"
+  },
+  "hbm_cache_bytes": 0,
+  "name": "eq1-L10us",
+  "page_bytes": 4096,
+  "pages_per_block": 256,
+  "planes_per_die": 4,
+  "pools": [
+    {
+      "bandwidth_bytes_per_s": 1000000000000000,
+      "id": 0,
+      "kind": "hbf",
+      "page_bytes": 4096,
+      "read_latency_ns": 10000,
+      "stacks": 1
+    }
+  ],
+  "program_latency_ns": 100000,
+  "queue_depth": 4096,
+  "read_latency_ns": 10000,
+  "reference_sample_rate": 0.01,
+  "reference_warmup_requests": 1024,
+  "time_scale": 1,
+  "timing_tolerance_ns": 10000
+}

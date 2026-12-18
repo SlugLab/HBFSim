@@ -31,6 +31,11 @@ int fakeCudaImplMemcpyHtoD(std::uintptr_t destination, const void* source,
                            std::size_t size);
 int fakeCudaImplMemcpyDtoH(void* destination, std::uintptr_t source,
                            std::size_t size);
+int fakeCudaImplHostNativeAtomicSupported(int* value, int device);
+int fakeCudaImplDeviceMalloc(void** data, std::size_t bytes);
+int fakeCudaImplDeviceFree(void* data);
+int fakeCudaImplDeviceMemcpy(void* destination, const void* source,
+                             std::size_t bytes, int direction);
 
 CUresult CUDAAPI cuCtxSetCurrent(CUcontext context)
 {
@@ -239,6 +244,53 @@ CUresult CUDAAPI cuMemcpyDtoHAsync_v2(void* destination, CUdeviceptr source,
     return cuStreamSynchronize(stream) == CUDA_SUCCESS
                ? cuMemcpyDtoH_v2(destination, source, bytes)
                : CUDA_ERROR_INVALID_VALUE;
+}
+
+cudaError_t CUDARTAPI cudaDeviceGetAttribute(int* value,
+                                             cudaDeviceAttr attribute,
+                                             int device)
+{
+    if (attribute != cudaDevAttrHostNativeAtomicSupported) {
+        return cudaErrorInvalidValue;
+    }
+    return fakeCudaImplHostNativeAtomicSupported(value, device) == 0
+               ? cudaSuccess
+               : cudaErrorInvalidDevice;
+}
+
+cudaError_t CUDARTAPI cudaMalloc(void** data, std::size_t bytes)
+{
+    return fakeCudaImplDeviceMalloc(data, bytes) == 0
+               ? cudaSuccess
+               : cudaErrorMemoryAllocation;
+}
+
+cudaError_t CUDARTAPI cudaFree(void* data)
+{
+    return fakeCudaImplDeviceFree(data) == 0 ? cudaSuccess
+                                             : cudaErrorInvalidValue;
+}
+
+cudaError_t CUDARTAPI cudaMemcpy(void* destination, const void* source,
+                                 std::size_t bytes, cudaMemcpyKind kind)
+{
+    int direction = 0;
+    switch (kind) {
+    case cudaMemcpyHostToDevice:
+        direction = 1;
+        break;
+    case cudaMemcpyDeviceToHost:
+        direction = 2;
+        break;
+    case cudaMemcpyDeviceToDevice:
+        direction = 3;
+        break;
+    default:
+        return cudaErrorInvalidMemcpyDirection;
+    }
+    return fakeCudaImplDeviceMemcpy(destination, source, bytes, direction) == 0
+               ? cudaSuccess
+               : cudaErrorInvalidValue;
 }
 
 }  // extern "C"

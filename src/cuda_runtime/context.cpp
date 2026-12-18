@@ -7,7 +7,10 @@
 #include "../host_service/request_dispatcher.hpp"
 
 #include <hbfsim/profile.hpp>
+#include <hbfsim/fast_impl.hpp>
+#include <hbfsim/fast_settle.hpp>
 #include <hbfsim/launch_gate_abi.hpp>
+#include <hbfsim/fast_prefilter.hpp>
 
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
 #include <cuda.h>
@@ -27,6 +30,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <linux/memfd.h>
 #include <memory>
@@ -43,6 +47,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/random.h>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
@@ -55,12 +60,40 @@ struct hbfsim_context {
     void* device_control{nullptr};
     std::size_t control_bytes{0};
     int control_fd{-1};
+    int capacity_program_fd{-1};
+    void* capacity_program_mapping{MAP_FAILED};
+    std::size_t capacity_program_bytes{0};
+    std::unique_ptr<hbfsim::host_service::CapacityProgramObligationTable> capacity_programs;
+    std::chrono::steady_clock::time_point capacity_close_deadline{};
+    std::atomic<bool> capacity_quarantined{false};
+    std::size_t capacity_registry_slot{std::numeric_limits<std::size_t>::max()};
     pid_t daemon_pid{-1};
     std::uint64_t request_timeout_ns{0};
     bool cuda_registered{false};
     bool gpu_exclusive_producer{false};
     bool device_state_poisoned{false};
     hbfsim::host_service::DeviceTimingState* device_timing_state{nullptr};
+    // Sequence of the device copy of the range table (after the wait track in
+    // the device state allocation): odd while it is being rewritten.
+    std::uint64_t control_snapshot_sequence{0};
+    // FAST-path pre-filter (include/hbfsim/fast_prefilter.hpp): descriptor +
+    // cells, rebuilt with the device copy of the range table.
+    void* prefilter{nullptr};
+    std::uint64_t prefilter_bytes{0};
+    // Architecture pools: one device allocation holding the ArchPoolTable and
+    // its tag arrays, published through reserved_device_state[0..1].
+    void* arch_pool_table{nullptr};
+    std::uint64_t arch_pool_allocation_bytes{0};
+    // FAST settle (include/hbfsim/fast_settle.hpp): the area published in
+    // ControlSnapshotHead::fast_area_address and its page-state array. Arrays
+    // replaced by a larger hull are kept until release, since a launch may
+    // still read them.
+    void* settle_area{nullptr};
+    void* settle_states{nullptr};
+    std::uint64_t settle_states_capacity{0};
+    std::vector<void*> settle_retired_states;
+    std::string settle_refusal;
+    std::string report_dir;
     const hbfsim::LaunchGateApiV2* launch_gate_api_v2{nullptr};
     const hbfsim::LaunchGateApiV3* launch_gate_api_v3{nullptr};
     const hbfsim::LaunchGateApiV4* launch_gate_api_v4{nullptr};
@@ -87,6 +120,365 @@ namespace hbfsim::runtime {
 namespace {
 
 using host_service::ControlView;
+
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+host_service::ControlSnapshot* control_snapshot_of(hbfsim_context* context) noexcept
+{
+    return reinterpret_cast<host_service::ControlSnapshot*>(
+        reinterpret_cast<std::byte*>(context->device_timing_state) +
+        sizeof(host_service::DeviceTimingState) +
+        sizeof(host_service::DeviceWaitTrack));
+}
+
+// FAST settle area for the current range table: the descriptor and the
+// page-state array (registered pages 0, other pages of the hull kNever).
+// Returns the area's device address, or 0 when settle mode cannot model this
+// configuration (then a settle-mode kernel traps at its first launch; the
+// reason is printed once when HBFSIM_FAST_IMPL=settle).
+std::uint64_t update_fast_settle(hbfsim_context* context,
+                                 const host_service::SharedRangeRecord* records,
+                                 std::uint32_t count,
+                                 const host_service::SharedControlHeader& header) noexcept
+{
+    try {
+        const auto refuse = [&](const char* reason) -> std::uint64_t {
+            // Printed once per reason when settle kernels may meet it (they
+            // trap at their first launch): settle is the default FAST
+            // implementation (include/hbfsim/fast_impl.hpp).
+            if (hbfsim::fast_impl::settle_expected(std::getenv("HBFSIM_FAST_IMPL"),
+                                                   std::getenv("HBFSIM_FAST_PROFILE"),
+                                                   reason) &&
+                context->settle_refusal != reason) {
+                std::fprintf(stderr,
+                             "HBFSim: FAST settle unavailable: %s (settle-mode kernels trap; "
+                             "run with HBFSIM_FAST_IMPL=helper, or name the profile in "
+                             "HBFSIM_FAST_PROFILE so the PTX pass falls back)\n",
+                             reason);
+            }
+            context->settle_refusal = reason;
+            return 0;
+        };
+        if (header.timing_model != 1) return refuse("timing_model_not_fast");
+        if (context->arch_pool_table == nullptr) return refuse("no_architecture_pools");
+        hbfsim::arch::ArchPoolTable table{};
+        if (::cudaMemcpy(&table, context->arch_pool_table, sizeof(table),
+                         cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return refuse("pool_table_unreadable");
+        }
+        std::vector<hbfsim::fast_settle::RangeSpan> spans;
+        spans.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            spans.push_back({records[i].base, records[i].length, records[i].mode,
+                             records[i].page_bytes, records[i].reserved1});
+        }
+        const auto plan = hbfsim::fast_settle::plan_page_states(
+            spans.data(), spans.size(), table, hbfsim::fast_settle::kMaxStatePages);
+        if (!plan.ok) return refuse(plan.reason);
+        if (context->settle_area == nullptr) {
+            void* area = nullptr;
+            if (::cudaMalloc(&area, sizeof(hbfsim::fast_settle::Area)) != cudaSuccess) {
+                return refuse("area_allocation");
+            }
+            if (::cudaMemset(area, 0, sizeof(hbfsim::fast_settle::Area)) != cudaSuccess) {
+                (void)::cudaFree(area);
+                return refuse("area_allocation");
+            }
+            context->settle_area = area;
+        }
+        if (plan.pages > context->settle_states_capacity) {
+            void* states = nullptr;
+            const auto capacity = std::max<std::uint64_t>(
+                plan.pages, std::min<std::uint64_t>(context->settle_states_capacity * 2,
+                                                    hbfsim::fast_settle::kMaxStatePages));
+            if (::cudaMalloc(&states, capacity * sizeof(std::uint32_t)) != cudaSuccess) {
+                return refuse("page_state_allocation");
+            }
+            if (context->settle_states != nullptr) {
+                context->settle_retired_states.push_back(context->settle_states);
+            }
+            context->settle_states = states;
+            context->settle_states_capacity = capacity;
+        }
+        auto* states = static_cast<std::byte*>(context->settle_states);
+        if (::cudaMemset(states, 0xff, plan.pages * sizeof(std::uint32_t)) != cudaSuccess) {
+            return refuse("page_state_write");
+        }
+        for (const auto& [first, pages] : plan.registered) {
+            if (::cudaMemset(states + first * sizeof(std::uint32_t), 0,
+                             pages * sizeof(std::uint32_t)) != cudaSuccess) {
+                return refuse("page_state_write");
+            }
+        }
+        const char* mode_text = std::getenv("HBFSIM_FAST_SETTLE_MODE");
+        const auto mode = mode_text != nullptr && std::string_view{mode_text} == "accumulate"
+                              ? hbfsim::fast_settle::Mode::Accumulate
+                              : hbfsim::fast_settle::Mode::Apply;
+        // SM count and per-SM thread, block and shared-memory limits, for the
+        // wave count.
+        hbfsim::fast_settle::DeviceLimits limits{};
+        int device = -1, sms = 0, threads = 0, blocks = 0, smem = 0, reserved_smem = 0, regs = 0;
+        if (::cudaGetDevice(&device) == cudaSuccess &&
+            ::cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+            ::cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device) ==
+                cudaSuccess &&
+            ::cudaDeviceGetAttribute(&blocks, cudaDevAttrMaxBlocksPerMultiprocessor, device) ==
+                cudaSuccess) {
+            limits = {static_cast<std::uint32_t>(sms), static_cast<std::uint32_t>(threads),
+                      static_cast<std::uint32_t>(blocks)};
+            if (::cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor,
+                                         device) == cudaSuccess &&
+                ::cudaDeviceGetAttribute(&reserved_smem, cudaDevAttrReservedSharedMemoryPerBlock,
+                                         device) == cudaSuccess) {
+                limits.max_smem_per_sm = static_cast<std::uint32_t>(smem);
+                limits.reserved_smem_per_block = static_cast<std::uint32_t>(reserved_smem);
+            }
+            if (::cudaDeviceGetAttribute(&regs, cudaDevAttrMaxRegistersPerMultiprocessor,
+                                         device) == cudaSuccess) {
+                limits.max_regs_per_sm = static_cast<std::uint32_t>(regs);
+            }
+        }
+        hbfsim::fast_settle::Descriptor descriptor{};
+        if (!hbfsim::fast_settle::describe(
+                descriptor, plan, table, header.time_scale, header.request_timeout_ns,
+                mode, context->control_generation,
+                reinterpret_cast<std::uintptr_t>(context->settle_states), limits)) {
+            return refuse("pool_service_invalid");
+        }
+        if (::cudaMemcpy(context->settle_area, &descriptor, sizeof(descriptor),
+                         cudaMemcpyHostToDevice) != cudaSuccess) {
+            return refuse("descriptor_write");
+        }
+        context->settle_refusal.clear();
+        return reinterpret_cast<std::uintptr_t>(context->settle_area);
+    } catch (...) {
+        return 0;
+    }
+}
+
+static_assert(sizeof(host_service::DeviceTimingState) +
+                  sizeof(host_service::DeviceWaitTrack) +
+                  offsetof(host_service::ControlSnapshotHead, fast_area_address) ==
+              hbfsim::fast_prefilter::kStatePrefilterAddressOffset);
+
+// The process's owner of the shared snapshot word, decided as the PTX pass
+// decides (include/hbfsim/fast_impl.hpp): settle whenever the pass emits
+// settle code, including the default choice for a named profile.
+bool prefilter_owns_fast_area() noexcept
+{
+    static const bool owns = [] {
+        try {
+            return hbfsim::fast_impl::prefilter_owns_fast_area(
+                std::getenv("HBFSIM_FAST_PREFILTER"),
+                hbfsim::fast_impl::choose_from_environment());
+        } catch (...) {
+            return false;
+        }
+    }();
+    return owns;
+}
+
+bool fast_prefilter_requested() noexcept
+{
+    const char* value = std::getenv("HBFSIM_FAST_PREFILTER");
+    return value != nullptr &&
+           (std::string_view{value} == "1" || std::string_view{value} == "2");
+}
+
+// Rebuilds the FAST pre-filter for the given (stable) range table and returns
+// its device address, or 0 when there is none (option off, nothing to
+// pre-filter, or an allocation failure). Every cell starts unmarked, cells
+// that may not be skipped are set to kCellNever.
+std::uint64_t rebuild_fast_prefilter(hbfsim_context* context,
+                                     host_service::ControlSnapshot* snapshot,
+                                     const host_service::SharedRangeRecord* records,
+                                     std::uint32_t count) noexcept
+{
+    namespace fp = hbfsim::fast_prefilter;
+    if (!fast_prefilter_requested()) return 0;
+    try {
+        std::vector<fp::RangeShape> shapes;
+        shapes.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            shapes.push_back({.base = records[i].base,
+                              .length = records[i].length,
+                              .page_bytes = records[i].page_bytes,
+                              .mode = records[i].mode});
+        }
+        const auto plan = fp::make_plan(shapes.data(), shapes.size());
+        if (!plan.enabled) return 0;
+        const auto bytes = fp::kDescriptorBytes + plan.cells * sizeof(std::uint64_t);
+        if (bytes > context->prefilter_bytes) {
+            if (context->prefilter != nullptr) {
+                // Unpublish before freeing; cudaFree waits for running work.
+                const std::uint64_t none = 0;
+                (void)::cudaMemcpy(&snapshot->head.fast_area_address, &none,
+                                   sizeof(none), cudaMemcpyHostToDevice);
+                (void)::cudaFree(context->prefilter);
+                context->prefilter = nullptr;
+                context->prefilter_bytes = 0;
+            }
+            if (::cudaMalloc(&context->prefilter, bytes) != cudaSuccess) {
+                context->prefilter = nullptr;
+                return 0;
+            }
+            context->prefilter_bytes = bytes;
+        }
+        auto* base = static_cast<std::byte*>(context->prefilter);
+        if (::cudaMemset(base, 0, bytes) != cudaSuccess) return 0;
+        constexpr std::size_t kChunk = 1U << 16;
+        static const std::vector<std::uint64_t> never(kChunk, fp::kCellNever);
+        for (const auto& interval : plan.never) {
+            for (auto cell = interval.first; cell < interval.last;) {
+                const auto n = std::min<std::uint64_t>(kChunk, interval.last - cell);
+                if (::cudaMemcpy(base + fp::kDescriptorBytes + cell * sizeof(std::uint64_t),
+                                 never.data(), n * sizeof(std::uint64_t),
+                                 cudaMemcpyHostToDevice) != cudaSuccess) {
+                    return 0;
+                }
+                cell += n;
+            }
+        }
+        fp::Descriptor descriptor{};
+        descriptor.magic = fp::kDescriptorMagic;
+        descriptor.lo = plan.lo;
+        descriptor.cells = plan.cells;
+        descriptor.shift = plan.shift;
+        descriptor.generation = context->control_generation;
+        if (::cudaMemcpy(base, &descriptor, sizeof(descriptor),
+                         cudaMemcpyHostToDevice) != cudaSuccess) {
+            return 0;
+        }
+        return reinterpret_cast<std::uintptr_t>(context->prefilter);
+    } catch (...) {
+        return 0;
+    }
+}
+
+void write_fast_settle_report(const hbfsim_context* context) noexcept
+{
+    try {
+        if (context->settle_area == nullptr || context->report_dir.empty() ||
+            ::cudaDeviceSynchronize() != cudaSuccess) {
+            return;
+        }
+        hbfsim::fast_settle::Descriptor d{};
+        hbfsim::fast_settle::Totals t{};
+        if (::cudaMemcpy(&d, context->settle_area, sizeof(d), cudaMemcpyDeviceToHost) !=
+                cudaSuccess ||
+            ::cudaMemcpy(&t, static_cast<std::byte*>(context->settle_area) +
+                                 offsetof(hbfsim::fast_settle::Area, totals),
+                         sizeof(t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return;
+        }
+        std::ofstream out(std::filesystem::path(context->report_dir) / "fast-settle-report.json");
+        out << "{\n  \"schema\": \"hbfsim-fast-settle-report-v1\",\n"
+            << "  \"mode\": \"" << (d.mode == 1 ? "accumulate" : "apply") << "\",\n"
+            << "  \"hull_pages\": " << d.hull_pages << ",\n"
+            << "  \"page_bytes\": " << (1ULL << d.page_shift) << ",\n"
+            << "  \"misaligned_ranges\": " << d.misaligned_ranges << ",\n"
+            << "  \"page_service_ns\": " << d.page_service_ns << ",\n"
+            << "  \"stack_transfer_ns\": " << d.stack_transfer_ns << ",\n"
+            << "  \"stacks\": " << d.stacks << ",\n"
+            << "  \"sm_count\": " << d.sm_count << ",\n"
+            << "  \"max_threads_per_sm\": " << d.max_threads_per_sm << ",\n"
+            << "  \"max_blocks_per_sm\": " << d.max_blocks_per_sm << ",\n"
+            << "  \"max_smem_per_sm\": " << d.max_smem_per_sm << ",\n"
+            << "  \"reserved_smem_per_block\": " << d.reserved_smem_per_block << ",\n"
+            << "  \"max_regs_per_sm\": " << d.max_regs_per_sm << ",\n"
+            << "  \"launches\": " << t.launches << ",\n"
+            << "  \"pages\": " << t.pages << ",\n"
+            << "  \"delay_ns\": " << t.delay_ns << ",\n"
+            << "  \"realized_ns\": " << t.realized_ns << ",\n"
+            << "  \"max_chain\": " << t.max_chain << ",\n"
+            << "  \"timeouts\": " << t.timeouts << "\n}\n";
+    } catch (...) {
+    }
+}
+
+void free_fast_settle(hbfsim_context* context) noexcept
+{
+    for (auto* p : context->settle_retired_states) (void)::cudaFree(p);
+    context->settle_retired_states.clear();
+    if (context->settle_states != nullptr) (void)::cudaFree(context->settle_states);
+    if (context->settle_area != nullptr) (void)::cudaFree(context->settle_area);
+    context->settle_states = nullptr;
+    context->settle_area = nullptr;
+    context->settle_states_capacity = 0;
+}
+
+// RangeTable snapshot writer (range_table.hpp): keeps the device copy of the
+// range table that the device helper reads instead of the host-mapped table
+// (src/cuda_runtime/device/control_snapshot.cuh). Sequence lock: odd while
+// the copy changes, even and larger once it is complete.
+bool write_control_snapshot(void* opaque,
+                            const host_service::SharedRangeRecord* records,
+                            std::uint32_t count, bool stable) noexcept
+{
+    auto* context = static_cast<hbfsim_context*>(opaque);
+    if (context == nullptr || context->device_timing_state == nullptr ||
+        count > host_service::kRangeCapacity) {
+        return false;
+    }
+    auto* snapshot = control_snapshot_of(context);
+    auto& sequence = context->control_snapshot_sequence;
+    const auto odd = (sequence & 1U) != 0 ? sequence : sequence + 1;
+    if (::cudaMemcpy(&snapshot->head.sequence, &odd, sizeof(odd),
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    sequence = odd;
+    if (!stable) {
+        return true;
+    }
+    if (count != 0 &&
+        ::cudaMemcpy(snapshot->ranges, records,
+                     sizeof(host_service::SharedRangeRecord) * count,
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    // The header's fixed fields, which the helper then reads from device
+    // memory; its dynamic fields in the copy are never read.
+    if (context->control_mapping == MAP_FAILED) {
+        return false;
+    }
+    ControlView control(context->control_mapping, context->control_bytes);
+    if (::cudaMemcpy(&snapshot->header, control.header(),
+                     sizeof(host_service::SharedControlHeader),
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    host_service::ControlSnapshotHead head{};
+    head.magic = host_service::kControlSnapshotMagic;
+    head.sequence = odd;
+    head.control_address = reinterpret_cast<std::uintptr_t>(context->device_control);
+    head.generation = context->control_generation;
+    head.range_count = count;
+    head.envelope_begin = count == 0 ? UINT64_MAX : records[0].base;
+    head.envelope_end = 0;
+    // One snapshot slot, two users: the settle area unless the pre-filter
+    // is requested and the process uses the helper (the PTX pass makes the
+    // same choice, src/ptxpass_hbf/plugin.cpp).
+    head.fast_area_address =
+        prefilter_owns_fast_area()
+            ? rebuild_fast_prefilter(context, snapshot, records, count)
+            : update_fast_settle(context, records, count, *control.header());
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto end = records[i].length > UINT64_MAX - records[i].base
+                             ? UINT64_MAX
+                             : records[i].base + records[i].length;
+        head.envelope_end = end > head.envelope_end ? end : head.envelope_end;
+    }
+    const auto even = odd + 1;
+    if (::cudaMemcpy(&snapshot->head, &head, sizeof(head),
+                     cudaMemcpyHostToDevice) != cudaSuccess ||
+        ::cudaMemcpy(&snapshot->head.sequence, &even, sizeof(even),
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+    sequence = even;
+    return true;
+}
+#endif
 
 bool launch_gate_available(const hbfsim_context* context) noexcept
 {
@@ -191,9 +583,10 @@ void launch_gate_quarantine(hbfsim_context* context,
 }
 
 // Startup readiness is distinct from per-request timeout. The MQSim engine is
-// constructed before hbfsimd publishes its first heartbeat and can require
-// several seconds on a loaded host.
-constexpr auto kDaemonStartupTimeout = std::chrono::seconds(10);
+// constructed before hbfsimd publishes its first heartbeat. For the shipped
+// cd8p-vmem-p50 geometry (1.92 TB, 4 KiB pages) that takes about 11 s and
+// 15 GB on a 64-core host, longer on a loaded one.
+constexpr auto kDaemonStartupTimeout = std::chrono::seconds(60);
 
 struct ContextAdmission {
     std::mutex mutex;
@@ -317,11 +710,93 @@ void erase_context_admission(
 
 enum class ReleaseResult { destroyed, retryable, quarantined };
 
+// Fixed, intentionally non-owning retention roots: quarantined contexts are
+// never destroyed by static C++ teardown while their worker may be blocked.
+// Reserve before spawning so even startup-failure quarantine remains visible.
+std::array<std::atomic<hbfsim_context*>,64> program_contexts{};
+bool retain_program_context(hbfsim_context* context) noexcept
+{
+    for(std::size_t i=0;i<program_contexts.size();++i) {
+        hbfsim_context* expected=nullptr;
+        if(program_contexts[i].compare_exchange_strong(expected,context)) {
+            context->capacity_registry_slot=i;return true;
+        }
+    }
+    return false;
+}
+
+std::chrono::steady_clock::time_point program_deadline(hbfsim_context* context)
+{
+    const auto limit=static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()/2);
+    return std::chrono::steady_clock::now()+std::chrono::nanoseconds(
+        std::min(context->request_timeout_ns,limit));
+}
+
+bool lock_capacity_until(hbfsim_context* context,
+    std::unique_lock<std::mutex>& lock,
+    std::chrono::steady_clock::time_point deadline)
+{
+    if(!context->capacity_programs) {lock.lock();return true;}
+    while(!lock.try_lock()) {
+        if(std::chrono::steady_clock::now()>=deadline)return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return true;
+}
+
 int process_status(hbfsim_context* context) noexcept;
 std::uint64_t monotonic_ns();
 RequestStatus submit_capacity_program(hbfsim_context* context,
                                       std::uint32_t range_id,
                                       std::uint64_t global_page) noexcept;
+
+RequestStatus flush_capacity_bounded(hbfsim_context* context,
+    std::optional<std::uint32_t> range,
+    std::chrono::steady_clock::time_point deadline)
+{
+    auto* table=context->capacity_programs.get();
+    if (!table || !context->capacity) return RequestStatus::IoError;
+    if (table->header()->fault.load() || context->capacity_quarantined)
+        return RequestStatus::IoError;
+    const bool previously_closed=table->header()->admission_closed.exchange(1,
+        std::memory_order_acq_rel)!=0;
+    // Wait for daemon handoff preparation to leave before asking the worker
+    // to enqueue explicit Programs back to that same daemon.
+    while(table->header()->active_demands.load(std::memory_order_acquire)) {
+        if(std::chrono::steady_clock::now()>=deadline) {
+            context->capacity_quarantined=true;return RequestStatus::Timeout;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    const auto status=previously_closed ? RequestStatus::Ready : context->capacity->flush_until(
+        [context](std::uint32_t range_id,std::uint64_t page) {
+            return submit_capacity_program(context,range_id,page);
+        },range,deadline);
+    if(status!=RequestStatus::Ready) {
+        context->capacity_quarantined=true;return status;
+    }
+    while (table->unresolved(range)) {
+        table->reclaim_acked();
+        if (!table->unresolved(range)) break;
+        if(table->header()->fault.load() || std::chrono::steady_clock::now()>=deadline) {
+            context->capacity_quarantined=true;
+            return table->header()->fault.load()?RequestStatus::IoError:RequestStatus::Timeout;
+        }
+        if(process_status(context)!=HBFSIM_OK) {
+            for(std::uint32_t i=0;i<table->capacity();++i)
+                if(auto key=table->key_at(i))
+                    table->mark_unknown(*key,host_service::ProgramFailure::PeerLost);
+            context->capacity_quarantined=true;return RequestStatus::DaemonLost;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    if(previously_closed) {
+        context->capacity_quarantined=true;
+        return RequestStatus::Timeout;
+    }
+    table->header()->admission_closed.store(0,std::memory_order_release);
+    return RequestStatus::Ready;
+}
 
 int public_capacity_status(RequestStatus status) noexcept
 {
@@ -438,6 +913,22 @@ struct UcieLaunchOptions {
     std::string placement_manifest;
     std::string wait_mode;
 };
+
+// HBFSIM_HBF_WAIT_MODE selects the matched zero-delay control of the
+// GPU-local FAST path: "nominal" (default) waits until each modeled target,
+// "zero_injected" runs the same timing path and skips only the wait. Returns
+// nullopt for an unknown value.
+std::optional<bool> configured_hbf_zero_injected_wait()
+{
+    const auto* mode = std::getenv("HBFSIM_HBF_WAIT_MODE");
+    if (mode == nullptr || std::string_view(mode) == "nominal") {
+        return false;
+    }
+    if (std::string_view(mode) == "zero_injected") {
+        return true;
+    }
+    return std::nullopt;
+}
 
 std::optional<UcieLaunchOptions> configured_ucie_launch_options()
 {
@@ -561,6 +1052,71 @@ void reap_or_terminate(hbfsim_context* context) noexcept
     context->daemon_pid = -1;
 }
 
+
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+// Best-effort per-pool counter report written when a context with
+// architecture pools is released (docs/reference/arch-pools.md). Counter
+// semantics are those of hbfsim::arch::PoolCounters.
+void write_arch_pool_report(const hbfsim_context* context) noexcept
+{
+    try {
+        hbfsim::arch::ArchPoolTable table{};
+        if (context->arch_pool_table == nullptr || context->report_dir.empty() ||
+            ::cudaDeviceSynchronize() != cudaSuccess ||
+            ::cudaMemcpy(&table, context->arch_pool_table, sizeof(table),
+                         cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return;
+        }
+        std::ofstream out(std::filesystem::path(context->report_dir) /
+                          "arch-pool-report.json");
+        const auto modeled_cache_bytes =
+            static_cast<std::uint64_t>(table.cache.sets) * table.cache.ways *
+            table.cache.page_bytes;
+        out << "{\n  \"schema\": \"hbfsim-arch-pool-report-v1\",\n"
+            << "  \"time_scale\": "
+            << (context->profile ? context->profile->time_scale : 0) << ",\n"
+            << "  \"default_pool\": " << table.default_pool << ",\n"
+            << "  \"cache\": {\"enabled\": "
+            << ((table.flags & hbfsim::arch::kTableCacheEnabled) ? "true" : "false")
+            << ", \"sets\": " << table.cache.sets << ", \"ways\": "
+            << table.cache.ways << ", \"policy\": " << table.cache.policy
+            << ", \"page_bytes\": " << table.cache.page_bytes
+            << ", \"modeled_bytes\": " << modeled_cache_bytes << "},\n"
+            << "  \"charge_filter\": {\"enabled\": "
+            << ((table.flags & hbfsim::arch::kTableFilterEnabled) ? "true" : "false")
+            << ", \"sets\": " << table.filter.sets << ", \"ways\": "
+            << table.filter.ways << "},\n  \"pools\": [";
+        bool first = true;
+        for (std::uint32_t id = 0; id < hbfsim::arch::kMaxPools; ++id) {
+            const auto& p = table.pools[id];
+            if ((p.flags & hbfsim::arch::kPoolPresent) == 0) {
+                continue;
+            }
+            const auto& c = table.counters[id];
+            out << (first ? "\n" : ",\n") << "    {\"id\": " << id
+                << ", \"kind\": " << p.kind << ", \"flags\": " << p.flags
+                << ", \"requests\": " << c.requests
+                << ", \"demand_requests\": " << c.demand_requests
+                << ", \"prefetch_requests\": " << c.prefetch_requests
+                << ", \"bytes\": " << c.bytes
+                << ", \"service_ns\": " << c.service_ns
+                << ", \"link_bytes\": " << c.link_bytes
+                << ", \"shared_native_bytes\": " << c.shared_native_bytes
+                << ", \"cache_hits\": " << c.cache_hits
+                << ", \"cache_inflight_hits\": " << c.cache_inflight_hits
+                << ", \"cache_misses\": " << c.cache_misses
+                << ", \"cache_evictions\": " << c.cache_evictions
+                << ", \"filter_repeats\": " << c.filter_repeats
+                << ", \"prefetch_already_present\": "
+                << c.prefetch_already_present << "}";
+            first = false;
+        }
+        out << "\n  ]\n}\n";
+    } catch (...) {
+    }
+}
+#endif
+
 ReleaseResult release_context(hbfsim_context* context,
                               bool request_shutdown) noexcept
 {
@@ -568,6 +1124,7 @@ ReleaseResult release_context(hbfsim_context* context,
         return ReleaseResult::destroyed;
     }
     std::uintptr_t retire_token = 0;
+    bool program_flushed=false;
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
     if (context->timing_owner_active) {
         if (!launch_gate_available(context)) {
@@ -606,7 +1163,15 @@ ReleaseResult release_context(hbfsim_context* context,
             quarantine();
             return ReleaseResult::quarantined;
         }
-        if (context->capacity &&
+        if(context->capacity_programs && context->capacity) {
+            auto deadline=context->capacity_close_deadline;
+            if(deadline==std::chrono::steady_clock::time_point{})deadline=program_deadline(context);
+            if(flush_capacity_bounded(context,{},deadline)!=RequestStatus::Ready) {
+                quarantine();return ReleaseResult::quarantined;
+            }
+            program_flushed=true;
+        }
+        if (!context->capacity_programs && context->capacity &&
             context->capacity->flush(
                 [context](std::uint32_t range_id,
                           std::uint64_t global_page) {
@@ -624,8 +1189,18 @@ ReleaseResult release_context(hbfsim_context* context,
         control.header()->control_generation = 0;
     }
 #endif
+    if(context->capacity_programs && context->capacity) {
+        auto deadline=context->capacity_close_deadline;
+        if(deadline==std::chrono::steady_clock::time_point{})deadline=program_deadline(context);
+        if((!program_flushed && flush_capacity_bounded(context,{},deadline)!=RequestStatus::Ready) ||
+            context->capacity->stop_until(deadline)!=RequestStatus::Ready) {
+            context->capacity_quarantined=true;
+            // Retained admission owns live worker/table/CUDA resources.
+            return ReleaseResult::quarantined;
+        }
+    }
     if (context->capacity) {
-        context->capacity->stop();
+        if(!context->capacity_programs)context->capacity->stop();
         for (auto& mapping : context->capacity_mappings) {
             if (mapping) {
                 if (!mapping->logical_range.release()) {
@@ -665,9 +1240,79 @@ ReleaseResult release_context(hbfsim_context* context,
                                        std::memory_order_release);
         }
     }
-    reap_or_terminate(context);
+    if(context->capacity_programs && context->daemon_pid>0) {
+        auto deadline=context->capacity_close_deadline;
+        if(deadline==std::chrono::steady_clock::time_point{})deadline=program_deadline(context);
+        bool reaped=false;
+        const auto term_at=std::chrono::steady_clock::now()+
+            (deadline-std::chrono::steady_clock::now())/2;
+        bool term_sent=false;
+        while(std::chrono::steady_clock::now()<deadline) {
+            int status=0;
+            const auto result=::waitpid(context->daemon_pid,&status,WNOHANG);
+            if(result==context->daemon_pid || (result<0 && errno==ECHILD)) {
+                reaped=true;context->daemon_pid=-1;break;
+            }
+            if(!term_sent && std::chrono::steady_clock::now()>=term_at) {
+                (void)::kill(context->daemon_pid,SIGTERM);term_sent=true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if(!reaped) {
+            (void)::kill(context->daemon_pid,SIGKILL);
+            int status=0;
+            const auto result=::waitpid(context->daemon_pid,&status,WNOHANG);
+            if(result!=context->daemon_pid && !(result<0 && errno==ECHILD)) {
+                context->capacity_quarantined=true;return ReleaseResult::quarantined;
+            }
+            context->daemon_pid=-1;
+        }
+    } else reap_or_terminate(context);
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    if (context->arch_pool_table != nullptr) {
+        if (!cuda_domain_is_current(context->cuda_context,
+                                    context->device_ordinal)) {
+            if (retire_token != 0) {
+                launch_gate_quarantine(context, retire_token);
+            }
+            return ReleaseResult::quarantined;
+        }
+        if (context->daemon_ready) {
+            write_arch_pool_report(context);
+        }
+        if (::cudaFree(context->arch_pool_table) != cudaSuccess) {
+            if (retire_token != 0) {
+                launch_gate_quarantine(context, retire_token);
+            }
+            return ReleaseResult::quarantined;
+        }
+        context->arch_pool_table = nullptr;
+        context->arch_pool_allocation_bytes = 0;
+        if (context->control_mapping != MAP_FAILED) {
+            ControlView control(context->control_mapping,
+                                context->control_bytes);
+            control.header()->reserved_device_state
+                [hbfsim::arch::kHeaderTableAddressSlot] = 0;
+            control.header()->reserved_device_state
+                [hbfsim::arch::kHeaderTableBytesSlot] = 0;
+        }
+    }
+    if (context->settle_area != nullptr || context->settle_states != nullptr) {
+        if (context->daemon_ready) {
+            write_fast_settle_report(context);
+        }
+        free_fast_settle(context);
+    }
     if (context->device_timing_state != nullptr) {
+        if (context->ranges) {
+            (void)context->ranges->set_snapshot_writer(nullptr, nullptr);
+        }
+        if (context->prefilter != nullptr &&
+            cuda_domain_is_current(context->cuda_context, context->device_ordinal) &&
+            ::cudaFree(context->prefilter) == cudaSuccess) {
+            context->prefilter = nullptr;
+            context->prefilter_bytes = 0;
+        }
         if (!cuda_domain_is_current(context->cuda_context,
                                     context->device_ordinal) ||
             ::cudaFree(context->device_timing_state) != cudaSuccess) {
@@ -714,6 +1359,16 @@ ReleaseResult release_context(hbfsim_context* context,
         (void)::close(context->control_fd);
         context->control_fd = -1;
     }
+    context->capacity_programs.reset();
+    if(context->capacity_program_mapping!=MAP_FAILED) {
+        ::munmap(context->capacity_program_mapping,context->capacity_program_bytes);
+        context->capacity_program_mapping=MAP_FAILED;
+    }
+    if(context->capacity_program_fd>=0) {
+        ::close(context->capacity_program_fd);context->capacity_program_fd=-1;
+    }
+    if(context->capacity_registry_slot<program_contexts.size())
+        program_contexts[context->capacity_registry_slot].store(nullptr);
     delete context;
     return ReleaseResult::destroyed;
 }
@@ -723,6 +1378,8 @@ int process_status(hbfsim_context* context) noexcept
     if (context == nullptr || context->control_mapping == MAP_FAILED) {
         return HBFSIM_INVALID_ARGUMENT;
     }
+    if(context->capacity_programs && (context->capacity_quarantined.load() ||
+        context->capacity_programs->header()->fault.load()))return HBFSIM_IO_ERROR;
     std::lock_guard lock(context->process_mutex);
     ControlView control(context->control_mapping, context->control_bytes);
     const auto fault = host_service::atomic_load(control.header()->fault,
@@ -794,6 +1451,7 @@ int spawn_daemon(hbfsim_context* context, const hbfsim_options* options,
         return HBFSIM_IO_ERROR;
     }
     const std::string fd_text = std::to_string(context->control_fd);
+    const std::string program_fd_text=std::to_string(context->capacity_program_fd);
     std::vector<char*> arguments{
         const_cast<char*>(executable.c_str()),
         const_cast<char*>("--profile"),
@@ -803,6 +1461,13 @@ int spawn_daemon(hbfsim_context* context, const hbfsim_options* options,
         const_cast<char*>("--report-dir"),
         const_cast<char*>(options->report_dir),
     };
+    if(context->capacity_programs) {
+        const auto flags=::fcntl(context->capacity_program_fd,F_GETFD);
+        if(flags<0 || !(flags&FD_CLOEXEC))return HBFSIM_IO_ERROR;
+        arguments.insert(arguments.end(),{
+            const_cast<char*>("--capacity-program-fd"),
+            const_cast<char*>(program_fd_text.c_str())});
+    }
     if (ucie) {
         arguments.insert(arguments.end(), {
             const_cast<char*>("--backend"), const_cast<char*>("ucie"),
@@ -833,6 +1498,7 @@ int spawn_daemon(hbfsim_context* context, const hbfsim_options* options,
     auto* const argument_data = arguments.data();
     auto* const environment_data = environment.data();
     const auto control_fd = context->control_fd;
+    const auto program_fd=context->capacity_program_fd;
     if (before_fork != nullptr) {
         before_fork(control_fd, hook_state);
     }
@@ -843,7 +1509,36 @@ int spawn_daemon(hbfsim_context* context, const hbfsim_options* options,
             ::getppid() != expected_parent) {
             ::_exit(125);
         }
-        close_inherited_fds_for_test(control_fd, false);
+        if(program_fd>=0) {
+            // Two preselected descriptors; no allocation/locks after fork.
+            const auto lower=std::min(control_fd,program_fd);
+            const auto upper=std::max(control_fd,program_fd);
+#if defined(SYS_close_range)
+            bool closed=true;
+            if(lower>3)closed=::syscall(SYS_close_range,3U,
+                    static_cast<unsigned>(lower-1),0U)==0;
+            const auto middle=std::max(3,lower+1);
+            if(upper>middle)closed=(::syscall(SYS_close_range,
+                    static_cast<unsigned>(middle),static_cast<unsigned>(upper-1),0U)==0)&&closed;
+            closed=(::syscall(SYS_close_range,static_cast<unsigned>(std::max(3,upper+1)),
+                    std::numeric_limits<unsigned>::max(),0U)==0)&&closed;
+#else
+            bool closed=false;
+#endif
+            if(!closed) {
+                struct rlimit limit{};
+                std::uint64_t maximum=65536;
+#if defined(SYS_getrlimit)
+                if(::syscall(SYS_getrlimit,RLIMIT_NOFILE,&limit)==0)
+                    maximum=limit.rlim_cur==RLIM_INFINITY?1048576:limit.rlim_cur;
+#endif
+                for(int fd=3;static_cast<std::uint64_t>(fd)<maximum;++fd)
+                    if(fd!=control_fd && fd!=program_fd)(void)::close(fd);
+            }
+            const auto flags=::fcntl(program_fd,F_GETFD);
+            if(flags<0 || !(flags&FD_CLOEXEC) ||
+                ::fcntl(program_fd,F_SETFD,flags&~FD_CLOEXEC))::_exit(126);
+        } else close_inherited_fds_for_test(control_fd, false);
         const auto child_descriptor_flags = ::fcntl(control_fd, F_GETFD);
         if (child_descriptor_flags < 0 ||
             ::fcntl(control_fd, F_SETFD,
@@ -880,10 +1575,24 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         options->mode != HBFSIM_MODEL_HYBRID) {
         return HBFSIM_INVALID_ARGUMENT;
     }
+    // The zero-injected FAST control waits nowhere; the reference and hybrid
+    // paths (and the UCIe backend, which has its own wait mode) wait in the
+    // host service, so the control is rejected there.
+    const auto hbf_zero_wait = configured_hbf_zero_injected_wait();
+    if (!hbf_zero_wait ||
+        (*hbf_zero_wait && (ucie || options->mode != HBFSIM_MODEL_FAST))) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
     hbfsim::Profile profile;
     try {
         profile = hbfsim::load_profile(options->profile_path);
     } catch (const hbfsim::ProfileError&) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    // Architecture pools exist only on the GPU-local FAST path; the reference
+    // and hybrid paths time requests in the host MQSim service, which knows
+    // one device only.
+    if (!profile.pools.empty() && options->mode != HBFSIM_MODEL_FAST) {
         return HBFSIM_INVALID_ARGUMENT;
     }
     const auto executable = resolve_executable(daemon_path);
@@ -902,6 +1611,7 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         return HBFSIM_IO_ERROR;
     }
     context->request_timeout_ns = options->request_timeout_ns;
+    context->report_dir = options->report_dir;
     context->profile = std::unique_ptr<Profile>(
         new (std::nothrow) Profile(profile));
     if (!context->profile) {
@@ -935,7 +1645,39 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         release_context(context.release(), false);
         return HBFSIM_IO_ERROR;
     }
-    if (ucie && ucie->wait_mode == "zero") {
+    if (const auto* enabled=std::getenv("HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS");
+        enabled && std::string_view(enabled)!="0") {
+        if(std::string_view(enabled)!="1" || !options->request_timeout_ns || ucie) {
+            release_context(context.release(),false);return HBFSIM_INVALID_ARGUMENT;
+        }
+        if(!retain_program_context(context.get())) {
+            release_context(context.release(),false);return HBFSIM_IO_ERROR;
+        }
+        using Table=host_service::CapacityProgramObligationTable;
+        context->capacity_program_bytes=Table::region_bytes(control.header()->page_capacity);
+        context->capacity_program_fd=create_memfd();
+        if(context->capacity_program_fd<0 || !context->capacity_program_bytes ||
+            ::ftruncate(context->capacity_program_fd,static_cast<off_t>(context->capacity_program_bytes)) ||
+            ::fcntl(context->capacity_program_fd,F_ADD_SEALS,required_seals)) {
+            release_context(context.release(),false);return HBFSIM_IO_ERROR;
+        }
+        context->capacity_program_mapping=::mmap(nullptr,context->capacity_program_bytes,
+            PROT_READ|PROT_WRITE,MAP_SHARED,context->capacity_program_fd,0);
+        if(context->capacity_program_mapping==MAP_FAILED) {
+            release_context(context.release(),false);return HBFSIM_IO_ERROR;
+        }
+        try {
+            context->capacity_programs=std::make_unique<Table>(
+                context->capacity_program_mapping,context->capacity_program_bytes);
+        } catch(...) {release_context(context.release(),false);return HBFSIM_IO_ERROR;}
+        // Per-context nonpersistent session identity, never a host/GPU gate.
+        std::uint64_t session=0;
+        if(::getrandom(&session,sizeof(session),GRND_NONBLOCK)!=static_cast<ssize_t>(sizeof(session)) ||
+            !session || !context->capacity_programs->initialize(control.header()->page_capacity,session)) {
+            release_context(context.release(),false);return HBFSIM_IO_ERROR;
+        }
+    }
+    if ((ucie && ucie->wait_mode == "zero") || *hbf_zero_wait) {
         hbfsim::host_service::atomic_store(
             control.header()->reserved0,
             hbfsim::host_service::kControlZeroInjectedWait,
@@ -1027,12 +1769,24 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         if (host_native_atomic == 0) {
             hbfsim::host_service::DeviceTimingState initial{};
             initial.magic = hbfsim::host_service::kDeviceTimingStateMagic;
+            // The timing state is followed by the device-only wait track,
+            // which starts zeroed (no launch, no warp seen).
+            const std::vector<std::byte> zero_track(
+                sizeof(hbfsim::host_service::DeviceWaitTrack));
+            const hbfsim::host_service::ControlSnapshotHead zero_head{};
             if (::cudaMalloc(
                     reinterpret_cast<void**>(&context->device_timing_state),
-                    sizeof(initial)) != cudaSuccess ||
+                    hbfsim::host_service::kDeviceStateBytes) != cudaSuccess ||
                 ::cudaMemcpy(context->device_timing_state, &initial,
                              sizeof(initial), cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+                    cudaSuccess ||
+                ::cudaMemcpy(context->device_timing_state + 1,
+                             zero_track.data(), zero_track.size(),
+                             cudaMemcpyHostToDevice) != cudaSuccess ||
+                // The range-table copy starts unusable (magic 0).
+                ::cudaMemcpy(&hbfsim::runtime::control_snapshot_of(context.get())->head,
+                             &zero_head, sizeof(zero_head),
+                             cudaMemcpyHostToDevice) != cudaSuccess) {
                 context->device_state_poisoned =
                     context->device_timing_state != nullptr;
                 release_context(context.release(), false);
@@ -1042,7 +1796,8 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
             control.header()->device_state_address =
                 reinterpret_cast<std::uintptr_t>(
                     context->device_timing_state);
-            control.header()->device_state_bytes = sizeof(initial);
+            control.header()->device_state_bytes =
+                hbfsim::host_service::kDeviceStateBytes;
             control.header()->producer_mode =
                 hbfsim::host_service::kProducerModeGpuExclusive;
         } else {
@@ -1154,6 +1909,49 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
             control.header()->device_state_generation =
                 context->control_generation;
         }
+        if (!profile.pools.empty()) {
+            // Table and tag arrays live in device memory and are touched only
+            // by device atomics; the header slots tell the helper where.
+            std::optional<hbfsim::ArchPoolImage> image;
+            try {
+                image = hbfsim::make_arch_pool_image(
+                    profile, context->control_generation, 0);
+            } catch (const hbfsim::ProfileError&) {
+                release_context(context.release(), false);
+                return HBFSIM_INVALID_ARGUMENT;
+            }
+            void* allocation = nullptr;
+            if (::cudaMalloc(&allocation, image->allocation_bytes) !=
+                cudaSuccess) {
+                release_context(context.release(), false);
+                return HBFSIM_CUDA_ERROR;
+            }
+            context->arch_pool_table = allocation;
+            context->arch_pool_allocation_bytes = image->allocation_bytes;
+            image = hbfsim::make_arch_pool_image(
+                profile, context->control_generation,
+                reinterpret_cast<std::uintptr_t>(allocation));
+            if (::cudaMemset(allocation, 0, image->allocation_bytes) !=
+                    cudaSuccess ||
+                ::cudaMemcpy(allocation, &image->table, sizeof(image->table),
+                             cudaMemcpyHostToDevice) != cudaSuccess ||
+                ::cudaDeviceSynchronize() != cudaSuccess) {
+                release_context(context.release(), false);
+                return HBFSIM_CUDA_ERROR;
+            }
+            control.header()->reserved_device_state
+                [hbfsim::arch::kHeaderTableAddressSlot] =
+                reinterpret_cast<std::uintptr_t>(allocation);
+            control.header()->reserved_device_state
+                [hbfsim::arch::kHeaderTableBytesSlot] = sizeof(image->table);
+        }
+        if (context->gpu_exclusive_producer) {
+            // After every fixed header field (pool table slots included) is
+            // set. A failure leaves the copy unusable; the helper then reads
+            // the host-mapped header and table (slower, same results).
+            (void)context->ranges->set_snapshot_writer(
+                hbfsim::runtime::write_control_snapshot, context.get());
+        }
 
 #else
         release_context(context.release(), false);
@@ -1183,6 +1981,14 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         return HBFSIM_IO_ERROR;
     }
     context->daemon_ready = true;
+    if(context->capacity_programs) {
+        auto* h=context->capacity_programs->header();
+        if(!h->peer_ready.load(std::memory_order_acquire) ||
+            h->peer_version.load()!=host_service::CapacityProgramObligationTable::version ||
+            h->peer_session.load()!=h->session) {
+            release_context(context.release(),true);return HBFSIM_IO_ERROR;
+        }
+    }
     if (!register_context_admission(context.get())) {
         (void)release_context(context.release(), true);
         return HBFSIM_IO_ERROR;
@@ -1455,6 +2261,17 @@ int submit_for_test(hbfsim_context* context, const HbfRequest& request,
 int control_fd_for_test(hbfsim_context* context) noexcept
 {
     return context == nullptr ? -1 : context->control_fd;
+}
+
+int capacity_program_fd_for_test(hbfsim_context* context) noexcept
+{
+    return context?context->capacity_program_fd:-1;
+}
+std::size_t capacity_program_context_count_for_test() noexcept
+{
+    std::size_t result=0;
+    for(const auto& context:program_contexts)if(context.load())++result;
+    return result;
 }
 
 int register_device_with_gate_for_test(
@@ -1789,7 +2606,7 @@ extern "C" int hbfsim_map_file(hbfsim_context* context, const char* path,
         if (!context->capacity) {
             context->capacity = hbfsim::runtime::CapacityRuntime::create(
                 *context->profile, control, context->cuda_context,
-                context->device_ordinal);
+                context->device_ordinal,context->capacity_programs.get());
             if (!context->capacity) {
                 return HBFSIM_CUDA_ERROR;
             }
@@ -1921,11 +2738,17 @@ extern "C" int hbfsim_flush(hbfsim_context* context)
         return HBFSIM_CUDA_ERROR;
     }
 #endif
-    std::lock_guard lifecycle(context->capacity_mutex);
+    const auto deadline=hbfsim::runtime::program_deadline(context);
+    std::unique_lock lifecycle(context->capacity_mutex,std::defer_lock);
+    if(!hbfsim::runtime::lock_capacity_until(context,lifecycle,deadline))return HBFSIM_TIMEOUT;
     if (!context->capacity) {
         return HBFSIM_OK;
     }
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    if(context->capacity_programs)
+        return hbfsim::runtime::public_capacity_status(
+            hbfsim::runtime::flush_capacity_bounded(context,{},
+                deadline));
     const auto status = context->capacity->flush(
         [context](std::uint32_t range_id, std::uint64_t global_page) {
             return hbfsim::runtime::submit_capacity_program(
@@ -1974,7 +2797,8 @@ extern "C" int hbfsim_get_stats(hbfsim_context* context,
             header->device_state_address !=
                 reinterpret_cast<std::uintptr_t>(
                     context->device_timing_state) ||
-            header->device_state_bytes != sizeof(state) ||
+            header->device_state_bytes !=
+                hbfsim::host_service::kDeviceStateBytes ||
             header->device_state_generation !=
                 context->control_generation) {
             return HBFSIM_CUDA_ERROR;
@@ -2004,6 +2828,63 @@ extern "C" int hbfsim_get_stats(hbfsim_context* context,
             header->fast_modeled_ns, std::memory_order_acquire),
     };
     return HBFSIM_OK;
+}
+
+extern "C" int hbfsim_get_wait_stats(hbfsim_context* context,
+                                     hbfsim_wait_stats* out)
+{
+    if (context == nullptr || out == nullptr) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    hbfsim::runtime::ContextOperation operation(context);
+    if (!operation || context->control_mapping == MAP_FAILED) {
+        return HBFSIM_IO_ERROR;
+    }
+    hbfsim::host_service::ControlView control(context->control_mapping,
+                                               context->control_bytes);
+    if (!control.valid()) {
+        return HBFSIM_IO_ERROR;
+    }
+    const auto* header = control.header();
+    if (!context->gpu_exclusive_producer) {
+        // Without a CUDA context no kernel can wait; with host-native atomics
+        // the device keeps no wait counters.
+        if (context->cuda_context == 0) {
+            *out = {};
+            return HBFSIM_OK;
+        }
+        return HBFSIM_UNSUPPORTED;
+    }
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    if (context->device_timing_state == nullptr ||
+        context->device_state_poisoned ||
+        !hbfsim::runtime::cuda_domain_is_current(
+            context->cuda_context, context->device_ordinal) ||
+        ::cudaDeviceSynchronize() != cudaSuccess) {
+        return HBFSIM_CUDA_ERROR;
+    }
+    hbfsim::host_service::DeviceTimingState state{};
+    if (::cudaMemcpy(&state, context->device_timing_state, sizeof(state),
+                     cudaMemcpyDeviceToHost) != cudaSuccess ||
+        state.magic != hbfsim::host_service::kDeviceTimingStateMagic ||
+        state.generation != context->control_generation ||
+        state.poisoned != 0 ||
+        header->producer_mode !=
+            hbfsim::host_service::kProducerModeGpuExclusive ||
+        header->device_state_bytes !=
+            hbfsim::host_service::kDeviceStateBytes) {
+        return HBFSIM_CUDA_ERROR;
+    }
+    *out = {
+        .wait_events = state.wait_events,
+        .charged_wait_ns = state.charged_wait_ns,
+        .realized_wait_ns = state.realized_wait_ns,
+        .critical_wait_ns = state.critical_wait_ns,
+    };
+    return HBFSIM_OK;
+#else
+    return HBFSIM_CUDA_ERROR;
+#endif
 }
 
 extern "C" int hbfsim_get_capacity_stats_v1(
@@ -2073,7 +2954,9 @@ extern "C" int hbfsim_unregister(hbfsim_context* context, void* range_base)
     if (process != HBFSIM_OK) {
         return process;
     }
-    std::lock_guard lifecycle(context->capacity_mutex);
+    const auto deadline=hbfsim::runtime::program_deadline(context);
+    std::unique_lock lifecycle(context->capacity_mutex,std::defer_lock);
+    if(!hbfsim::runtime::lock_capacity_until(context,lifecycle,deadline))return HBFSIM_TIMEOUT;
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
     if (!hbfsim::runtime::cuda_domain_is_current(context->cuda_context,
                                                  context->device_ordinal) ||
@@ -2141,7 +3024,8 @@ extern "C" int hbfsim_unregister(hbfsim_context* context, void* range_base)
         hbfsim_context* context;
         hbfsim::runtime::CapacityMapping* mapping;
         int failure{HBFSIM_IO_ERROR};
-    } transaction{context, found->get()};
+        std::chrono::steady_clock::time_point deadline;
+    } transaction{context, found->get(),HBFSIM_IO_ERROR,deadline};
     const auto remove = +[](
                             const hbfsim::host_service::SharedRangeRecord&
                                 record,
@@ -2158,7 +3042,11 @@ extern "C" int hbfsim_unregister(hbfsim_context* context, void* range_base)
             auto& pending = *static_cast<GateRemoval*>(state);
             auto& transaction = *pending.transaction;
             auto* context = transaction.context;
-            const auto flushed = context->capacity->flush(
+            const auto flushed = context->capacity_programs ?
+                hbfsim::runtime::flush_capacity_bounded(context,
+                    transaction.mapping->range_id,
+                    transaction.deadline) :
+                context->capacity->flush(
                 [context](std::uint32_t range_id,
                           std::uint64_t global_page) {
                     return hbfsim::runtime::submit_capacity_program(
@@ -2206,7 +3094,23 @@ extern "C" void hbfsim_context_destroy(hbfsim_context* context)
     if (context == nullptr) {
         return;
     }
-    auto admission = hbfsim::runtime::close_context_admission(context);
+    std::shared_ptr<hbfsim::runtime::ContextAdmission> admission;
+    if(context->capacity_programs) {
+        const auto deadline=hbfsim::runtime::program_deadline(context);
+        admission=hbfsim::runtime::lookup_context_admission(context);
+        if(!admission)return;
+        std::unique_lock lock(admission->mutex);
+        if(admission->closing || admission->destroying)return;
+        context->capacity_close_deadline=deadline;
+        admission->closing=true;admission->destroying=true;
+        admission->drained.notify_all();
+        if(!admission->drained.wait_until(lock,context->capacity_close_deadline,
+                [&]{return admission->active_operations==0;})) {
+            admission->destroying=false;
+            context->capacity_quarantined=true;
+            return; // retained context; never invoke a live worker destructor
+        }
+    } else admission = hbfsim::runtime::close_context_admission(context);
     if (admission == nullptr) {
         return;
     }

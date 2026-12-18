@@ -17,9 +17,11 @@ entry. A known defect is a repair with a paper trail, not a new idea.
 
 ## Status at a glance
 
-Two releases are tagged: `v0.1.0`, the repository presentation work listed under Done at the bottom
-of this file, and `v0.1.1`, the UCIe multistack interface described in
-[docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
+Four releases are tagged: `v0.1.0`, the repository presentation work listed under Done at the bottom
+of this file; `v0.1.1`, the UCIe multistack interface described in
+[docs/releases/v0.1.1.md](docs/releases/v0.1.1.md); `v0.1.2`, described in
+[docs/releases/v0.1.2.md](docs/releases/v0.1.2.md); and `v1.0.0`, the near-native fast path described in
+[docs/releases/v1.0.0.md](docs/releases/v1.0.0.md).
 
 HBFSim applies High-Bandwidth Flash (**HBF**) timing, capacity and thermal effects to an inference
 workload while the workload executes on a real GPU. Timing-only mode runs on a real GPU today:
@@ -40,8 +42,9 @@ Temperature does not yet reach the timing path. The six calibration breakpoints 
 and 512 contiguous 4 KiB pages match the measured device exactly, but all six breakpoints were used
 to fit the curve and none was held back, so the match is a deterministic calibration check rather
 than cross-validation. The formal EQ1 to EQ4 measurement campaign stands at 30 of 20,485 planned
-runs, with EQ1 blocked and EQ2, EQ3 and EQ4 partial. A CPU-only build of 152 targets passes and 31
-of 34 `ctest` tests pass.
+runs, with EQ1 blocked and EQ2, EQ3 and EQ4 partial. A CPU-only build registers 61 `ctest` tests,
+all 61 of which passed on a 64-core, 251 GB host; CI runs 58 of them, see
+[docs/build/cpu-build-and-tests.md](docs/build/cpu-build-and-tests.md).
 
 ## Correctness and fidelity
 
@@ -67,6 +70,8 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: the three profiles changed and every downstream proof document re-run at 4 KiB.
 - [ ] Inject delay where an access is consumed rather than where the access is issued. Injecting at the issue site turns an access that could have been overlapped into a stall in place. Known defect, severity B, `10-B-delay-injected-at-issue-not-at-use.md`, and item 9 of `15-experiments-we-must-add-before-submission.md`. GPU hardware.
   - Evidence that closes it: a paired measurement of one workload with injection at the issue site and with injection at the consume site.
+- [ ] Stop the MQSim engine from running out of free blocks when a run touches nearly every page of a plane. The adapter exposes the whole physical capacity as logical capacity with no over-provisioning and allocates a physical page on the first read of a page. With `HBFSIM_FIX_MQSIM_GC_PROGRESS` on, a write to a never-written page still stalls once its plane is below 10 free blocks and no block holds an invalid page (`mqsim_gc_no_eligible`, the 161st distinct write on a 256-page plane), and reading nearly every page once ends the engine with `Requesting a free block from an empty pool!` (240th of 256 first reads on the 32-block fixture). Options: give MQSim a nonzero over-provisioning ratio, cap the logical capacity the adapter exposes, or reject at registration a range that does not fit below the per-plane reserve; the first two change modeled numbers of every profile. No GPU hardware.
+  - Evidence that closes it: `mqsim_gc_no_eligible` turned into a test that the 161st write completes or is rejected with an error, and a first-read test over a whole plane that ends without the engine exiting.
 - [ ] Measure block erase time instead of deriving the value. Erase is `program_latency_ns * 10`, that is 4,083,050 ns, with no measurement behind the factor of ten. Known defect, severity B, `12-B-erase-latency-is-a-derived-constant.md`. No GPU hardware.
   - Evidence that closes it: a measured or cited erase latency with the source registered in `docs/ref_article/README.md`.
 
@@ -80,8 +85,10 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: `ctest` green on a clean checkout, with the CSV either committed or fetched by a script.
 - [ ] Make `run_with_bpftime` skip cleanly instead of failing when `/usr/local/cuda-12.8` is absent. No GPU hardware.
   - Evidence that closes it: `ctest` on a machine without CUDA reporting a skip rather than a failure.
-- [ ] Root-cause the `context_lifecycle` failure when a context is built with the empirical `cd8p-vmem-p50` profile. The failure is at source line 286 and reproduces on both `eval_base` and `docs/eval-mainline`. A separate `context_lifecycle` failure under concurrent builds was also never root-caused. No GPU hardware.
-  - Evidence that closes it: a fix, a test that fails against the current code, and `ctest` at 34 of 34.
+- [ ] Run `context_lifecycle` in CI again. The test builds a context from `cd8p-vmem-p50` (1.92 TB, 4 KiB pages), whose MQSim engine peaked at 15,117,000 kB resident, more than a hosted runner has (16 GB for a public repository, 8 GB for a private one), so CI excludes it. A variant of the tuned-profile step with a geometry whose mapping table fits in a few GB would let CI run it. No GPU hardware.
+  - Evidence that closes it: `context_lifecycle` removed from the exclusion list in `.github/workflows/ci.yml` and a green hosted-runner job.
+- [ ] Run the two lifecycle cases `capacity` and `capacity-destroy-failure` with the fake CUDA driver reporting no host-native atomics. Seven of the nine lifecycle cases already run a second time in that mode (`public_cuda_lifecycle_device_state_*`, registered in `cmake/packages/mqfix.cmake`); these two submit requests from the host through `submit_for_test`, and that test helper returns `HBFSIM_UNSUPPORTED` when the GPU is the only producer. No GPU hardware.
+  - Evidence that closes it: `public_cuda_lifecycle_device_state_capacity` and `public_cuda_lifecycle_device_state_capacity-destroy-failure` registered and passing.
 - [ ] Bring the known-delay fidelity numbers under the stated threshold. Per-chain K1 D0 mean absolute noise is 167,310.128 ns, and D500 mean and P95 error are 106,758.213 ns and 117,620 ns against an unchanged limit of 100 ns and 200 ns. A same-process ABBA arrangement narrowed the error to 5,083.489 ns and 13,193.532 ns, still above 100 ns. GPU hardware.
   - Evidence that closes it: a matrix-wide run meeting the 100 ns and 200 ns limits, not only the one bounded single-block ABBA run that reached 60 ns and 76 ns.
 - [ ] Establish GPU baseline parity on the integration host, where `nvidia-smi` could not reach the driver and parity is therefore recorded as not verified. GPU hardware.
@@ -160,6 +167,10 @@ Each entry below names the artifact inline, so the artifact is the evidence.
 - [x] Add the UCIe multi-stack interface and release `v0.1.1`, in commit `d2e6ce2`. `HBFSIM_ENABLE_UCIE` is off by default, the interface is read-only, and validation is CPU-side; the artifacts are `docs/releases/v0.1.1.md`, `docs/ucie/README.md` and `docs/proofs/2026-10-06-ucie-release-cpu.md`.
 - [x] Make SASS→PTX recovery optional and fix PTX target compatibility, in commit `fccfd23`. The ordinary entry point defaults to `HBFSIM_ENABLE_SASS_LIFTER=0`. Both bpftime build paths keep the PTX target features and report the compiler diagnostics. The artifacts are the "PTX compilation failures" section of `docs/troubleshooting.md` and `tests/integration/test_bpftime_ptx_compatibility.py`.
 - [x] Rewrite `README.md` and `README.zh-CN.md` around why an HBF simulator is needed, adding a Key features section and a Roadmap section. Redraw the architecture figure and the comparison figure in draw.io, as `docs/assets/hbfsim-architecture.drawio` and `docs/assets/hbfsim-comparison.drawio`.
+
+- [x] Turn the MQSim garbage-collection fix and the capacity Program carry on by default. `HBFSIM_FIX_MQSIM_GC_PROGRESS` applies MQSim patches 0005 and 0006 together (they replace the two separate options, neither of which was enough alone), and `HBFSIM_FIX_CAPACITY_PROGRAM_CARRY` keeps the modeled NAND Program of a dirty eviction when the fill after it fails. Both default to `ON` and can be turned off to reproduce older numbers. The artifacts are the section "Correctness fixes that are on by default" of `docs/build/cpu-build-and-tests.md`, `tests/integration/mqsim_lazy_read_test.cpp` (`mqsim_gc_progress_written`, `mqsim_gc_progress_cold_read`) and the `--dirty-writeback-fill-failure` cases of `tests/cpu/capacity_page_service_test.cpp`.
+
+- [x] Run a full model on the fast path at near-native speed and release `v1.0.0`. The settle implementation applies one GPU-side wait per launch and is the default for the a2/a3 architecture profiles; the helper path counts requests per warp page group instead of per lane. Qwen3-30B with the expert weights of all 48 layers registered generates in 0.5477 s against 0.3413 s native (32 input + 8 output tokens, instrumentation on, no injected wait), down from 10.081 s. The artifacts are `docs/releases/v1.0.0.md`, `docs/perf/fast-settle.md`, `docs/perf/access-cost.md`, `tests/gpu/settle_live_test.cpp` and the ctest `wait_stats_synthetic`.
 
 ## How to claim an entry
 

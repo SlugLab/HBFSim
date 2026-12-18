@@ -2,7 +2,7 @@
 
 **A fast HBF simulator that runs real LLM workloads on a real GPU.**
 
-**HBFSim v0.1.2 — Optimized Edition:** the [source and build guide](reproduction/olmoe-full147-v0.1.2/README.md) provides tested settings and build records; the [release notes](docs/releases/v0.1.2.md) explain measured results and limits. This optional configuration keeps the original simulator parameters. Host runtime and simulated device time are reported separately.
+**HBFSim v1.0:** see the [release notes](docs/releases/v1.0.0.md).
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -18,6 +18,28 @@ HBFSim is a platform for comprehensively evaluating High-Bandwidth Flash (**HBF*
 ⚙️ [How it works](#mechanisms) \
 📄 [Our paper](https://arxiv.org/abs/2609.09800) \
 📝 [Open work in TODO.md](TODO.md)
+
+## What's new in v1.0
+
+All measurements were taken on an NVIDIA RTX PRO 6000 Blackwell with CUDA 13.0.
+
+- New default fast path for runs that name an a2/a3 architecture profile. Each instrumented load gets an inline check, the first touch of each 4 KiB page in a launch is recorded, and the launch's HBF delay is applied as a GPU-side wait at the end of the kernel. Outputs are bitwise equal to native. The older helper path stays available with `HBFSIM_FAST_IMPL=helper`, and it is still used for profiles the new path does not model: HBM cache, flash/no pool, filter off, and several pools.
+- Qwen3-30B with the expert weights of all 48 layers registered, a3 profile, instrumentation on and no injected wait: generation time is 0.1493 s against 0.0893 s native (2 input + 2 output tokens) and 0.5477 s against 0.3413 s native (32+8). The previous public release took 2.944 s and 10.081 s for the same runs.
+- A single vLLM Triton fused_moe kernel (Qwen3-30B expert shapes, M = 2/32/256) runs at 1.03-1.56x native with instrumentation on and no injected wait. The previous release ran it at 155-643x.
+- The injected delay matches the model. With a 2 ms read latency, the added kernel time equals the modeled delay (for example 4.0008 ms vs 4 ms, and 19.9997 ms vs 20 ms). With a 4.096 GB/s pool, it equals pages x 1 us within 0.001 ms.
+- Fix in the helper path: request accounting now groups a warp's lanes by page before counting. The previous release counted one request per lane, so with request accounting on it over-charged modeled time by up to 32x. Results produced by earlier releases with request accounting on should be re-run.
+- Host cost per launch went from a median of 130.6 us to 3.0 us.
+- Placement modeling: architecture pools (HBF and NVMe device classes with latency and bandwidth, links with round-trip time and bandwidth, HBM as a cache of HBF pages), architecture profiles a0-a4 and NVMe baselines under `configs/profiles/arch`, and the harness `scripts/eval/arch`.
+- SASS-to-PTX recovery for modules that ship without PTX: lifter crate at `sass/lifter` (CMake option `HBFSIM_ENABLE_SASS_LIFTER`, default OFF), offline tool `tools/sass_runtime`, and binding at first launch through bpftime patch 0006 and `scripts/sass_workflow.py`. Recovered kernels must give the same outputs as the originals on the GPU before they are used. Coverage of large vendor-library kernels is partial.
+- Also new: wait counters read with `hbfsim_get_wait_stats` and a zero-injected control mode (`HBFSIM_HBF_WAIT_MODE=zero_injected`); host entry `hbfsim_prefetch_async(ptr, bytes, stream)`; a thermal observer interface with a default derating policy (`HBFSIM_ENABLE_THERMAL`, reference/MQSim path only, default parameters uncalibrated).
+- Build: a clean checkout builds with CUDA 13.0 on GCC 15 without extra flags (`scripts/ci/check_clean_build.sh`). The bpftime patch series (0002-0007) builds against CUDA 13.0 with LLVM 20. MQSim GC progress fix and program-cost carry are on by default; turn off `HBFSIM_FIX_MQSIM_GC_PROGRESS` and `HBFSIM_FIX_CAPACITY_PROGRAM_CARRY` to reproduce older results. CPU tests pass: the CUDA-off configuration that CI runs has 99 tests, of which CI runs 96 (it excludes `vmem_tuning`, `run_with_bpftime` and `context_lifecycle`); the full configuration has 130 tests, or 142 with `-DHBFSIM_ENABLE_TIMING_FUTURES=ON` (the three GPU tests skip without a GPU).
+
+Known limits in v1.0:
+
+- For short requests at the model level, wall-clock time is bound by host work, so a 20 us delay overlaps host work.
+- TMA kernels are still refused at run time. The host-side TensorMap libraries and the PTX transform exist; the device side is not implemented.
+- `wait_stats_live_test`: T2 sits at its 0.5 ms wall-time bound (0.498-0.511 ms across runs) and fails intermittently; it runs in the expected-failure test wait_stats_synthetic_open together with T1, T3, T3b, T3c, T4 and T5b, whose helper-path counter definitions are open.
+- OLMoE scale and CUDA-graph capture were not tested in this release.
 
 <a id="question"></a>
 ## Why HBFSim? What are the design goals?
@@ -73,7 +95,7 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 ## Key features
 
 - **Automatic PTX rewriting, no manual kernel changes**: HBFSim uses eBPF to intercept the GPU execution path and automatically rewrites supported PTX global loads/stores, with no need to modify CUDA kernels by hand one by one.
-- **SASS→PTX recovery for closed-source kernels (optional)**: lets closed-source precompiled kernels that lack PTX enter the same instrumentation flow as well.
+- **SASS→PTX recovery for closed-source kernels (optional)**: lets closed-source precompiled kernels that lack PTX enter the same instrumentation flow as well. [Compile a PTX module, inline SASS or mixed CUDA fatbin](tools/sass_runtime/README.md#compile-a-ptx-or-mixed-kernel).
 - **Registration by address, timing only for HBF addresses**: an application registers HBF address ranges through the [C API](include/hbfsim/api.h); unregistered addresses keep the native memory-access path and receive no injected HBF latency.
 - **Two modes, Timing-only and Capacity**: in Timing-only mode, data stays in GPU memory, and simulated latency is injected only for registered accesses. Capacity mode backs logical data with a file and holds resident pages in a bounded page cache in GPU memory, so that logical capacity beyond physical GPU memory can run; sparse accesses to a 110 GiB logical address range have been validated on a GPU with 98 GB of memory.
 - **Two timing backends**: `reference` hands requests to online MQSim, which uses a detailed media service model; `fast` computes timing locally on the GPU from the selected profile, avoiding a host round trip per request; a `hybrid` mode combines `reference` and `fast`.
@@ -91,7 +113,9 @@ commands](docs/build/rtx-5090-environment.md). For a build or runtime problem, u
 [troubleshooting guide and report forms](docs/troubleshooting.md).
 
 HBFSim needs native Linux, CMake 3.25 or newer, Ninja, a compiler with C++20 support,
-OpenSSL, and Python 3. The CUDA components need CUDA 12.8 or newer. The media simulator and
+OpenSSL, and Python 3. The CUDA components need CUDA 12.8 or newer; on a host whose default
+compiler is GCC 15, use CUDA 13.0, because nvcc 12.8 stops with "unsupported GNU version! gcc
+versions later than 14 are not supported". The media simulator and
 the benchmark of the media simulator build without CUDA, which is the configuration below.
 
 ```bash
@@ -234,7 +258,7 @@ The two modes share address registration, coverage rules, and profiles. In Capac
 
 > **The Capacity eviction path still has known correctness problems:** a frame may be reused before the GPU finishes consuming the frame, and rewriting dirty pages in place also violates the sequential programming constraint of HBF. Experiments that involve eviction or writes should first check the [defect description](docs/51-defect-review-and-fixes.md) and the [fix plan](TODO.md#correctness-and-fidelity). The published 110 GiB sparse-access validation did not go through the eviction path.
 
-Runtime prefetching is separate from the current default path: the repository has an offline prefetch-sensitivity model, built through `HBFSIM_ENABLE_EVAL_TOOLS`; the runtime prefetching described in the paper is not yet in `main`. For details of capacity translation, see the [Capacity design](docs/skills/07-capacity-address-translation.md).
+Runtime prefetching is separate from the current default path: the repository has an offline prefetch-sensitivity model, built through `HBFSIM_ENABLE_EVAL_TOOLS`. For architecture-pool profiles, the launch gate exports `hbfsim_prefetch_async`, which reserves pool bandwidth and fills the modeled HBM cache for a registered span ([architecture pools](docs/reference/arch-pools.md)); the policies that decide what to prefetch exist only in the evaluation adapter `adapters/vllm/arch_placement.py` and have not run under vLLM. For details of capacity translation, see the [Capacity design](docs/skills/07-capacity-address-translation.md).
 
 ### 4. Timing backends: the detailed reference path and the GPU-local fast path
 
@@ -275,6 +299,8 @@ The default build provides address registration, supported PTX memory-access rew
 | `HBFSIM_ENABLE_MQSIM` | `ON` | MQSim host service |
 | `HBFSIM_ENABLE_UCIE` | `OFF` | Read-only UCIe backend for multiple HBF devices; the CPU path is currently validated |
 | `HBFSIM_ENABLE_LLM_TESTS` | `OFF` | llama.cpp and vLLM integration tests |
+| `HBFSIM_ENABLE_SASS_LIFTER` | `OFF` | Build the SASS-to-PTX lifter for modules without PTX |
+| `HBFSIM_ENABLE_THERMAL` | `ON` | Link the thermal observer and default derating policy into the daemon (reference/MQSim path only; default parameters uncalibrated) |
 | `HBFSIM_ENABLE_EVAL_TOOLS` | `OFF` | Offline evaluation, prefetch-sensitivity model, and replay tools |
 | `HBFSIM_ENABLE_TIMING_FUTURES` | `OFF` | Experimental dependency-point waiting path; requires CUDA 13 and `sm_120` |
 
@@ -297,6 +323,8 @@ HBFSIM_CUDA_ROOT=/usr/local/cuda-12.8 \
 
 cmake --build build-gpu -j"$(nproc)"
 ```
+
+The experimental dependency-point waiting path needs CUDA 13 and `sm_120`; enable it by reconfiguring the same directory with `cmake -S . -B build-gpu -DHBFSIM_ENABLE_TIMING_FUTURES=ON` and building again. [`scripts/ci/check_clean_build.sh`](scripts/ci/check_clean_build.sh) runs the Quick start, the build above and this reconfigured build on a fresh clone of one commit.
 
 An application registers the addresses to be modeled through the [C API](include/hbfsim/api.h), for example registering a span of allocated GPU memory as a Timing range:
 
@@ -380,7 +408,7 @@ This section keeps only the feature milestones that affect usage and research ca
 | Understand the internal implementation | [Documentation index](docs/README.md) · [Subsystem reading guide](docs/skills/) |
 | Run and reproduce experiments | [Experiment records](docs/proofs/) · [Evaluation runbooks](docs/eval/) · [Reproduction packages](reproduction/) |
 | Use extension modules | [UCIe / multiple HBF devices](docs/ucie/README.md) · [EQ3](docs/eq3_thermal/README.md) · [SASS recovery](tools/sass_runtime/README.md) |
-| View plans and releases | [TODO](TODO.md) · [v0.1.1](docs/releases/v0.1.1.md) |
+| View plans and releases | [TODO](TODO.md) · [v1.0.0](docs/releases/v1.0.0.md) · [v0.1.1](docs/releases/v0.1.1.md) |
 
 Historical documents, logs, and input examples use public copies with normalized paths; for how to fill in paths and verify the copies, see [PUBLIC_COPY_NOTICE.md](PUBLIC_COPY_NOTICE.md).
 

@@ -6,7 +6,15 @@
 
 namespace hbfsim::host_service {
 
+// HBFSIM_FIX_CAPACITY_PROGRAM_CARRY in CMake; 0 reproduces the accounting in
+// which a failed fill after a dirty eviction drops that eviction's Program.
+#ifndef HBFSIM_CAPACITY_PROGRAM_CARRY
+#define HBFSIM_CAPACITY_PROGRAM_CARRY 1
+#endif
+
 namespace {
+
+constexpr bool kCarryPrograms = HBFSIM_CAPACITY_PROGRAM_CARRY != 0;
 
 RequestStatus checked_status(RequestStatus status)
 {
@@ -22,9 +30,11 @@ CapacityPageService::CapacityPageService(CapacityBackingIo backing,
                                          runtime::HbmCache& cache,
                                          std::size_t page_bytes,
                                          CapacityFrameIo frame_io,
-                                         bool enable_stats)
+                                         bool enable_stats,
+                                         CapacityProgramObligationTable* obligations)
     : backing_(std::move(backing)), cache_(cache), page_bytes_(page_bytes),
-      frame_io_(std::move(frame_io)), stats_enabled_(enable_stats)
+      frame_io_(std::move(frame_io)), stats_enabled_(enable_stats),
+      obligations_(obligations)
 {
     if (page_bytes_ == 0 || !backing_.read_page || !backing_.write_page ||
         !backing_.flush || !frame_io_.host_to_frame ||
@@ -94,10 +104,46 @@ RequestStatus CapacityPageService::writeback(
     }
 }
 
+void CapacityPageService::attach_carried_program(CapacityMediaPlan& media)
+{
+    if (carried_programs_.empty() ||
+        (media.flags & CapacityMediaProgram) != 0) {
+        return;
+    }
+    const auto carried = carried_programs_.front();
+    carried_programs_.erase(carried_programs_.begin());
+    media.flags |= CapacityMediaProgram;
+    media.program_page = carried.page;
+    media.program_range_id = carried.range_id;
+}
+
 CapacityResolveResult CapacityPageService::resolve(
     std::uint64_t logical_page, std::uint32_t operation)
 {
+    return resolve_impl(logical_page, operation, nullptr);
+}
+
+CapacityResolveResult CapacityPageService::resolve(
+    std::uint64_t logical_page, std::uint32_t operation,
+    const ResolveOrigin& origin)
+{
+    return resolve_impl(logical_page, operation, &origin);
+}
+
+CapacityResolveResult CapacityPageService::resolve_impl(
+    std::uint64_t logical_page, std::uint32_t operation,
+    const ResolveOrigin* origin)
+{
     std::lock_guard lock(mutex_);
+    if (obligations_ && (!origin || obligations_->header()->fault.load())) {
+        return {.status = RequestStatus::IoError};
+    }
+    std::optional<ProgramObligationKey> obligation;
+    struct ProducerExit {
+        CapacityProgramObligationTable* table;
+        std::optional<ProgramObligationKey>& key;
+        ~ProducerExit() { if (table && key) table->producer_done(*key); }
+    } producer_exit{obligations_, obligation};
     if (stats_enabled_) ++stats_.service_resolve_calls;
     if (operation > 1) {
         return {.status = RequestStatus::Unsupported};
@@ -108,8 +154,11 @@ CapacityResolveResult CapacityPageService::resolve(
             return {.status = RequestStatus::IoError};
         }
         if (stats_enabled_) ++stats_.service_ready_results;
+        CapacityMediaPlan carried{};
+        attach_carried_program(carried);
         return {.status = RequestStatus::Ready,
-                .frame_address = *resident};
+                .frame_address = *resident,
+                .media = carried};
     }
     if (const auto reclaimed = cache_.reclaim_eviction(logical_page);
         reclaimed) {
@@ -118,12 +167,31 @@ CapacityResolveResult CapacityPageService::resolve(
             return {.status = RequestStatus::IoError};
         }
         if (stats_enabled_) ++stats_.service_ready_results;
+        CapacityMediaPlan carried{};
+        attach_carried_program(carried);
         return {.status = RequestStatus::Ready,
-                .frame_address = *reclaimed};
+                .frame_address = *reclaimed,
+                .media = carried};
     }
 
     if (stats_enabled_) ++stats_.service_misses;
     CapacityMediaPlan media{.flags = CapacityMediaRead};
+    // Once a dirty victim has been written back, every return below either
+    // hands its Program on in the result or leaves it to carried_programs_.
+    struct ProgramCarry {
+        std::vector<CarriedProgram>& carried;
+        CapacityMediaPlan& media;
+        bool armed{false};
+        ~ProgramCarry()
+        {
+            if (!armed) return;
+            try {
+                carried.push_back({.range_id = media.program_range_id,
+                                   .page = media.program_page});
+            } catch (...) {
+            }
+        }
+    } program_carry{carried_programs_, media};
     auto frame = cache_.free_frame();
     if (!frame.has_value()) {
         auto eviction = cache_.begin_eviction();
@@ -138,14 +206,33 @@ CapacityResolveResult CapacityPageService::resolve(
                 (void)cache_.cancel_eviction(*eviction);
                 return {.status = RequestStatus::IoError};
             }
+            if (obligations_) {
+                obligation = obligations_->reserve(*origin, victim_range->second,
+                    eviction->logical_page, static_cast<std::uint32_t>(page_bytes_));
+                if (!obligation) {
+                    (void)cache_.cancel_eviction(*eviction);
+                    return {.status = RequestStatus::IoError};
+                }
+            }
             const auto status = writeback(*eviction);
             if (status != RequestStatus::Ready) {
+                if (obligation) {
+                    (void)obligations_->cancel_reserved(*obligation);
+                    obligation.reset();
+                }
                 (void)cache_.cancel_eviction(*eviction);
                 return {.status = status};
+            }
+            // The independent record owns the origin after reserve. A reused
+            // handoff must never veto this commit after backing success.
+            if (obligation && !obligations_->commit(*obligation)) {
+                obligations_->mark_unknown(*obligation, ProgramFailure::Identity);
+                return {.status = RequestStatus::IoError};
             }
             media.flags |= CapacityMediaProgram;
             media.program_page = eviction->logical_page;
             media.program_range_id = victim_range->second;
+            program_carry.armed = kCarryPrograms && !obligations_;
         }
         if (!cache_.complete_eviction(*eviction)) {
             return {.status = RequestStatus::IoError};
@@ -204,9 +291,12 @@ CapacityResolveResult CapacityPageService::resolve(
         return {.status = RequestStatus::IoError};
     }
     if (stats_enabled_) ++stats_.service_ready_results;
+    program_carry.armed = false;
+    if (!obligations_) attach_carried_program(media);
     return {.status = RequestStatus::Ready,
             .frame_address = *frame,
-            .media = media};
+            .media = media,
+            .obligation = obligation};
 }
 
 CapacityPageServiceStats CapacityPageService::stats()
@@ -325,6 +415,41 @@ RequestStatus CapacityPageService::flush(
         }
         resident_range_ids_.erase(current_resident);
         synchronized = true;
+    }
+    // Programs carried from failed requests: their pages already reached the
+    // backing store, so only the modeled Program is left to hand on.
+    std::vector<CarriedProgram> carried;
+    try {
+        for (auto it = carried_programs_.begin(); it != carried_programs_.end();) {
+            if (!range_id.has_value() || it->range_id == *range_id) {
+                carried.push_back(*it);
+                it = carried_programs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    } catch (...) {
+        carried_programs_.insert(carried_programs_.begin(), carried.begin(),
+                                 carried.end());
+        return RequestStatus::IoError;
+    }
+    for (std::size_t index = 0; index < carried.size(); ++index) {
+        lock.unlock();
+        RequestStatus status = RequestStatus::IoError;
+        try {
+            status = checked_status(
+                model_program(carried[index].range_id, carried[index].page));
+        } catch (...) {
+        }
+        lock.lock();
+        if (status != RequestStatus::Ready) {
+            try {
+                carried_programs_.insert(carried_programs_.begin(),
+                                         carried.begin() + index, carried.end());
+            } catch (...) {
+            }
+            return status;
+        }
     }
     if (synchronized) {
         return RequestStatus::Ready;

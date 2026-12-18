@@ -11,6 +11,7 @@ import os
 import pathlib
 import re
 import stat
+import weakref
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -18,6 +19,11 @@ from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+try:  # optional architecture evaluation harness; inert unless HBFSIM_ARCH_CONFIG is set
+    import arch_placement as _arch_placement
+except ImportError:
+    _arch_placement = None
 
 
 HBFSIM_OK = 0
@@ -133,6 +139,10 @@ class TimingConfig:
     exclude_patterns: tuple[str, ...] = ()
     accept_storage_closure: bool = False
     instrumentation_policy: str | None = None
+    # Register the ranges only when arm_deferred_registration() is called
+    # (run.py --warmup-native: after the warm-up request).  Until then every
+    # launch misses the registered ranges and runs the original kernel.
+    defer_registration: bool = False
 
     def __post_init__(self) -> None:
         # Direct construction is a supported legacy API.  Normalize the old
@@ -146,6 +156,8 @@ class TimingConfig:
             raise ValueError("exclude_patterns must be a list of strings")
         if not isinstance(self.accept_storage_closure, bool):
             raise ValueError("accept_storage_closure must be boolean")
+        if not isinstance(self.defer_registration, bool):
+            raise ValueError("defer_registration must be boolean")
         legacy = bool(self.parameter_regex or self.max_bytes_per_storage)
         if self.parameter_regex:
             normalized_legacy = (
@@ -171,6 +183,11 @@ class TimingConfig:
         if self.instrumentation_policy not in {"strict", "partial"}:
             raise ValueError(
                 "instrumentation_policy must be strict or partial")
+        if self.defer_registration and self.instrumentation_policy != "partial":
+            # Strict policy runs every launch of a rewritten kernel
+            # instrumented, so launches before registration cannot run natively.
+            raise ValueError(
+                "defer_registration requires the partial instrumentation policy")
         if self.weight_selection == "include" and not self.include_patterns:
             raise ValueError("include selection requires include_patterns")
         if self.weight_selection != "include" and self.include_patterns:
@@ -217,7 +234,7 @@ class TimingConfig:
                 not all(isinstance(item, str) for item in raw_excludes)):
             raise ValueError("exclude_patterns must be a list of strings")
         for key in ("accept_storage_closure", "require_modeled_accesses",
-                    "allow_opaque_timing"):
+                    "allow_opaque_timing", "defer_registration"):
             if key in raw and not isinstance(raw[key], bool):
                 raise ValueError(f"{key} must be boolean")
         include_patterns = tuple(raw_includes)
@@ -281,6 +298,7 @@ class TimingConfig:
             accept_storage_closure=bool(raw.get(
                 "accept_storage_closure", False)),
             instrumentation_policy=instrumentation_policy,
+            defer_registration=bool(raw.get("defer_registration", False)),
         )
 
 
@@ -292,6 +310,38 @@ class _NativeOptions(ctypes.Structure):
         ("timing_model", ctypes.c_uint32),
         ("request_timeout_ns", ctypes.c_uint64),
     ]
+
+
+class _NativeWaitStats(ctypes.Structure):
+    _fields_ = [
+        ("wait_events", ctypes.c_uint64),
+        ("charged_wait_ns", ctypes.c_uint64),
+        ("realized_wait_ns", ctypes.c_uint64),
+        ("critical_wait_ns", ctypes.c_uint64),
+    ]
+
+
+_WAIT_FIELDS = ("wait_events", "charged_wait_ns", "realized_wait_ns", "critical_wait_ns")
+_OPEN_SESSIONS: "weakref.WeakSet[NativeTimingSession]" = weakref.WeakSet()
+
+
+def wait_stats_snapshot() -> dict[str, Any]:
+    """Sum of the on-device wait counters of every open timing session.
+
+    status AVAILABLE with the four counters, or UNAVAILABLE with a reason
+    (no open session, an extension without the call, or a failed read).
+    """
+    sessions = [s for s in list(_OPEN_SESSIONS) if s.is_open()]
+    if not sessions:
+        return {"status": "UNAVAILABLE", "reason": "no open timing session"}
+    total = {name: 0 for name in _WAIT_FIELDS}
+    for session in sessions:
+        stats = session.wait_stats()
+        if stats.get("status") != "AVAILABLE":
+            return stats
+        for name in _WAIT_FIELDS:
+            total[name] += int(stats[name])
+    return {"status": "AVAILABLE", **total}
 
 
 class NativeTimingSession:
@@ -326,6 +376,25 @@ class NativeTimingSession:
                 "HBFSim timing session creation failed: "
                 f"{self._status(status)} ({status})"
             )
+        _OPEN_SESSIONS.add(self)
+
+    def is_open(self) -> bool:
+        return bool(getattr(self, "_handle", None) and self._handle.value)
+
+    def wait_stats(self) -> dict[str, Any]:
+        function = getattr(self._library, "hbfsim_vllm_session_wait_stats", None)
+        if function is None:
+            return {"status": "UNAVAILABLE",
+                    "reason": "extension lacks hbfsim_vllm_session_wait_stats"}
+        if not self.is_open():
+            return {"status": "UNAVAILABLE", "reason": "timing session is closed"}
+        out = _NativeWaitStats()
+        status = function(self._handle, ctypes.byref(out))
+        if status != HBFSIM_OK:
+            return {"status": "UNAVAILABLE",
+                    "reason": f"{self._status(status)} ({status})"}
+        return {"status": "AVAILABLE",
+                **{name: int(getattr(out, name)) for name in _WAIT_FIELDS}}
 
     def _bind(self) -> None:
         self._library.hbfsim_vllm_abi_version.argtypes = []
@@ -347,6 +416,11 @@ class NativeTimingSession:
         self._library.hbfsim_vllm_session_close.restype = ctypes.c_int
         self._library.hbfsim_vllm_status_string.argtypes = [ctypes.c_int]
         self._library.hbfsim_vllm_status_string.restype = ctypes.c_char_p
+        # Optional: older extension builds do not export the wait counters.
+        wait = getattr(self._library, "hbfsim_vllm_session_wait_stats", None)
+        if wait is not None:
+            wait.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NativeWaitStats)]
+            wait.restype = ctypes.c_int
 
     def _status(self, status: int) -> str:
         value = self._library.hbfsim_vllm_status_string(status)
@@ -615,9 +689,14 @@ def register_model_storages(
         if config.instrumentation_policy == "strict":
             _require_strict_runtime_capabilities()
         _begin_first_fault_diagnostic(config.report_dir)
+        ranges = [(storage.address, size) for storage, size in registered]
+        arch_record = None
+        if _arch_placement is not None:
+            ranges, arch_record = _arch_placement.plan_ranges(
+                registered, config.report_dir, ranges)
         session = session_factory(config)
-        for storage, bytes_to_register in registered:
-            session.register_storage(storage.address, bytes_to_register)
+        for address, bytes_to_register in ranges:
+            session.register_storage(address, bytes_to_register)
         manifest = {
             "schema_version": 2,
             "status": "REGISTERED_PENDING_INSTRUMENTATION",
@@ -656,6 +735,8 @@ def register_model_storages(
                 for item, registered_bytes in registered
             ],
         }
+        if arch_record is not None:
+            manifest["arch_placement"] = arch_record
         _write_manifest(pathlib.Path(config.report_dir) / "registration.json",
                         manifest)
         setattr(model, "_hbfsim_timing_session", session)
@@ -672,6 +753,32 @@ def close_model_session(model: Any) -> None:
         return
     session.close()
     delattr(model, "_hbfsim_timing_session")
+
+
+# (model, config) pairs loaded with defer_registration, registered by
+# arm_deferred_registration().
+_DEFERRED_REGISTRATIONS: list[tuple[Any, TimingConfig]] = []
+
+
+def _register_loaded_model(model: Any, config: TimingConfig) -> None:
+    register_model_storages(model, config)
+    if _arch_placement is not None:
+        _arch_placement.after_model_load(model, config.report_dir)
+
+
+def arm_deferred_registration() -> int:
+    """Register the models whose loader deferred registration; returns how many.
+
+    Call it with the engine idle (no launch in flight): registration activates
+    the timing session, which binds the already loaded rewritten modules, and
+    then publishes the ranges, after which launches that read them run the
+    instrumented kernel."""
+    count = 0
+    while _DEFERRED_REGISTRATIONS:
+        model, config = _DEFERRED_REGISTRATIONS.pop(0)
+        _register_loaded_model(model, config)
+        count += 1
+    return count
 
 
 class HbfSimModelLoader(BaseModelLoader):
@@ -701,12 +808,17 @@ class HbfSimModelLoader(BaseModelLoader):
     def load_model(
         self, vllm_config: Any, model_config: Any, prefix: str = ""
     ) -> Any:
+        if _arch_placement is not None:
+            _arch_placement.before_model_load()
         model = self._delegate.load_model(
             vllm_config=vllm_config,
             model_config=model_config,
             prefix=prefix,
         )
-        register_model_storages(model, self._timing_config)
+        if self._timing_config.defer_registration:
+            _DEFERRED_REGISTRATIONS.append((model, self._timing_config))
+        else:
+            _register_loaded_model(model, self._timing_config)
         return model
 
 

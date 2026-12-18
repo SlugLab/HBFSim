@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -233,6 +234,314 @@ namespace hbfsim
             return parsed;
         }
 
+        // ---------------------------------------------------------- pools
+
+        void reject_unknown_keys(const nlohmann::json &object,
+                                 std::initializer_list<const char *> known,
+                                 const char *where)
+        {
+            for (const auto &item : object.items())
+            {
+                const auto found = std::any_of(
+                    known.begin(), known.end(),
+                    [&](const char *key) { return item.key() == key; });
+                if (!found)
+                {
+                    throw ProfileError(std::string("unknown key in ") + where +
+                                       ": " + item.key());
+                }
+            }
+        }
+
+        arch::PoolKind pool_kind_from_string(const std::string &text)
+        {
+            if (text == "hbf")
+                return arch::PoolKind::Hbf;
+            if (text == "nvme")
+                return arch::PoolKind::Nvme;
+            if (text == "link_remote")
+                return arch::PoolKind::LinkRemote;
+            throw ProfileError("pool kind must be one of hbf, nvme, link_remote");
+        }
+
+        PoolProfile parse_pool(const nlohmann::json &entry, const Profile &profile)
+        {
+            if (!entry.is_object())
+            {
+                throw ProfileError("each pool must be a JSON object");
+            }
+            reject_unknown_keys(entry,
+                                {"id", "kind", "read_latency_ns",
+                                 "program_latency_ns", "bandwidth_bytes_per_s",
+                                 "stacks", "page_bytes", "capacity_bytes",
+                                 "hbm_cached", "link"},
+                                "pool");
+            const auto &id = entry.at("id");
+            if (!id.is_number_integer() || id.get<std::int64_t>() < 0 ||
+                id.get<std::int64_t>() >= static_cast<std::int64_t>(arch::kMaxPools))
+            {
+                throw ProfileError("pool id must be an integer in [0, 8)");
+            }
+            PoolProfile pool{};
+            pool.id = static_cast<std::uint32_t>(id.get<std::int64_t>());
+            pool.kind = pool_kind_from_string(entry.at("kind").get<std::string>());
+            pool.read_latency_ns = entry.at("read_latency_ns").get<std::uint64_t>();
+            pool.program_latency_ns =
+                entry.value("program_latency_ns", profile.program_latency_ns);
+            pool.bandwidth_bytes_per_s =
+                entry.at("bandwidth_bytes_per_s").get<std::uint64_t>();
+            pool.stacks = entry.value("stacks", std::uint32_t{1});
+            pool.page_bytes = entry.value("page_bytes", profile.page_bytes);
+            pool.capacity_bytes =
+                entry.value("capacity_bytes", profile.capacity_bytes);
+            pool.hbm_cached = entry.value("hbm_cached", true);
+            if (const auto link = entry.find("link"); link != entry.end())
+            {
+                if (!link->is_object())
+                {
+                    throw ProfileError("pool link must be a JSON object");
+                }
+                reject_unknown_keys(*link,
+                                    {"rtt_ns", "bandwidth_bytes_per_s",
+                                     "shared_with_native"},
+                                    "pool link");
+                pool.link = PoolLinkProfile{
+                    .rtt_ns = link->at("rtt_ns").get<std::uint64_t>(),
+                    .bandwidth_bytes_per_s =
+                        link->at("bandwidth_bytes_per_s").get<std::uint64_t>(),
+                    .shared_with_native = link->value("shared_with_native", false),
+                };
+            }
+            return pool;
+        }
+
+        void parse_arch_pools(const nlohmann::json &document, Profile &profile)
+        {
+            if (const auto pools = document.find("pools"); pools != document.end())
+            {
+                if (!pools->is_array() || pools->empty() ||
+                    pools->size() > arch::kMaxPools)
+                {
+                    throw ProfileError(
+                        "pools must be a non-empty array of at most 8 pools");
+                }
+                for (const auto &entry : *pools)
+                {
+                    profile.pools.push_back(parse_pool(entry, profile));
+                }
+            }
+            if (const auto selected = document.find("default_pool");
+                selected != document.end())
+            {
+                if (!selected->is_number_integer() ||
+                    selected->get<std::int64_t>() < 0 ||
+                    selected->get<std::int64_t>() >=
+                        static_cast<std::int64_t>(arch::kMaxPools))
+                {
+                    throw ProfileError("default_pool refers to an unknown pool id");
+                }
+                profile.default_pool =
+                    static_cast<std::uint32_t>(selected->get<std::int64_t>());
+            }
+            if (const auto cache = document.find("hbm_cache"); cache != document.end())
+            {
+                if (!cache->is_object())
+                {
+                    throw ProfileError("hbm_cache must be a JSON object");
+                }
+                reject_unknown_keys(*cache,
+                                    {"bytes", "page_bytes", "ways", "policy", "seed"},
+                                    "hbm_cache");
+                const auto policy = cache->value("policy", std::string("clock"));
+                if (policy != "clock" && policy != "random")
+                {
+                    throw ProfileError("hbm_cache policy must be clock or random");
+                }
+                profile.arch_hbm_cache = HbmCacheProfile{
+                    .bytes = cache->at("bytes").get<std::uint64_t>(),
+                    .page_bytes = cache->value("page_bytes", profile.page_bytes),
+                    .ways = cache->at("ways").get<std::uint32_t>(),
+                    .policy = policy == "random" ? arch::ReplacementPolicy::Random
+                                                 : arch::ReplacementPolicy::Clock,
+                    .seed = cache->value("seed", std::uint64_t{0}),
+                };
+            }
+            if (const auto filter = document.find("charge_filter");
+                filter != document.end())
+            {
+                const auto text = filter->get<std::string>();
+                if (text == "none")
+                {
+                    profile.charge_filter = ChargeFilter::None;
+                }
+                else if (text == "per_launch_page")
+                {
+                    profile.charge_filter = ChargeFilter::PerLaunchPage;
+                }
+                else
+                {
+                    throw ProfileError(
+                        "charge_filter must be none or per_launch_page");
+                }
+            }
+            profile.charge_filter_slots = document.value(
+                "charge_filter_slots", arch::kDefaultFilterSlots);
+        }
+
+        void validate_arch_pools(const Profile &profile)
+        {
+            if (profile.pools.empty())
+            {
+                if (profile.arch_hbm_cache)
+                {
+                    throw ProfileError("hbm_cache requires pools");
+                }
+                if (profile.charge_filter != ChargeFilter::None)
+                {
+                    throw ProfileError("charge_filter requires pools");
+                }
+                if (profile.default_pool)
+                {
+                    throw ProfileError("default_pool refers to an unknown pool id");
+                }
+                return;
+            }
+            if (profile.pools.size() > arch::kMaxPools)
+            {
+                throw ProfileError(
+                    "pools must be a non-empty array of at most 8 pools");
+            }
+            if (profile.empirical_vmem)
+            {
+                throw ProfileError("pools cannot be combined with empirical_vmem");
+            }
+            std::uint32_t seen = 0;
+            for (const auto &pool : profile.pools)
+            {
+                if (pool.id >= arch::kMaxPools)
+                {
+                    throw ProfileError("pool id must be an integer in [0, 8)");
+                }
+                if ((seen & (1U << pool.id)) != 0)
+                {
+                    throw ProfileError("duplicate pool id");
+                }
+                seen |= 1U << pool.id;
+                if (pool.kind != arch::PoolKind::Hbf &&
+                    pool.kind != arch::PoolKind::Nvme &&
+                    pool.kind != arch::PoolKind::LinkRemote)
+                {
+                    throw ProfileError(
+                        "pool kind must be one of hbf, nvme, link_remote");
+                }
+                if (pool.read_latency_ns == 0)
+                {
+                    throw ProfileError("pool read_latency_ns must be greater than zero");
+                }
+                if (pool.program_latency_ns == 0)
+                {
+                    throw ProfileError(
+                        "pool program_latency_ns must be greater than zero");
+                }
+                if (pool.bandwidth_bytes_per_s == 0)
+                {
+                    throw ProfileError(
+                        "pool bandwidth_bytes_per_s must be greater than zero");
+                }
+                if (pool.stacks == 0 || pool.stacks > arch::kMaxStacks)
+                {
+                    throw ProfileError("pool stacks must be in [1, 16]");
+                }
+                if (pool.page_bytes != profile.page_bytes)
+                {
+                    throw ProfileError(
+                        "pool page_bytes must equal the profile page_bytes");
+                }
+                if (pool.capacity_bytes == 0)
+                {
+                    throw ProfileError("pool capacity_bytes must be greater than zero");
+                }
+                if (pool.link && pool.link->bandwidth_bytes_per_s == 0)
+                {
+                    throw ProfileError(
+                        "pool link bandwidth_bytes_per_s must be greater than zero");
+                }
+                if (pool.kind == arch::PoolKind::LinkRemote && !pool.link)
+                {
+                    throw ProfileError("link_remote pool requires a link");
+                }
+            }
+            if (profile.default_pool &&
+                (*profile.default_pool >= arch::kMaxPools ||
+                 (seen & (1U << *profile.default_pool)) == 0))
+            {
+                throw ProfileError("default_pool refers to an unknown pool id");
+            }
+            if (profile.arch_hbm_cache)
+            {
+                const auto &cache = *profile.arch_hbm_cache;
+                if (cache.bytes == 0)
+                {
+                    throw ProfileError("hbm_cache bytes must be greater than zero");
+                }
+                if (cache.page_bytes != profile.page_bytes)
+                {
+                    throw ProfileError(
+                        "hbm_cache page_bytes must equal the profile page_bytes");
+                }
+                if (cache.ways == 0 || cache.ways > arch::kMaxWays)
+                {
+                    throw ProfileError("hbm_cache ways must be in [1, 32]");
+                }
+                // Sets are rounded down: the modeled capacity is
+                // floor(bytes / (page_bytes * ways)) * page_bytes * ways.
+                const auto set_bytes =
+                    static_cast<std::uint64_t>(cache.page_bytes) * cache.ways;
+                if (cache.bytes < set_bytes)
+                {
+                    throw ProfileError(
+                        "hbm_cache bytes must hold at least one set of page_bytes * ways");
+                }
+                if (cache.bytes / set_bytes >
+                    std::numeric_limits<std::uint32_t>::max())
+                {
+                    throw ProfileError("hbm_cache has more than 2^32-1 sets");
+                }
+                if (cache.policy != arch::ReplacementPolicy::Clock &&
+                    cache.policy != arch::ReplacementPolicy::Random)
+                {
+                    throw ProfileError("hbm_cache policy must be clock or random");
+                }
+                bool any_cached = false;
+                unsigned __int128 cached_capacity = 0;
+                for (const auto &pool : profile.pools)
+                {
+                    if (pool.hbm_cached)
+                    {
+                        any_cached = true;
+                        cached_capacity += pool.capacity_bytes;
+                    }
+                }
+                if (!any_cached)
+                {
+                    throw ProfileError(
+                        "hbm_cache requires at least one hbm_cached pool");
+                }
+                if (cache.bytes > cached_capacity)
+                {
+                    throw ProfileError(
+                        "hbm_cache bytes must not exceed the capacity of the pools it caches");
+                }
+            }
+            if (profile.charge_filter == ChargeFilter::PerLaunchPage &&
+                (profile.charge_filter_slots < arch::kFilterWays ||
+                 !is_power_of_two(profile.charge_filter_slots)))
+            {
+                throw ProfileError(
+                    "charge_filter_slots must be a power of two of at least 4");
+            }
+        }
+
     } // namespace
 
     Profile load_profile(const std::filesystem::path &path)
@@ -287,6 +596,11 @@ namespace hbfsim
                                                      document.at("plane_allocation_scheme").get<std::string>())
                                                : PlaneAllocationScheme::Cwdp,
                 .empirical_vmem = parse_empirical_vmem(document),
+                .pools = {},
+                .default_pool = std::nullopt,
+                .arch_hbm_cache = std::nullopt,
+                .charge_filter = ChargeFilter::None,
+                .charge_filter_slots = arch::kDefaultFilterSlots,
             };
             // Per-level LSB/CSB/MSB/TSB latencies default to the flat scalar
             // fields so existing profiles behave exactly as before.
@@ -306,6 +620,7 @@ namespace hbfsim
                 "page_program_latency_msb_ns", profile.program_latency_ns);
             profile.page_program_latency_tsb_ns = document.value(
                 "page_program_latency_tsb_ns", profile.program_latency_ns);
+            parse_arch_pools(document, profile);
             validate_profile(profile);
             return profile;
         }
@@ -385,6 +700,7 @@ namespace hbfsim
             throw ProfileError(
                 "per-level page read/program latencies must be greater than zero");
         }
+        validate_arch_pools(profile);
 
         if (!profile.empirical_vmem)
         {
@@ -476,6 +792,88 @@ namespace hbfsim
                                    const MqsimGeometry &geometry)
     {
         return calculate_blocks_per_plane(profile, geometry);
+    }
+
+    ArchPoolImage make_arch_pool_image(const Profile &profile,
+                                       std::uint64_t generation,
+                                       std::uint64_t base_address)
+    {
+        validate_profile(profile);
+        if (profile.pools.empty())
+        {
+            throw ProfileError("make_arch_pool_image requires pools");
+        }
+        ArchPoolImage image{};
+        auto &table = image.table;
+        table.magic = arch::kTableMagic;
+        table.version = arch::kTableVersion;
+        table.table_bytes = sizeof(arch::ArchPoolTable);
+        table.generation = generation;
+        table.pool_count = static_cast<std::uint32_t>(profile.pools.size());
+        table.default_pool = profile.default_pool.value_or(profile.pools.front().id);
+        for (const auto &pool : profile.pools)
+        {
+            auto &params = table.pools[pool.id];
+            params.read_latency_ns = pool.read_latency_ns;
+            params.program_latency_ns = pool.program_latency_ns;
+            params.bandwidth_bytes_per_s = pool.bandwidth_bytes_per_s;
+            params.link_rtt_ns = pool.link ? pool.link->rtt_ns : 0;
+            params.link_bandwidth_bytes_per_s =
+                pool.link ? pool.link->bandwidth_bytes_per_s : 0;
+            params.stacks = pool.stacks;
+            params.page_bytes = pool.page_bytes;
+            params.kind = static_cast<std::uint32_t>(pool.kind);
+            params.flags = arch::kPoolPresent;
+            if (pool.link)
+            {
+                params.flags |= arch::kPoolHasLink;
+                if (pool.link->shared_with_native)
+                {
+                    params.flags |= arch::kPoolSharedWithNative;
+                }
+            }
+            if (pool.hbm_cached && profile.arch_hbm_cache)
+            {
+                params.flags |= arch::kPoolHbmCached;
+            }
+            params.id = pool.id;
+        }
+        if (profile.arch_hbm_cache)
+        {
+            const auto &cache = *profile.arch_hbm_cache;
+            table.flags |= arch::kTableCacheEnabled;
+            table.cache.ways = cache.ways;
+            table.cache.sets = static_cast<std::uint32_t>(
+                cache.bytes / (static_cast<std::uint64_t>(cache.page_bytes) * cache.ways));
+            table.cache.policy = static_cast<std::uint32_t>(cache.policy);
+            table.cache.page_bytes = cache.page_bytes;
+            table.cache.seed = cache.seed;
+        }
+        if (profile.charge_filter == ChargeFilter::PerLaunchPage)
+        {
+            table.flags |= arch::kTableFilterEnabled;
+            table.filter.ways = arch::kFilterWays;
+            table.filter.sets = profile.charge_filter_slots / arch::kFilterWays;
+            table.filter.policy =
+                static_cast<std::uint32_t>(arch::ReplacementPolicy::Clock);
+            table.filter.page_bytes = profile.page_bytes;
+        }
+        const auto layout = arch::arch_pool_layout(
+            table.cache.sets, table.cache.ways, table.filter.sets, table.filter.ways);
+        if (table.cache.sets != 0)
+        {
+            table.cache.sets_address = base_address + layout.cache_sets_offset;
+            table.cache.entries_address = base_address + layout.cache_entries_offset;
+        }
+        if (table.filter.sets != 0)
+        {
+            table.filter.sets_address = base_address + layout.filter_sets_offset;
+            table.filter.entries_address =
+                base_address + layout.filter_entries_offset;
+        }
+        table.allocation_bytes = layout.total_bytes;
+        image.allocation_bytes = layout.total_bytes;
+        return image;
     }
 
 } // namespace hbfsim

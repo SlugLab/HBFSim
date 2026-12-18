@@ -1,0 +1,15 @@
+diff --git a/src/ssd/Address_Mapping_Unit_Page_Level.cpp b/src/ssd/Address_Mapping_Unit_Page_Level.cpp
+--- a/src/ssd/Address_Mapping_Unit_Page_Level.cpp
++++ b/src/ssd/Address_Mapping_Unit_Page_Level.cpp
+@@ -1378,6 +1378,11 @@
+ 				PRINT_ERROR("Unknown plane allocation scheme type!")
+ 		}
+ 
+ 		block_manager->Allocate_block_and_page_in_plane_for_user_write(stream_id, read_address);
++		// This first-read mapping represents preloaded data, not a NAND Program.
++		// Balance this allocation's issued count and initialize the page identity
++		// before publishing the mapping. No command, latency, or wear is added.
++		block_manager->Program_transaction_serviced(read_address);
++		flash_controller->Change_memory_status_preconditioning(&read_address, &lpa);
+ 		PPA_type ppa = Convert_address_to_ppa(read_address);
+ 		domain->Update_mapping_info(ideal_mapping_table, stream_id, lpa, ppa, read_sectors_bitmap);

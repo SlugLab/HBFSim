@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -36,6 +37,10 @@ struct Options {
     std::uint64_t bytes{8ULL << 20};
     std::uint64_t iterations{256};
     std::uint64_t seed{0};
+    // Optional host prefetch (hbfsim_prefetch_async) of
+    // [data + prefetch_offset, + prefetch_bytes) before the read kernel.
+    std::uint64_t prefetch_offset{0};
+    std::uint64_t prefetch_bytes{0};
 };
 
 [[noreturn]] void fail(const std::string& message)
@@ -136,6 +141,10 @@ Options parse_options(int argc, char** argv)
         else if (argument == "--bytes") result.bytes = parse_unsigned(value, "bytes");
         else if (argument == "--iterations") result.iterations = parse_unsigned(value, "iterations");
         else if (argument == "--seed") result.seed = parse_unsigned(value, "seed");
+        else if (argument == "--prefetch-offset")
+            result.prefetch_offset = parse_unsigned(value, "prefetch offset");
+        else if (argument == "--prefetch-bytes")
+            result.prefetch_bytes = parse_unsigned(value, "prefetch bytes");
         else fail("unknown option " + argument);
     }
     const std::unordered_set<std::string> patterns{
@@ -148,6 +157,12 @@ Options parse_options(int argc, char** argv)
         result.iterations < 2 || result.profile.empty() ||
         result.report_dir.empty() || result.output.empty()) {
         fail("invalid benchmark configuration");
+    }
+    if (result.prefetch_bytes != 0 &&
+        (result.mode == "baseline" || result.mode == "capacity" ||
+         result.prefetch_offset > result.bytes ||
+         result.prefetch_bytes > result.bytes - result.prefetch_offset)) {
+        fail("a prefetch needs a timing mode and a span inside the buffer");
     }
     return result;
 }
@@ -244,6 +259,8 @@ void write_report(const Options& options, std::uint64_t checksum,
            << "  \"logical_bytes\": " << options.bytes << ",\n"
            << "  \"iterations\": " << options.iterations << ",\n"
            << "  \"seed\": " << options.seed << ",\n"
+           << "  \"prefetch\": {\"offset\": " << options.prefetch_offset
+           << ", \"bytes\": " << options.prefetch_bytes << "},\n"
            << "  \"access_span_bytes\": " << span << ",\n"
            << "  \"checksum\": " << checksum << ",\n"
            << "  \"baseline_checksum\": " << baseline << ",\n"
@@ -349,6 +366,21 @@ int main(int argc, char** argv)
         driver_check(cuModuleGetFunction(&function, module,
                                          "hbf_access_kernel"),
                      "cuModuleGetFunction");
+        if (options.prefetch_bytes != 0) {
+            using prefetch_type = int (*)(void*, std::size_t, cudaStream_t);
+            const auto prefetch = reinterpret_cast<prefetch_type>(
+                dlsym(RTLD_DEFAULT, "hbfsim_prefetch_async"));
+            if (prefetch == nullptr) {
+                fail("hbfsim_prefetch_async is not exported (launch gate not preloaded?)");
+            }
+            const int status = prefetch(
+                static_cast<char*>(data) + options.prefetch_offset,
+                options.prefetch_bytes, nullptr);
+            if (status != 0) {
+                fail("hbfsim_prefetch_async returned " + std::to_string(status));
+            }
+            cuda_check(cudaDeviceSynchronize(), "synchronize prefetch");
+        }
         auto iterations = options.iterations;
         auto seed = options.seed;
         bool mixed_write = options.pattern == "mixed_rw";

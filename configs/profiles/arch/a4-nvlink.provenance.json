@@ -1,0 +1,158 @@
+{
+  "arch": "a4-nvlink",
+  "model": "qwen3-30b",
+  "params_source": {
+    "fallback": "scripts/eval/arch/fallback_architectures.json",
+    "fallback_sha256": "c3f2211567d66920ba2b80b257a44ea004385f38858555ba465dadf25f6586e0",
+    "params": "scripts/eval/arch/params/architectures.json",
+    "params_sha256": "9db0da7b846f0c75d344d2a138ad4b891a4e575d5fdf41be22308be7daad573b",
+    "schema": "params_table_v1"
+  },
+  "records": [
+    {
+      "field": "time_scale",
+      "note": "FAST runs use time_scale 1 so that wall-clock waits equal modeled waits",
+      "origin": "fallback",
+      "source_key": "assumed:modeling-choice",
+      "status": "assumed",
+      "unit": "1",
+      "value": 1
+    },
+    {
+      "field": "hbm_budget_fraction",
+      "note": "Default HBM budget = 0.5 of the model bytes; EQ4b sweeps 0.125..0.875.",
+      "origin": "params",
+      "source_key": "params:hbm_budget_default",
+      "status": "scenario",
+      "unit": "fraction of model bytes",
+      "value": 0.5
+    },
+    {
+      "field": "models.qwen3-30b.total_weight_bytes",
+      "note": "docs/50-integration/hf-inventory-adapter-plan.md: total tensor payload 61,064,245,248 bytes (BF16)",
+      "origin": "params",
+      "source_key": "params:models.Qwen3-30B.check",
+      "status": "measured",
+      "unit": "B",
+      "value": 61064245248
+    },
+    {
+      "field": "page_bytes",
+      "note": "4 KiB page as the interleaving unit; the spec stripes 4KiB*N*16 across channels.",
+      "origin": "params",
+      "source_key": "params:hbf_page_bytes (docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt)",
+      "status": "spec",
+      "unit": "B",
+      "value": 4096
+    },
+    {
+      "field": "a4-nvlink.read_latency_ns",
+      "note": "The OCP specification defers every time-dimension quantity to vendor datasheets. 20 us is the upper end of the page read latency range swept by TileLens (arXiv:2607.04031). Swept {2,10,20,50} us in EQ5a.",
+      "origin": "params",
+      "source_key": "params:hbf_read_latency (https://arxiv.org/pdf/2607.04031)",
+      "status": "assumed",
+      "unit": "ns",
+      "value": 20000
+    },
+    {
+      "field": "a4-nvlink.stacks",
+      "note": "One HBF cube attached to the package. With SG2 one cube (1.536 TB/s) is close to the GPU's own 1.597 TB/s, so A3 isolates latency rather than a bandwidth deficit. Swept in EQ5b.",
+      "origin": "params",
+      "source_key": "params:hbf_stacks_default",
+      "status": "assumed",
+      "unit": "stacks",
+      "value": 1
+    },
+    {
+      "field": "a4-nvlink.per_stack_bandwidth_bytes_per_s",
+      "note": "default speed grade sg2 (params:hbf_grade_default); 1.536",
+      "origin": "params",
+      "source_key": "params:hbf_bw_sg2 (docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt)",
+      "status": "spec",
+      "unit": "B/s per cube",
+      "value": 1536000000000
+    },
+    {
+      "field": "a4-nvlink.stack_capacity_bytes",
+      "note": "Total Cube Size",
+      "origin": "params",
+      "source_key": "params:hbf_cube_capacity (docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt)",
+      "status": "spec",
+      "unit": "B",
+      "value": 549755813888
+    },
+    {
+      "field": "a4-nvlink.link.bandwidth_bytes_per_s",
+      "note": "Up to 900 GB/s total bandwidth, 450 GB/s/dir.",
+      "origin": "params",
+      "source_key": "params:nvlink_c2c_bw_dir (https://developer.nvidia.com/blog/nvidia-grace-hopper-superchip-architecture-in-depth/)",
+      "status": "vendor",
+      "unit": "B/s per direction",
+      "value": 450000000000
+    },
+    {
+      "field": "a4-nvlink.link.rtt_ns",
+      "note": "No fetched source; placeholder half of the PCIe value, for a chip-to-chip coherent link.",
+      "origin": "params",
+      "source_key": "params:nvlink_link_rtt",
+      "status": "assumed",
+      "unit": "ns",
+      "value": 500
+    },
+    {
+      "field": "a4-nvlink.link.shared_with_native",
+      "note": "separate link",
+      "origin": "fallback",
+      "source_key": "assumed:topology",
+      "status": "assumed",
+      "unit": "bool",
+      "value": false
+    },
+    {
+      "field": "program_latency_ns",
+      "note": "nominal.json program_latency_ns; unused by read-only weight runs",
+      "origin": "fallback",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "status": "assumed",
+      "unit": "ns",
+      "value": 100000
+    },
+    {
+      "field": "queue_depth",
+      "note": "nominal.json queue_depth=128",
+      "origin": "fallback",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "status": "assumed",
+      "unit": "requests",
+      "value": 128
+    },
+    {
+      "field": "charge_filter",
+      "note": "charge_filter is none or per_launch_page; architecture runs use per_launch_page, which approximates the GPU L2 (a repeat touch of a page within one kernel launch is not charged)",
+      "origin": "fallback",
+      "source_key": "repo:docs/reference/arch-pools.md",
+      "status": "assumed",
+      "unit": "enum",
+      "value": "per_launch_page"
+    },
+    {
+      "field": "hbm_cache.ways",
+      "note": "set associativity of the modeled HBM cache; no source, modeling choice",
+      "origin": "fallback",
+      "source_key": "assumed:none",
+      "status": "assumed",
+      "unit": "ways",
+      "value": 16
+    },
+    {
+      "field": "hbm_cache.policy",
+      "note": "existing capacity-mode HBM frame cache uses second-chance CLOCK",
+      "origin": "fallback",
+      "source_key": "repo:src/cuda_runtime/hbm_cache.cpp",
+      "status": "assumed",
+      "unit": "enum",
+      "value": "clock"
+    }
+  ],
+  "status": "assumed"
+}

@@ -58,6 +58,13 @@ int main(int argc, char** argv)
     CHECK(hbfsim_vllm_register_storage(session, 0, 0x1000) ==
           HBFSIM_INVALID_ARGUMENT);
     CHECK(hbfsim_vllm_register_storage(session, 0x1000, 0x2000) == HBFSIM_OK);
+    hbfsim_wait_stats wait{};
+    CHECK(hbfsim_vllm_session_wait_stats(nullptr, &wait) ==
+          HBFSIM_INVALID_ARGUMENT);
+    CHECK(hbfsim_vllm_session_wait_stats(session, nullptr) ==
+          HBFSIM_INVALID_ARGUMENT);
+    // The fake device reports host-native atomics, which keep no counters.
+    CHECK(hbfsim_vllm_session_wait_stats(session, &wait) == HBFSIM_UNSUPPORTED);
     CHECK(hbfsim_vllm_session_close(&session) == HBFSIM_OK);
     CHECK(session == nullptr);
     CHECK(hbfsim_vllm_session_close(&session) == HBFSIM_OK);

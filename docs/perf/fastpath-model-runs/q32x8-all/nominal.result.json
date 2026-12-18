@@ -1,0 +1,283 @@
+{
+  "access_accounting": {
+    "access": {
+      "aggregate": {
+        "counter_overflow": 0,
+        "failed_after_issue_accesses": 0,
+        "failed_after_issue_bytes": 0,
+        "failed_preissue_accesses": 0,
+        "failed_preissue_bytes": 0,
+        "in_range_accesses": 3261726720,
+        "in_range_intersection_bytes": 52187627520,
+        "modeled_admitted_accesses": 3261726720,
+        "modeled_admitted_bytes": 52187627520,
+        "native_out_of_range_accesses": 765349888,
+        "native_out_of_range_bytes": 6427525120,
+        "service_completed_accesses": 3261726720,
+        "service_completed_bytes": 52187627520,
+        "service_requests": 339763200,
+        "supported_accesses": 4027076608,
+        "supported_bytes": 58615152640,
+        "translation_failed_accesses": 0,
+        "translation_failed_bytes": 0,
+        "unclassified_accesses": 0,
+        "unclassified_bytes": 0,
+        "unsupported_preissue_accesses": 0,
+        "unsupported_preissue_bytes": 0
+      },
+      "disable_complete": true,
+      "epoch": 1,
+      "module_count": 4,
+      "per_module": [
+        {
+          "counters": {
+            "counter_overflow": 0,
+            "failed_after_issue_accesses": 0,
+            "failed_after_issue_bytes": 0,
+            "failed_preissue_accesses": 0,
+            "failed_preissue_bytes": 0,
+            "in_range_accesses": 2174484480,
+            "in_range_intersection_bytes": 34791751680,
+            "modeled_admitted_accesses": 2174484480,
+            "modeled_admitted_bytes": 34791751680,
+            "native_out_of_range_accesses": 348327936,
+            "native_out_of_range_bytes": 3624615936,
+            "service_completed_accesses": 2174484480,
+            "service_completed_bytes": 34791751680,
+            "service_requests": 271810560,
+            "supported_accesses": 2522812416,
+            "supported_bytes": 38416367616,
+            "translation_failed_accesses": 0,
+            "translation_failed_bytes": 0,
+            "unclassified_accesses": 0,
+            "unclassified_bytes": 0,
+            "unsupported_preissue_accesses": 0,
+            "unsupported_preissue_bytes": 0
+          },
+          "identity": "ptx:sha256:483ba5a96e4a347f9a1b9dd40b009066d53f7c94ba698b54eaf838089b5bcf53",
+          "status": "COMPLETE"
+        },
+        {
+          "counters": {
+            "counter_overflow": 0,
+            "failed_after_issue_accesses": 0,
+            "failed_after_issue_bytes": 0,
+            "failed_preissue_accesses": 0,
+            "failed_preissue_bytes": 0,
+            "in_range_accesses": 1087242240,
+            "in_range_intersection_bytes": 17395875840,
+            "modeled_admitted_accesses": 1087242240,
+            "modeled_admitted_bytes": 17395875840,
+            "native_out_of_range_accesses": 417021952,
+            "native_out_of_range_bytes": 2802909184,
+            "service_completed_accesses": 1087242240,
+            "service_completed_bytes": 17395875840,
+            "service_requests": 67952640,
+            "supported_accesses": 1504264192,
+            "supported_bytes": 20198785024,
+            "translation_failed_accesses": 0,
+            "translation_failed_bytes": 0,
+            "unclassified_accesses": 0,
+            "unclassified_bytes": 0,
+            "unsupported_preissue_accesses": 0,
+            "unsupported_preissue_bytes": 0
+          },
+          "identity": "ptx:sha256:b604238ff37d0b521cbc0d63ae0f514cc9a01f772481b4d13dc3b3bcdd69900c",
+          "status": "COMPLETE"
+        },
+        {
+          "counters": {
+            "counter_overflow": 0,
+            "failed_after_issue_accesses": 0,
+            "failed_after_issue_bytes": 0,
+            "failed_preissue_accesses": 0,
+            "failed_preissue_bytes": 0,
+            "in_range_accesses": 0,
+            "in_range_intersection_bytes": 0,
+            "modeled_admitted_accesses": 0,
+            "modeled_admitted_bytes": 0,
+            "native_out_of_range_accesses": 0,
+            "native_out_of_range_bytes": 0,
+            "service_completed_accesses": 0,
+            "service_completed_bytes": 0,
+            "service_requests": 0,
+            "supported_accesses": 0,
+            "supported_bytes": 0,
+            "translation_failed_accesses": 0,
+            "translation_failed_bytes": 0,
+            "unclassified_accesses": 0,
+            "unclassified_bytes": 0,
+            "unsupported_preissue_accesses": 0,
+            "unsupported_preissue_bytes": 0
+          },
+          "identity": "ptx:sha256:cf68fcfa0ae02a5133639fe7df3070d903c4ee4dfd22e2e5fec0222ef9083e83",
+          "status": "COMPLETE"
+        },
+        {
+          "counters": {
+            "counter_overflow": 0,
+            "failed_after_issue_accesses": 0,
+            "failed_after_issue_bytes": 0,
+            "failed_preissue_accesses": 0,
+            "failed_preissue_bytes": 0,
+            "in_range_accesses": 0,
+            "in_range_intersection_bytes": 0,
+            "modeled_admitted_accesses": 0,
+            "modeled_admitted_bytes": 0,
+            "native_out_of_range_accesses": 0,
+            "native_out_of_range_bytes": 0,
+            "service_completed_accesses": 0,
+            "service_completed_bytes": 0,
+            "service_requests": 0,
+            "supported_accesses": 0,
+            "supported_bytes": 0,
+            "translation_failed_accesses": 0,
+            "translation_failed_bytes": 0,
+            "unclassified_accesses": 0,
+            "unclassified_bytes": 0,
+            "unsupported_preissue_accesses": 0,
+            "unsupported_preissue_bytes": 0
+          },
+          "identity": "ptx:sha256:d06134e0cad12ac09f0eaab4536850c209a5568dd9c41cc2355fc2e0a511e6ce",
+          "status": "COMPLETE"
+        }
+      ],
+      "status": "COMPLETE",
+      "synchronization": {
+        "after_disable": true,
+        "before_snapshot": true
+      }
+    }
+  },
+  "accounting_epoch": 1,
+  "attention_backend": "FLASHINFER",
+  "cache_root": "<scratch>/vllm-cache",
+  "compiler": {
+    "CC": "/usr/bin/gcc-13",
+    "CXX": "/usr/bin/g++-13"
+  },
+  "eval_delay_ns": -1,
+  "generation_seconds": 10.081358211999031,
+  "git_commit": "915614fbae433b07773d2bd585d0b343e234ab42",
+  "hbf_selection": {
+    "max_bytes_per_storage": 0,
+    "parameter_regex": ""
+  },
+  "hbf_timing_model": "fast",
+  "input_len": 32,
+  "load_seconds": 22.32968542099843,
+  "max_model_len": 256,
+  "max_num_batched_tokens": 256,
+  "mode": "timing",
+  "model": "<models>/Qwen3-30B-A3B",
+  "moe_backend": "triton",
+  "moe_backend_control": "VLLM_0_15_DEFAULT_TRITON_RUNTIME_BINDING_REQUIRED",
+  "num_prompts": 1,
+  "output_len": 8,
+  "output_token_ids": [
+    [
+      271,
+      32313,
+      11,
+      1077,
+      594,
+      1430,
+      311,
+      7071
+    ]
+  ],
+  "output_token_ids_sha256": "d9c035a6f55b7daba090b6e8f3ba62a8ca92f2673c6a2fab777d0409b334496a",
+  "output_tokens_per_second": 0.7935438689677986,
+  "profile": "<scratch>/runs/q32x8-all/matrix/cells/nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0/profile.json",
+  "prompt_token_ids": [
+    [
+      101089,
+      110350,
+      10712,
+      67973,
+      134127,
+      127483,
+      106251,
+      79611,
+      125037,
+      93960,
+      57363,
+      132400,
+      36609,
+      73982,
+      36733,
+      24959,
+      65768,
+      139708,
+      38625,
+      81403,
+      25990,
+      19431,
+      86659,
+      123869,
+      146851,
+      26498,
+      92844,
+      113915,
+      82989,
+      53702,
+      144940,
+      125145
+    ]
+  ],
+  "request_accounting": true,
+  "request_terminal_status": "success",
+  "request_timeout_ns": 1000000000,
+  "requests_per_second": 0.09919298362097483,
+  "schema_version": 1,
+  "scientific_status": "COMPLETE",
+  "seed": 0,
+  "total_tokens_per_second": 3.967719344838993,
+  "triton_exact_bindings": 6,
+  "versions": {
+    "flashinfer-python": "0.6.1",
+    "torch": "2.9.1",
+    "triton": "3.5.1",
+    "vllm": "0.15.1"
+  },
+  "wait_stats": {
+    "charged_wait_ns": 47637830046201,
+    "critical_wait_ns": 9257916526,
+    "realized_wait_ns": 18455367808,
+    "status": "AVAILABLE",
+    "wait_events": 13762445
+  },
+  "warmup_output_token_ids": [
+    [
+      [
+        271,
+        32313,
+        11,
+        1077,
+        594,
+        1430,
+        311,
+        7071
+      ]
+    ]
+  ],
+  "warmup_requests": 1,
+  "warmup_seconds": 10.013460147001751,
+  "warmup_wait_stats": {
+    "charged_wait_ns": 49017971355276,
+    "critical_wait_ns": 9431135783,
+    "realized_wait_ns": 18314381888,
+    "status": "AVAILABLE",
+    "wait_events": 13761844
+  },
+  "weight_binding": {
+    "accept_storage_closure": false,
+    "exclude_patterns": [],
+    "include_patterns": [
+      "layers\\.[0-9]+\\.mlp\\.experts\\.w(13|2)_weight$"
+    ],
+    "instrumentation_policy": "partial",
+    "legacy": false,
+    "selection": "include"
+  }
+}

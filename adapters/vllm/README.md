@@ -66,6 +66,18 @@ remain distinct and are bound by `(original CUfunction, PTX SHA256, name)`.
 The timing wrapper uses a dedicated one-program fused-MoE BPF object so the
 late bootstrap sees its complete attach set before traversing PTX variants.
 
+With `--warmup-native` (partial instrumentation policy only; the default of
+`scripts/eval/arch/run_matrix.py` under `--instrumentation-policy partial`) the
+loader registers the HBF ranges only after the warm-up requests. Until then no
+launch reads a registered range, so the launch gate dispatches the original
+kernels: vLLM's profiling run and the warm-up run uninstrumented. After the
+warm-up, `run.py` registers the ranges and binds the Triton kernels loaded so
+far to their rewritten variants (the gate refuses that binding while no timing
+session exists); a kernel still refused stops the run. The first instrumented
+launches then happen in the measured request, which on Qwen3-30B (2 + 2 tokens,
+all expert layers) made its generation about 50 ms (1.6 %) longer than after an
+instrumented warm-up.
+
 The wrapper exits `70` if the workload completes but produces no modeled
 instrumented access. This is an evidence gate, not a workload failure. The
 result, storage-registration manifest, and coverage log remain available in

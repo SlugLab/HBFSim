@@ -2,7 +2,7 @@
 
 **一个在真实 GPU 上运行真实 LLM 负载的快速 HBF 模拟器。**
 
-**HBFSim v0.1.2 优化加速版：**[源码与构建指南](reproduction/olmoe-full147-v0.1.2/README.md)提供已验收的设置和构建记录；[版本说明](docs/releases/v0.1.2.md)汇总实测收益、使用方式和适用范围。主机实测耗时与模拟器件时间分别报告。
+**HBFSim v1.0：**详见[版本说明](docs/releases/v1.0.0.md)。
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -18,6 +18,28 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 ⚙️ [工作原理](#mechanisms) \
 📄 [我们的论文](https://arxiv.org/abs/2609.09800) \
 📝 [TODO.md 里还没做完的工作](TODO.md)
+
+## v1.0 新增内容
+
+以下数字都是在 NVIDIA RTX PRO 6000 Blackwell、CUDA 13.0 上测得。
+
+- 新的默认快速路径:运行指定 a2/a3 架构配置时默认启用。每条被插桩的读取都做一次内联检查,记录一次启动中每个 4 KiB 页的首次访问,并在 kernel 末尾以 GPU 端等待的形式施加这次启动的 HBF 延迟。输出与原生运行逐位相同。旧的 helper 路径仍可用 `HBFSIM_FAST_IMPL=helper` 选择,新路径不建模的配置(HBM 缓存、flash/无池、关闭过滤、多个池)仍走 helper 路径。
+- Qwen3-30B,注册全部 48 层的专家权重,a3 配置,开插桩、不注入等待:生成时间 0.1493 s,原生 0.0893 s(2 个输入 + 2 个输出 token);0.5477 s,原生 0.3413 s(32+8)。上一个公开版本同样两次运行耗时 2.944 s 与 10.081 s。
+- 单个 vLLM Triton fused_moe kernel(Qwen3-30B 专家形状,M = 2/32/256)开插桩、不注入等待时为原生的 1.03-1.56 倍,上一个版本是 155-643 倍。
+- 注入的延迟与模型一致:读延迟设为 2 ms 时,增加的 kernel 时间等于建模延迟(例如 4.0008 ms 对 4 ms,19.9997 ms 对 20 ms);池带宽设为 4.096 GB/s 时,增加的时间等于页数 x 1 us,误差在 0.001 ms 以内。
+- helper 路径修正:请求计数先把一个 warp 的各 lane 按页归组再计数。上一个版本每个 lane 记一个请求,开启请求计数时建模时间最多多算 32 倍;早期版本在开启请求计数时得到的结果应重跑。
+- 每次启动的主机侧时间中位数从 130.6 us 降到 3.0 us。
+- 放置建模:架构池(HBF 与 NVMe 设备类,带延迟与带宽;链路带往返时间与带宽;HBM 作为 HBF 页的缓存),`configs/profiles/arch` 下的架构配置 a0-a4 与 NVMe 基线,以及测试脚本 `scripts/eval/arch`。
+- 为不带 PTX 的模块恢复 PTX(SASS-to-PTX):lifter 位于 `sass/lifter`(CMake 选项 `HBFSIM_ENABLE_SASS_LIFTER`,默认 OFF),离线工具 `tools/sass_runtime`,首次启动时通过 bpftime 补丁 0006 与 `scripts/sass_workflow.py` 绑定。恢复出的 kernel 要在 GPU 上与原 kernel 输出一致才会被使用。大型厂商库 kernel 只覆盖了一部分。
+- 其余新增:用 `hbfsim_get_wait_stats` 读取等待计数,以及零注入对照模式(`HBFSIM_HBF_WAIT_MODE=zero_injected`);主机接口 `hbfsim_prefetch_async(ptr, bytes, stream)`;热观察接口与默认降额策略(`HBFSIM_ENABLE_THERMAL`,只作用于 reference/MQSim 路径,默认参数未标定)。
+- 构建:干净检出在 GCC 15 + CUDA 13.0 下无需额外参数即可构建(`scripts/ci/check_clean_build.sh`)。bpftime 补丁系列(0002-0007)在 CUDA 13.0 与 LLVM 20 下可构建。MQSim 的 GC 进度修正与编程开销结转默认开启,关闭 `HBFSIM_FIX_MQSIM_GC_PROGRESS` 与 `HBFSIM_FIX_CAPACITY_PROGRAM_CARRY` 可复现旧结果。CPU 测试全部通过:不带 CUDA 的配置(CI 跑的这一种)有 99 个测试,CI 运行其中 96 个测试(排除 `vmem_tuning`、`run_with_bpftime` 与 `context_lifecycle`);完整配置有 130 个,加上 `-DHBFSIM_ENABLE_TIMING_FUTURES=ON` 是 142 个(其中 3 个 GPU 测试在没有 GPU 时跳过)。
+
+v1.0 已知限制:
+
+- 模型层面的短请求,墙上时间受主机侧工作限制,20 us 的延迟与主机工作重叠。
+- TMA kernel 运行时仍会被拒绝:主机侧 TensorMap 库与 PTX 变换已有,设备侧未实现。
+- `wait_stats_live_test`:T2 的墙钟时间正好落在 0.5 ms 上限附近(多次运行在 0.498 到 0.511 ms 之间),时过时不过;它和 T1、T3、T3b、T3c、T4、T5b 一起放在预期失败的测试 wait_stats_synthetic_open 里,后面这几个用例的 helper 路径计数器定义还没有定。
+- 本版本未测试 OLMoE 规模与 CUDA graph 捕获。
 
 <a id="question"></a>
 ## 为什么是 HBFSim？设计目标是什么？
@@ -73,7 +95,7 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 ## 主要特性
 
 - **自动改写 PTX，无需手工修改 kernel**：HBFSim 使用 eBPF 拦截 GPU 执行路径，自动改写受支持的 PTX global load/store，不需要逐个手工修改 CUDA kernel。
-- **闭源 kernel 的 SASS→PTX 恢复（可选）**：让缺少 PTX 的闭源预编译 kernel 也能进入同一套插桩流程。
+- **闭源 kernel 的 SASS→PTX 恢复（可选）**：让缺少 PTX 的闭源预编译 kernel 也能进入同一套插桩流程。 [编译 PTX、内嵌 SASS 或混合 fatbin](tools/sass_runtime/README.md#compile-a-ptx-or-mixed-kernel)。
 - **按地址注册，只给 HBF 地址计时**：应用通过 [C API](include/hbfsim/api.h) 注册 HBF 地址范围；未注册的地址保持原生访存路径，不注入 HBF 延迟。
 - **Timing-only 与 Capacity 两种模式**：Timing-only 模式下数据留在 GPU 显存中，只对已注册访问注入模拟延迟。Capacity 模式用文件承载逻辑数据，GPU 显存中的有界 page cache 保存常驻页面，让超出物理显存的逻辑容量也能运行；已在显存为 98 GB 的 GPU 上验证 110 GiB 逻辑地址范围的稀疏访问。
 - **两种时序后端**：`reference` 把请求交给在线 MQSim，使用详细介质服务模型；`fast` 根据所选 profile 在 GPU 本地计算时序，避免逐请求的主机往返；另有结合两者的 `hybrid` 模式。
@@ -88,7 +110,7 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 
 研究中记录下来的环境配置见 [RTX 5090 构建环境与完整构建命令](docs/build/rtx-5090-environment.md)。遇到构建或运行问题时，请使用[排错指南与问题报告表](docs/troubleshooting.md)。
 
-HBFSim 需要原生 Linux、CMake 3.25 或更新版本、Ninja、支持 C++20 的编译器、OpenSSL 和 Python 3。CUDA 组件需要 CUDA 12.8 或更新版本。介质模拟器和它的基准程序不需要 CUDA 就能构建，下面的命令用的就是这种配置。
+HBFSim 需要原生 Linux、CMake 3.25 或更新版本、Ninja、支持 C++20 的编译器、OpenSSL 和 Python 3。CUDA 组件需要 CUDA 12.8 或更新版本；默认编译器是 GCC 15 的主机请用 CUDA 13.0，因为 nvcc 12.8 会报 "unsupported GNU version! gcc versions later than 14 are not supported" 并停止。介质模拟器和它的基准程序不需要 CUDA 就能构建，下面的命令用的就是这种配置。
 
 ```bash
 git clone https://github.com/SlugLab/HBFSim.git
@@ -289,6 +311,8 @@ HBFSIM_CUDA_ROOT=/usr/local/cuda-12.8 \
 cmake --build build-gpu -j"$(nproc)"
 ```
 
+实验性的依赖点等待路径需要 CUDA 13 与 `sm_120`：在同一个构建目录上执行 `cmake -S . -B build-gpu -DHBFSIM_ENABLE_TIMING_FUTURES=ON` 重新配置后再构建。[`scripts/ci/check_clean_build.sh`](scripts/ci/check_clean_build.sh) 会在某个提交的全新克隆上依次运行快速开始、上面的构建和这个重新配置后的构建。
+
 应用通过 [C API](include/hbfsim/api.h)注册需要建模的地址，例如将一段已分配显存注册为 Timing 区间：
 
 ```cpp
@@ -371,7 +395,7 @@ HBFSim 的公开验证覆盖真实推理框架接入、权重注册与消费者�
 | 理解内部实现 | [文档索引](docs/README.md) · [子系统阅读指南](docs/skills/) |
 | 运行与复现实验 | [实验记录](docs/proofs/) · [评估 runbook](docs/eval/) · [复现包](reproduction/) |
 | 使用扩展模块 | [UCIe / 多 HBF device](docs/ucie/README.md) · [EQ3](docs/eq3_thermal/README.md) · [SASS 恢复](tools/sass_runtime/README.md) |
-| 查看计划和版本 | [TODO](TODO.md) · [v0.1.1](docs/releases/v0.1.1.md) |
+| 查看计划和版本 | [TODO](TODO.md) · [v1.0.0](docs/releases/v1.0.0.md) · [v0.1.1](docs/releases/v0.1.1.md) |
 
 历史文档、日志与输入示例使用路径归一化的公开副本，填写路径和校验副本的方法见 [PUBLIC_COPY_NOTICE.md](PUBLIC_COPY_NOTICE.md)。
 

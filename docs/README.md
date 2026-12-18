@@ -33,7 +33,8 @@ this file says where each kind of document lives.
 - [`eq3_thermal/`](eq3_thermal/) — the thermal and reliability model: design, verification against
   the specification, and its current status.
 - [`reference/`](reference/) — reference notes, including the CUDA architecture compatibility audit
-  and the [configuration details](reference/configuration-details.md) behind the README's option table.
+  the [configuration details](reference/configuration-details.md) behind the README's option table, and the
+  [thermal interface in the daemon](reference/thermal.md).
 - [`build/`](build/) — the recorded RTX 5090 build environment, and the
   [CPU-only build and test notes](build/cpu-build-and-tests.md) behind the README's Quick start.
 - [`ref_article/`](ref_article/) — the papers and specification captures HBFSim's claims are checked

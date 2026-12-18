@@ -42,6 +42,10 @@ class CapacityWorker {
     RequestStatus flush(
         const CapacityPageService::ModelProgram& model_program,
         std::optional<std::uint32_t> range_id = std::nullopt);
+    RequestStatus stop_until(std::chrono::steady_clock::time_point deadline);
+    RequestStatus flush_until(const CapacityPageService::ModelProgram& model_program,
+        std::optional<std::uint32_t> range_id,
+        std::chrono::steady_clock::time_point deadline);
 
   private:
     void run(std::stop_token stop);
@@ -54,6 +58,12 @@ class CapacityWorker {
     std::mutex idle_mutex_;
     std::condition_variable_any idle_condition_;
     std::jthread thread_;
+    std::mutex command_mutex_;
+    std::condition_variable command_ready_;
+    bool exited_{false}, flush_pending_{false}, flush_running_{false};
+    CapacityPageService::ModelProgram flush_model_;
+    std::optional<std::uint32_t> flush_range_;
+    RequestStatus flush_result_{RequestStatus::Pending};
 };
 
 }  // namespace hbfsim::host_service

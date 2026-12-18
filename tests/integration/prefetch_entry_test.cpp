@@ -1,0 +1,196 @@
+// hbfsim_prefetch_async through the launch gate on the fake driver.
+// usage: prefetch_entry_test <launch-gate.so> <work-dir>
+//
+// Requirement: the gate exports hbfsim_prefetch_async(ptr, bytes, stream).
+// With a timing owner active in the current context and [ptr, ptr + bytes)
+// inside one registered range, it launches exactly one one-thread kernel on
+// the caller's stream (arguments: address, bytes) from a module that is bound
+// through the timing-binding flow (control alias and generation written), and
+// returns 0. Otherwise it returns non-zero and launches nothing.
+#include <cuda.h>
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+#include <hbfsim/launch_gate_abi.hpp>
+#include <hbfsim/prefetch.h>
+
+extern "C" {
+void fakeCudaSetCurrentDomain(std::uintptr_t context, int device);
+int fakeCudaLaunchCount();
+std::uint64_t fakeCudaControlAlias();
+std::uint64_t fakeCudaControlGeneration();
+int fakeCudaModuleLoadCount();
+void fakeCudaCaptureLaunchArguments(int count);
+int fakeCudaLastLaunch(void** function, unsigned int* grid, unsigned int* block,
+                       void** stream, std::uint64_t* arguments, int capacity);
+const char* fakeCudaLastFunctionName();
+}
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* expression, int line)
+{
+    if (!condition) {
+        std::cerr << "prefetch_entry CHECK failed at line " << line << ": "
+                  << expression << '\n';
+        ++failures;
+    }
+}
+
+#define CHECK(expression) check(static_cast<bool>(expression), #expression, __LINE__)
+
+int publish_ok(void*) noexcept { return 0; }
+
+constexpr std::uintptr_t kOwner = 0xA11CE;
+constexpr std::uintptr_t kContext = 0xCA00;
+constexpr int kDevice = 3;
+constexpr std::uintptr_t kRangeBegin = 0x40000000;
+constexpr std::uintptr_t kRangeEnd = kRangeBegin + (1u << 20);
+
+int child()
+{
+    using prefetch_type = int (*)(void*, std::size_t, struct CUstream_st*);
+    auto prefetch = reinterpret_cast<prefetch_type>(
+        dlsym(RTLD_DEFAULT, "hbfsim_prefetch_async"));
+    auto get_api = reinterpret_cast<hbfsim::LaunchGateGetApi>(
+        dlsym(RTLD_DEFAULT, "hbfsim_launch_gate_get_api"));
+    CHECK(prefetch != nullptr);
+    CHECK(get_api != nullptr);
+    if (prefetch == nullptr || get_api == nullptr) return 1;
+    const auto* api = static_cast<const hbfsim::LaunchGateApiV3*>(
+        get_api(hbfsim::kLaunchGateAbiVersion));
+    CHECK(api != nullptr);
+    if (api == nullptr) return 1;
+    fakeCudaCaptureLaunchArguments(2);
+    auto* stream = reinterpret_cast<struct CUstream_st*>(0x5EA);
+    auto* inside = reinterpret_cast<void*>(kRangeBegin + 8192);
+
+    // No current CUDA context: refused, nothing launched or loaded.
+    fakeCudaSetCurrentDomain(0, -1);
+    int launches = fakeCudaLaunchCount();
+    CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_NO_CONTEXT);
+    CHECK(fakeCudaLaunchCount() == launches);
+    CHECK(fakeCudaModuleLoadCount() == 0);
+
+    // A context, but no timing owner active in it.
+    fakeCudaSetCurrentDomain(kContext, kDevice);
+    CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_NOT_BOUND);
+    CHECK(fakeCudaLaunchCount() == launches);
+
+    // Owner active; range not yet registered.
+    std::uint64_t control_word = 0;
+    const auto alias = reinterpret_cast<std::uintptr_t>(&control_word);
+    std::uint64_t generation = 0;
+    CHECK(api->activate(kOwner, alias, kContext, kDevice, &generation) == 0);
+    CHECK(generation != 0);
+    CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_OUTSIDE_RANGE);
+    CHECK(fakeCudaLaunchCount() == launches);
+
+    CHECK(api->register_range_with_policy(kOwner, generation, kRangeBegin,
+              kRangeEnd, hbfsim::LaunchGateRangePolicy::TimingBacked,
+              publish_ok, nullptr) == 0);
+
+    // Arguments.
+    CHECK(prefetch(nullptr, 4096, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(prefetch(inside, 0, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(prefetch(reinterpret_cast<void*>(UINTPTR_MAX - 16), 4096, stream) ==
+          HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(fakeCudaLaunchCount() == launches);
+
+    // Outside every range, and straddling the end of the range.
+    CHECK(prefetch(reinterpret_cast<void*>(kRangeEnd + 4096), 4096, stream) ==
+          HBFSIM_PREFETCH_OUTSIDE_RANGE);
+    CHECK(prefetch(reinterpret_cast<void*>(kRangeEnd - 4096), 8192, stream) ==
+          HBFSIM_PREFETCH_OUTSIDE_RANGE);
+    CHECK(fakeCudaLaunchCount() == launches);
+    CHECK(fakeCudaModuleLoadCount() == 0);
+
+#if defined(HBFSIM_TEST_PREFETCH_PTX_ABSENT)
+    // The gate was built without the prefetch kernel: a valid call is
+    // refused as unavailable and nothing is loaded or launched.
+    CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_UNAVAILABLE);
+    CHECK(fakeCudaLaunchCount() == launches);
+    CHECK(fakeCudaModuleLoadCount() == 0);
+    const int prefetch_launches = 0;
+#else
+    // A registered span: one kernel, one thread, on the given stream.
+    CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_OK);
+    CHECK(fakeCudaLaunchCount() == launches + 1);
+    CHECK(fakeCudaModuleLoadCount() == 1);
+    void* function = nullptr;
+    void* launched_stream = nullptr;
+    unsigned int grid[3]{}, block[3]{};
+    std::uint64_t arguments[2]{};
+    CHECK(fakeCudaLastLaunch(&function, grid, block, &launched_stream,
+                             arguments, 2) == 2);
+    CHECK(function != nullptr);
+    CHECK(launched_stream == stream);
+    CHECK(grid[0] == 1 && grid[1] == 1 && grid[2] == 1);
+    CHECK(block[0] == 1 && block[1] == 1 && block[2] == 1);
+    CHECK(arguments[0] == kRangeBegin + 8192);
+    CHECK(arguments[1] == 4096);
+    const char* name = fakeCudaLastFunctionName();
+    CHECK(name != nullptr && std::strcmp(name, "__hbfsim_prefetch_kernel_v1") == 0);
+    // The module rides the timing-binding flow: alias and generation written.
+    CHECK(fakeCudaControlAlias() == alias);
+    CHECK(fakeCudaControlGeneration() == generation);
+
+    // The whole range is one span; a second call reuses the loaded module.
+    CHECK(prefetch(reinterpret_cast<void*>(kRangeBegin), kRangeEnd - kRangeBegin,
+                   nullptr) == HBFSIM_PREFETCH_OK);
+    CHECK(fakeCudaLaunchCount() == launches + 2);
+    CHECK(fakeCudaModuleLoadCount() == 1);
+    CHECK(fakeCudaLastLaunch(&function, grid, block, &launched_stream,
+                             arguments, 2) == 2);
+    CHECK(launched_stream == nullptr);
+    CHECK(arguments[1] == kRangeEnd - kRangeBegin);
+    const int prefetch_launches = 2;
+#endif
+
+    // After the owner retires, the module's alias is cleared and calls fail.
+    std::uintptr_t token = 0;
+    CHECK(api->begin_retire(kOwner, generation, &token) == 0);
+    CHECK(api->invalidate_retire(token) == 0);
+    CHECK(api->finish_retire(token) == 0);
+    CHECK(fakeCudaControlAlias() == 0);
+    CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_NOT_BOUND);
+    CHECK(fakeCudaLaunchCount() == launches + prefetch_launches);
+
+    if (failures != 0) return 1;
+    std::cout << "prefetch_entry: all checks passed\n";
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    if (std::getenv("HBFSIM_PREFETCH_ENTRY_CHILD") != nullptr) return child();
+    if (argc != 3) {
+        std::cerr << "usage: " << argv[0] << " <launch-gate.so> <work-dir>\n";
+        return 2;
+    }
+    const std::filesystem::path directory = argv[2];
+    std::filesystem::create_directories(directory);
+    std::string preload = std::filesystem::absolute(argv[1]).string();
+    if (const char* existing = std::getenv("LD_PRELOAD"); existing && *existing) {
+        preload += ":";
+        preload += existing;
+    }
+    ::setenv("LD_PRELOAD", preload.c_str(), 1);
+    ::setenv("HBFSIM_PREFETCH_ENTRY_CHILD", "1", 1);
+    ::unsetenv("HBFSIM_PASS_MANIFEST_PATH");
+    ::setenv("HBFSIM_COVERAGE_PATH", (directory / "coverage.jsonl").c_str(), 1);
+    ::execv("/proc/self/exe", argv);
+    std::perror("execv");
+    return 2;
+}

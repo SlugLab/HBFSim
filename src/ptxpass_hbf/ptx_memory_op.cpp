@@ -76,6 +76,27 @@ std::optional<PtxMemoryOp> parse_memory_op(std::string_view input)
     if (const auto comment = line.find("//"); comment != std::string::npos) {
         line.erase(comment);
     }
+    // The legacy 16-byte asynchronous copy from global to shared memory, in
+    // the shape Triton emits for pipelined loads. It reads 16 bytes of global
+    // memory, or none when src_size is 0 (the lane zero-fills). Only this
+    // exact shape is accepted: other sizes, cache hints, the .ca form and
+    // source offsets stay unparsed and are reported by the unsupported scan.
+    static const std::regex asynchronous_copy(
+        R"(^\s*((?:@!?%[A-Za-z0-9_$]+)?)\s*(cp\.async\.cg\.shared\.global)\s+\[\s*%r[d]?[A-Za-z0-9_$]*(?:\s*\+\s*0)?\s*\]\s*,\s*\[\s*(%rd[A-Za-z0-9_$]*)(?:\s*\+\s*0)?\s*\]\s*,\s*(?:16|0x10)\s*,\s*(%r[A-Za-z0-9_$]*|0|16)\s*;\s*$)");
+    std::smatch asynchronous_match;
+    if (std::regex_match(line, asynchronous_match, asynchronous_copy)) {
+        return PtxMemoryOp{
+            .predicate = asynchronous_match[1].str(),
+            .kind = AccessKind::Read,
+            .opcode = asynchronous_match[2].str(),
+            .address_space = "global",
+            .bytes = 16,
+            .base_register = asynchronous_match[3].str(),
+            .offset = 0,
+            .original_line = std::string(input),
+            .source_size = asynchronous_match[4].str(),
+        };
+    }
     static const std::regex instruction(
         R"(^\s*((?:@!?%[A-Za-z0-9_$]+)?)\s*((?:ld|st)(?:\.volatile)?\.global(?:\.[^\s]+)*)\s+(.+);\s*$)");
     std::smatch match;

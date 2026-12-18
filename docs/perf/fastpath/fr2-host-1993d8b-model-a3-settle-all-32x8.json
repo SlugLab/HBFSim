@@ -1,0 +1,253 @@
+{
+  "schema": "hbfsim.fastpath.v1",
+  "tier": "model",
+  "round": "fr2",
+  "package": "host",
+  "commit": "1993d8b84aebae33512c19c6f01b86fdbdf8fa9a",
+  "base_commit": "cbce320",
+  "dirty": false,
+  "build": {
+    "dir": "<scratch>/build/host/fast",
+    "cmake_flags": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "120",
+      "CMAKE_CUDA_FLAGS": "",
+      "CMAKE_CUDA_FLAGS_DEBUG": "-g",
+      "CMAKE_CUDA_FLAGS_MINSIZEREL": "-O1 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "CMAKE_CXX_FLAGS": "",
+      "CMAKE_CXX_FLAGS_DEBUG": "-g",
+      "CMAKE_CXX_FLAGS_MINSIZEREL": "-Os -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "HBFSIM_ENABLE_CUDA": "ON",
+      "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+      "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+      "HBFSIM_ENABLE_MQSIM": "OFF",
+      "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+      "HBFSIM_ENABLE_THERMAL": "OFF",
+      "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+      "HBFSIM_ENABLE_UCIE": "OFF"
+    },
+    "build_type": "Release"
+  },
+  "bpftime_build": "<scratch>/build/host/bpftime-rel",
+  "env": {
+    "captured": "wrap",
+    "time_utc": "2026-12-18T17:14:12.631916+00:00",
+    "host": "<host>",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 180 MHz, 405 MHz, 31, 29.52 W, 0 %",
+    "compute_apps_at_start": "",
+    "kernel": "7.0.0-38-generic",
+    "python": "3.13.9",
+    "cmake_flags": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "120",
+      "CMAKE_CUDA_FLAGS": "",
+      "CMAKE_CUDA_FLAGS_DEBUG": "-g",
+      "CMAKE_CUDA_FLAGS_MINSIZEREL": "-O1 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "CMAKE_CXX_FLAGS": "",
+      "CMAKE_CXX_FLAGS_DEBUG": "-g",
+      "CMAKE_CXX_FLAGS_MINSIZEREL": "-Os -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "HBFSIM_ENABLE_CUDA": "ON",
+      "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+      "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+      "HBFSIM_ENABLE_MQSIM": "OFF",
+      "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+      "HBFSIM_ENABLE_THERMAL": "OFF",
+      "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+      "HBFSIM_ENABLE_UCIE": "OFF"
+    }
+  },
+  "profile": {
+    "path": "<scratch>/wt-host/configs/profiles/arch/a3.json",
+    "label": "a3-settle"
+  },
+  "registration": "all-32x8",
+  "cases": [
+    {
+      "name": "qwen-all-32x8",
+      "mode": "native",
+      "launches": null,
+      "repeats": 3,
+      "native_ms": 340.0812190011493,
+      "median_ms": 340.0812190011493,
+      "p10_ms": null,
+      "p90_ms": null,
+      "median_s": 0.3400812190011493,
+      "min_s": 0.3398420290031936,
+      "max_s": 0.34048252899810905,
+      "native_s": 0.3400812190011493,
+      "dilation": 1.0,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": null,
+      "in_range_accesses": null,
+      "out_of_range_accesses": null,
+      "requests": null,
+      "charged_pages": null,
+      "wait_stats": null,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "tokens_equal": true,
+      "outputs_equal": true,
+      "states": [
+        "DONE",
+        "DONE",
+        "DONE"
+      ],
+      "load_s": 17.419651299002,
+      "warmup_s": 0.37815297600172926,
+      "cell_wall_s": 26.126906,
+      "cell_wall_after_lock_s": 26.102626,
+      "phases": {
+        "process_start": 0.08661933500115993,
+        "imports": 5.5667386279965285,
+        "weight_load": 11.414668719000474,
+        "registration": 0.0,
+        "init_engine": 6.007789581999532,
+        "warmup": 0.37815297600172926,
+        "request": 0.3400812190011493,
+        "teardown": 0.0001747760034049861
+      },
+      "contended": false,
+      "cells": [
+        "native.a0.qwen3-30b.b1.clkdef.decode.r0",
+        "native.a0.qwen3-30b.b1.clkdef.decode.r0",
+        "native.a0.qwen3-30b.b1.clkdef.decode.r0"
+      ]
+    },
+    {
+      "name": "qwen-all-32x8",
+      "mode": "zero_injected",
+      "launches": null,
+      "repeats": 3,
+      "native_ms": 340.0812190011493,
+      "median_ms": 550.7420580033795,
+      "p10_ms": null,
+      "p90_ms": null,
+      "median_s": 0.5507420580033795,
+      "min_s": 0.5500926739987335,
+      "max_s": 0.6045449869998265,
+      "native_s": 0.3400812190011493,
+      "dilation": 1.6194427308304793,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": null,
+      "in_range_accesses": 0,
+      "out_of_range_accesses": 0,
+      "requests": 0,
+      "charged_pages": null,
+      "wait_stats": {
+        "wait_events": 768,
+        "charged_wait_ns": 52829888,
+        "realized_wait_ns": 0,
+        "critical_wait_ns": 52829888
+      },
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "tokens_equal": true,
+      "outputs_equal": true,
+      "states": [
+        "DONE",
+        "DONE",
+        "DONE"
+      ],
+      "load_s": 17.868875335996563,
+      "warmup_s": 0.552993550998508,
+      "cell_wall_s": 28.639386,
+      "cell_wall_after_lock_s": 28.607545,
+      "phases": {
+        "process_start": 0.7872686500049895,
+        "imports": 7.292231207997247,
+        "weight_load": 11.647350198996719,
+        "registration": 0.22858499000722077,
+        "init_engine": 6.2212996859962,
+        "warmup": 0.552993550998508,
+        "request": 0.5507420580033795,
+        "teardown": 0.0012423439984559081
+      },
+      "contended": false,
+      "cells": [
+        "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0",
+        "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0",
+        "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0"
+      ]
+    },
+    {
+      "name": "qwen-all-32x8",
+      "mode": "nominal",
+      "launches": null,
+      "repeats": 3,
+      "native_ms": 340.0812190011493,
+      "median_ms": 549.7478199977195,
+      "p10_ms": null,
+      "p90_ms": null,
+      "median_s": 0.5497478199977195,
+      "min_s": 0.5493195939998259,
+      "max_s": 0.5518116040038876,
+      "native_s": 0.3400812190011493,
+      "dilation": 1.6165191997734565,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": null,
+      "in_range_accesses": 0,
+      "out_of_range_accesses": 0,
+      "requests": 0,
+      "charged_pages": null,
+      "wait_stats": {
+        "wait_events": 768,
+        "charged_wait_ns": 52829888,
+        "realized_wait_ns": 52842336,
+        "critical_wait_ns": 52829888
+      },
+      "expected_added_ns": 52829888.0,
+      "measured_added_ns": -994238.0056600086,
+      "tokens_equal": true,
+      "outputs_equal": true,
+      "states": [
+        "DONE",
+        "DONE",
+        "DONE"
+      ],
+      "load_s": 17.664459594001528,
+      "warmup_s": 0.5555254120044992,
+      "cell_wall_s": 28.525535,
+      "cell_wall_after_lock_s": 28.501002,
+      "phases": {
+        "process_start": 0.7918796939993626,
+        "imports": 7.332433488998504,
+        "weight_load": 11.44759040200006,
+        "registration": 0.22953592200065032,
+        "init_engine": 6.216648484005418,
+        "warmup": 0.5555254120044992,
+        "request": 0.5497478199977195,
+        "teardown": 0.0012747090004268102
+      },
+      "contended": false,
+      "cells": [
+        "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0",
+        "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0",
+        "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0"
+      ]
+    }
+  ],
+  "verdict": {
+    "correctness_a": true,
+    "correctness_b": null,
+    "correctness_c": false,
+    "model_check_ratio": -0.018819612217614558,
+    "model_check_enforced": true,
+    "all_cells_done": true,
+    "contended": false
+  },
+  "raw": {
+    "smoke_dirs": [
+      "<scratch>/build/host/model-4bfdf59/q32x8-r0",
+      "<scratch>/build/host/model-4bfdf59/q32x8-r1",
+      "<scratch>/build/host/model-4bfdf59/q32x8-r2"
+    ]
+  }
+}

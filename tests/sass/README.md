@@ -1,0 +1,7 @@
+# SASS recovery tests
+
+`test_lifter_oracles.py` runs the lifter on eight real vendor kernels whose SASS listings are kept outside the repository (roots named in `lifter_oracles.json`) twice, with `--strict` and in the default best-effort mode, and compares the output with pinned values: the SHA-256 of the PTX the lifter writes, the status (`RECOVERED_EXACT`, `RECOVERED_APPROXIMATE` or `REJECTED`), the addresses of the rows without a lowering, and in the default mode the rows lowered approximately with their kind (numerical or structural) and whether ptxas assembles the PTX (ptxas from `HBFSIM_PTXAS` or `PATH`). Each entry also records the PTX an earlier lifter wrote and why the current output differs from it.
+
+The pins detect changes; they do not show that the PTX is correct, because they were taken from this lifter's own output. Correctness of the individual lowerings is checked in `sass/lifter/tests/ptxas_roundtrip.rs`: small PTX kernels are compiled with ptxas for sm_120, listed with cuobjdump, lifted, compiled and listed again, and the two listings must agree row by row after register renaming; a form without an exact lowering must be rejected under `--strict` and give the outcome named in the case in the default mode. `sass/lifter/tests/single_rows.rs` checks single SASS rows without NVIDIA tools.
+
+`run_unittests_strict.py` runs a unittest directory and fails if any test is skipped.

@@ -1,0 +1,33 @@
+// Prototypes of the device helpers that transform_tma emits calls to. The
+// helpers themselves are not in the embedded device helper yet; this file
+// lets ptxas check the call sites of a transformed kernel in relocatable
+// mode (ptxas -c) until they are. The parameter lists follow the helper
+// definitions on the TMA development branch.
+.extern .func (.param .b64 ret) __hbfsim_tma_issue (
+    .param .b64 descriptor_address, .param .b64 shared_address,
+    .param .b32 shared_scope, .param .b32 cta_group,
+    .param .b32 instruction_id, .param .b32 direction,
+    .param .b32 access_mode, .param .b32 reduction_operation,
+    .param .b64 barrier, .param .b32 multicast_mask,
+    .param .b32 coordinate0, .param .b32 coordinate1,
+    .param .b32 coordinate2, .param .b32 coordinate3,
+    .param .b32 coordinate4, .param .b32 im2col_offset0,
+    .param .b32 im2col_offset1, .param .b32 im2col_offset2);
+.extern .func (.param .b32 ret) __hbfsim_tma_barrier_poll (
+    .param .b64 token, .param .b64 barrier);
+.extern .func __hbfsim_tma_barrier_wait (
+    .param .b64 token, .param .b64 barrier);
+.extern .func __hbfsim_tma_commit_group ();
+.extern .func __hbfsim_tma_wait_group (
+    .param .b64 token, .param .b32 read_only);
+.extern .func (.param .b64 ret) __hbfsim_tensormap_replace_begin (
+    .param .b64 descriptor_address);
+.extern .func (.param .b32 ret) __hbfsim_tensormap_replace_commit (
+    .param .b64 token, .param .b64 descriptor_address,
+    .param .b32 field, .param .b32 ordinal, .param .b64 value);
+.extern .func (.param .b64 ret) __hbfsim_tensormap_copy_begin (
+    .param .b64 descriptor_address);
+.extern .func (.param .b32 ret) __hbfsim_tensormap_copy_commit (
+    .param .b64 token, .param .b64 descriptor_address);
+.extern .func (.param .b32 ret) __hbfsim_tensormap_acquire (
+    .param .b64 descriptor_address);

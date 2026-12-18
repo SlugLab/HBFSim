@@ -121,10 +121,13 @@ def main():
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
     source = args.source.resolve() / 'attach/nv_attach_impl'
-    ordinary = here.parent.parent / 'patches/bpftime/0002-ptx-target-compatibility-and-diagnostics.patch'
+    ordinary = here.parent.parent / 'patches/bpftime/archive/0002-ptx-target-compatibility-and-diagnostics.patch'
     expected = added_file(ordinary, 'attach/nv_attach_impl/nv_attach_ptx_compatibility.hpp').encode()
     assert (source / 'nv_attach_ptx_compatibility.hpp').read_bytes() == expected, 'shared metadata helper forked'
-    prelude = '#include "nvptx_opt_policy.hpp"\n' + common.WORKER_PRELUDE
+    # nv_attach_fatbin_record.cpp also includes these for the optional on-disk
+    # module cache (patch 0005) inside compile_ptxs.
+    prelude = ('#include "nvptx_opt_policy.hpp"\n#include <algorithm>\n#include <filesystem>\n'
+               '#include <fstream>\n#include <optional>\n#include <unistd.h>\n' + common.WORKER_PRELUDE)
     prelude = prelude.replace('std::string(static_cast<const char *>(p),n);',
         '(std::string(static_cast<const char *>(p),n)=="RAW_A" ? std::string(64,\'a\') : '
         'std::string(static_cast<const char *>(p),n)=="RAW_B" ? std::string(64,\'b\') : std::string(static_cast<const char *>(p),n));')
@@ -140,7 +143,7 @@ def main():
         (root / 'spdlog/spdlog.h').write_text(
             '#pragma once\n#include <iostream>\n'
             'template<class... T> void fake_log(const T&... a){((std::cerr<<a<<" "),...);std::cerr<<"\\n";}\n'
-            '#define SPDLOG_INFO(...) fake_log(__VA_ARGS__)\n#define SPDLOG_ERROR(...) fake_log(__VA_ARGS__)\n#define SPDLOG_DEBUG(...) fake_log(__VA_ARGS__)\n')
+            '#define SPDLOG_INFO(...) fake_log(__VA_ARGS__)\n#define SPDLOG_ERROR(...) fake_log(__VA_ARGS__)\n#define SPDLOG_DEBUG(...) fake_log(__VA_ARGS__)\n#define SPDLOG_WARN(...) fake_log(__VA_ARGS__)\n')
         worker_body = body[begin:end].replace('std::mutex map_lock;', 'lifetime_observer_mutex map_lock;')
         for name, text in {'nvPTXCompiler.h': common.API, 'fake_api.cpp': common.FAKE_API,
                            'metadata.cpp': common.METADATA, 'wrapper.cpp': common.WRAPPER,

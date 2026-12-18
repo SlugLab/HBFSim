@@ -223,6 +223,7 @@ VmmFramePool::VmmFramePool(VmmFramePool&& other) noexcept
     : driver_(std::exchange(other.driver_, nullptr)),
       base_(std::exchange(other.base_, 0)),
       reserved_bytes_(std::exchange(other.reserved_bytes_, 0)),
+      granularity_(std::exchange(other.granularity_, 0)),
       handle_(std::exchange(other.handle_, 0)),
       mapped_(std::exchange(other.mapped_, false)),
       frame_addresses_(std::move(other.frame_addresses_))
@@ -236,6 +237,7 @@ VmmFramePool& VmmFramePool::operator=(VmmFramePool&& other) noexcept
             driver_ = std::exchange(other.driver_, nullptr);
             base_ = std::exchange(other.base_, 0);
             reserved_bytes_ = std::exchange(other.reserved_bytes_, 0);
+            granularity_ = std::exchange(other.granularity_, 0);
             handle_ = std::exchange(other.handle_, 0);
             mapped_ = std::exchange(other.mapped_, false);
             frame_addresses_ = std::move(other.frame_addresses_);
@@ -260,6 +262,7 @@ VmmFramePool VmmFramePool::create(VmmDriver& driver,
     result.driver_ = &driver;
     result.base_ = driver.reserve(reserved, minimum);
     result.reserved_bytes_ = reserved;
+    result.granularity_ = minimum;
     if (result.base_ == 0) {
         throw VmmError("failed to reserve HBM frame interval");
     }

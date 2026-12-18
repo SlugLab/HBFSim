@@ -1,0 +1,69 @@
+{
+  "passes": {
+    "native.a0.qwen3-30b.b1.clkdef.decode.r0": {
+      "generation_seconds": 0.34457665299851215,
+      "kind": "native",
+      "load_seconds": 19.229248141000426,
+      "process_wall_after_lock_seconds": 26.223892,
+      "process_wall_seconds": 26.227641,
+      "state": "DONE",
+      "wait_stats": null,
+      "warmup_seconds": 0.3830530630002613,
+      "warmup_wait_stats": null
+    },
+    "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0": {
+      "generation_seconds": 2.711705564001022,
+      "kind": "nominal",
+      "load_seconds": 21.049933201000385,
+      "modeled_accesses": 314966016,
+      "ns_per_modeled_access": 8.609517936058925,
+      "overhead_ns_per_modeled_access": 7.515505771271876,
+      "process_wall_after_lock_seconds": 40.84208,
+      "process_wall_seconds": 40.846203,
+      "state": "DONE",
+      "wait_stats": {
+        "charged_wait_ns": 4789718267851,
+        "critical_wait_ns": 933291445,
+        "realized_wait_ns": 1808671840,
+        "status": "AVAILABLE",
+        "wait_events": 1344821
+      },
+      "warmup_ns_per_modeled_access": 8.747426674760149,
+      "warmup_seconds": 2.7551421300013317,
+      "warmup_wait_stats": {
+        "charged_wait_ns": 4864122609238,
+        "critical_wait_ns": 942592157,
+        "realized_wait_ns": 2139046368,
+        "status": "AVAILABLE",
+        "wait_events": 1345071
+      }
+    },
+    "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0": {
+      "generation_seconds": 2.718783120999433,
+      "kind": "zero",
+      "load_seconds": 21.311604689999513,
+      "modeled_accesses": 314966016,
+      "ns_per_modeled_access": 8.63198879525921,
+      "overhead_ns_per_modeled_access": 7.537976630472161,
+      "process_wall_after_lock_seconds": 41.192826,
+      "process_wall_seconds": 41.197176,
+      "state": "DONE",
+      "wait_stats": {
+        "charged_wait_ns": 4769034840928,
+        "critical_wait_ns": 929269978,
+        "realized_wait_ns": 0,
+        "status": "AVAILABLE",
+        "wait_events": 1345116
+      },
+      "warmup_ns_per_modeled_access": 8.744679991117147,
+      "warmup_seconds": 2.754277017997083,
+      "warmup_wait_stats": {
+        "charged_wait_ns": 4864417964328,
+        "critical_wait_ns": 942318530,
+        "realized_wait_ns": 0,
+        "status": "AVAILABLE",
+        "wait_events": 1344687
+      }
+    }
+  }
+}

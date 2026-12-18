@@ -14,8 +14,10 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -50,8 +52,147 @@ extern "C" int __wrap_fdatasync(int fd)
     return __real_fdatasync(fd);
 }
 
-int main()
+// Correctness regression, registered by cmake/packages/mqfix.cmake: the
+// backing write of a dirty victim succeeds, the replacement read fails, and
+// the victim's Program must still be handed on exactly once.  It fails when
+// the service is built with HBFSIM_FIX_CAPACITY_PROGRAM_CARRY=OFF.
+int dirty_writeback_fill_failure_regression()
 {
+    using namespace hbfsim::host_service;
+    constexpr std::size_t bytes = 4096;
+    hbfsim::runtime::HbmCache cache({0x7000});
+    std::vector<std::byte> frame(bytes);
+    std::vector<std::byte> persisted(bytes);
+    bool reject_fill = false;
+    std::size_t backing_writes = 0;
+    CapacityPageService service(
+        {
+            .read_page = [&](std::uint64_t page, std::size_t size) {
+                if (reject_fill && page == 1) {
+                    reject_fill = false;
+                    return RoutedPage{.status = hbfsim::RequestStatus::IoError};
+                }
+                return RoutedPage{
+                    .status = hbfsim::RequestStatus::Ready,
+                    .range_id = 1,
+                    .bytes = std::vector<std::byte>(size),
+                };
+            },
+            .write_page = [&](std::uint64_t page, std::size_t size,
+                              std::span<const std::byte> data) {
+                CHECK(page == 0);
+                CHECK(size == bytes);
+                ++backing_writes;
+                std::ranges::copy(data, persisted.begin());
+                return hbfsim::RequestStatus::Ready;
+            },
+            .flush = [] { return hbfsim::RequestStatus::Ready; },
+        }, cache, bytes,
+        {
+            .host_to_frame = [&](std::uint64_t, std::span<const std::byte> data) {
+                std::ranges::copy(data, frame.begin());
+                return true;
+            },
+            .frame_to_host = [&](std::uint64_t, std::span<std::byte> data) {
+                std::ranges::copy(frame, data.begin());
+                return true;
+            },
+        }, true);
+    CHECK(service.resolve(0, 1).status == hbfsim::RequestStatus::Ready);
+    std::ranges::fill(frame, std::byte{0x6d});
+    reject_fill = true;
+    const auto failed = service.resolve(1, 0);
+    CHECK(failed.status == hbfsim::RequestStatus::IoError);
+    CHECK(failed.frame_address == 0);
+    CHECK(backing_writes == 1);
+    CHECK(persisted == std::vector<std::byte>(bytes, std::byte{0x6d}));
+    const auto retried = service.resolve(1, 0);
+    CHECK(retried.status == hbfsim::RequestStatus::Ready);
+    std::size_t program_obligations =
+        ((failed.media.flags & CapacityMediaProgram) != 0) +
+        ((retried.media.flags & CapacityMediaProgram) != 0);
+    CHECK(service.flush([&](std::uint32_t range, std::uint64_t page) {
+              CHECK(range == 1);
+              CHECK(page == 0);
+              ++program_obligations;
+              return hbfsim::RequestStatus::Ready;
+          }) == hbfsim::RequestStatus::Ready);
+    CHECK(service.stats().successful_backing_write_pages == backing_writes);
+    // Counts obligations handed off, not completed NAND commands. A repaired
+    // consumer path must separately prove exactly-once completion/retry.
+    CHECK(program_obligations == 1);
+    return 0;
+}
+
+// Same failure, but no request follows it: a modeling flush must hand the
+// carried Program on, only for the victim's range, and only once.
+int dirty_writeback_fill_failure_flush_regression()
+{
+    using namespace hbfsim::host_service;
+    constexpr std::size_t bytes = 4096;
+    hbfsim::runtime::HbmCache cache({0x7000});
+    std::vector<std::byte> frame(bytes);
+    bool reject_fill = false;
+    CapacityPageService service(
+        {
+            .read_page = [&](std::uint64_t page, std::size_t size) {
+                if (reject_fill && page == 1) {
+                    reject_fill = false;
+                    return RoutedPage{.status = hbfsim::RequestStatus::IoError};
+                }
+                return RoutedPage{
+                    .status = hbfsim::RequestStatus::Ready,
+                    .range_id = 3,
+                    .bytes = std::vector<std::byte>(size),
+                };
+            },
+            .write_page = [&](std::uint64_t, std::size_t,
+                              std::span<const std::byte>) {
+                return hbfsim::RequestStatus::Ready;
+            },
+            .flush = [] { return hbfsim::RequestStatus::Ready; },
+        }, cache, bytes,
+        {
+            .host_to_frame = [&](std::uint64_t, std::span<const std::byte> data) {
+                std::ranges::copy(data, frame.begin());
+                return true;
+            },
+            .frame_to_host = [&](std::uint64_t, std::span<std::byte> data) {
+                std::ranges::copy(frame, data.begin());
+                return true;
+            },
+        });
+    CHECK(service.resolve(0, 1).status == hbfsim::RequestStatus::Ready);
+    reject_fill = true;
+    const auto failed = service.resolve(1, 0);
+    CHECK(failed.status == hbfsim::RequestStatus::IoError);
+    CHECK(failed.media.flags == CapacityMediaNone);
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> programs;
+    const auto record = [&](std::uint32_t range, std::uint64_t page) {
+        programs.emplace_back(range, page);
+        return hbfsim::RequestStatus::Ready;
+    };
+    CHECK(service.flush(record, 4) == hbfsim::RequestStatus::Ready);
+    CHECK(programs.empty());
+    CHECK(service.flush(record, 3) == hbfsim::RequestStatus::Ready);
+    CHECK(programs.size() == 1);
+    CHECK(programs[0].first == 3 && programs[0].second == 0);
+    CHECK(service.flush(record) == hbfsim::RequestStatus::Ready);
+    CHECK(programs.size() == 1);
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && std::string_view(argv[1]) ==
+                         "--dirty-writeback-fill-failure") {
+        return dirty_writeback_fill_failure_regression();
+    }
+    if (argc == 2 && std::string_view(argv[1]) ==
+                         "--dirty-writeback-fill-failure-flush") {
+        return dirty_writeback_fill_failure_flush_regression();
+    }
+
     constexpr std::size_t page_bytes = 4096;
     const auto path = std::filesystem::temp_directory_path() /
                       ("hbfsim-capacity-service-" +

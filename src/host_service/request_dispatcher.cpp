@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -131,7 +132,8 @@ PreparedDispatch prepare_host_dispatch(ControlView control,
                                        const HbfRequest& request,
                                        const DispatchNow& now,
                                        const DispatchWait& wait,
-                                       bool capacity_media_enabled) noexcept
+                                       bool capacity_media_enabled,
+                                       CapacityProgramObligationTable* obligations) noexcept
 {
     const auto failure = [&] {
         return PreparedDispatch{.completion = failed_completion(
@@ -178,6 +180,17 @@ PreparedDispatch prepare_host_dispatch(ControlView control,
             .media_actions = {request},
             .media_action_count = 1,
         };
+    }
+    struct DemandExit {
+        CapacityProgramObligationTable* table;
+        explicit DemandExit(CapacityProgramObligationTable* value):table(value) {
+            if(table)table->header()->active_demands.fetch_add(1);
+        }
+        ~DemandExit(){if(table)table->header()->active_demands.fetch_sub(1);}
+    } demand_exit{obligations};
+    if (obligations && (obligations->header()->admission_closed.load() ||
+                       !obligations->publish_origin(request))) {
+        return failure();
     }
     if (request.bytes != range->page_bytes ||
         !control.begin_capacity_handoff(request)) {
@@ -250,12 +263,43 @@ PreparedDispatch prepare_host_dispatch(ControlView control,
     }
     auto prepared =
         prepare_capacity_media_dispatch(request, result, service_ns);
-    prepared.fail_all = fail_all;
+    if (obligations) {
+        const ResolveOrigin origin{obligations->header()->session,
+            request.sequence, request.request_id, request.page_generation};
+        if (auto key = obligations->find(origin)) {
+            auto* record = obligations->get(*key);
+            if (record && record->state.load(std::memory_order_acquire) ==
+                    static_cast<std::uint64_t>(ProgramState::Committed)) {
+                // Rebuild from the independently committed victim identity;
+                // error results intentionally carry no failed demanded Read.
+                auto program = request;
+                program.logical_address = record->page.load() * record->bytes.load();
+                program.bytes = static_cast<std::uint32_t>(record->bytes.load());
+                program.range_id = static_cast<std::uint32_t>(record->range.load());
+                program.operation = static_cast<std::uint32_t>(RequestOperation::Write);
+                program.flags = kRequestFlagExplicitCapacityProgram;
+                prepared.media_actions[0] = program;
+                prepared.media_action_count = 1;
+                prepared.obligation = key;
+                if (result.status == RequestStatus::Ready &&
+                    (result.media.flags & CapacityMediaRead)) {
+                    auto read = request;
+                    read.operation = static_cast<std::uint32_t>(RequestOperation::Read);
+                    read.flags &= ~kRequestFlagExplicitCapacityProgram;
+                    prepared.media_actions[1] = read;
+                    prepared.media_action_count = 2;
+                }
+            }
+        }
+        if (fail_all) obligations->header()->admission_closed.store(1);
+    }
+    prepared.fail_all = fail_all && !obligations;
     return prepared;
 }
 
-RequestDispatcher::RequestDispatcher(ControlView control, Engine engine)
-    : control_(control), engine_(std::move(engine))
+RequestDispatcher::RequestDispatcher(ControlView control, Engine engine,
+    CapacityProgramObligationTable* obligations)
+    : control_(control), engine_(std::move(engine)), obligations_(obligations)
 {
     if (!control_.valid() || !engine_.submit ||
         !engine_.run_next_completion) {
@@ -303,9 +347,18 @@ bool RequestDispatcher::submit_next(std::uint64_t ticket,
     if (!inserted) {
         return false;
     }
+    if (obligations_ && group.next_action == 0 && group.prepared.obligation) {
+        if (!obligations_->claim(*group.prepared.obligation) ||
+            !obligations_->mark_submitted(*group.prepared.obligation, *engine_id)) {
+            ticket_by_engine_id_.erase(*engine_id);
+            return false;
+        }
+    }
     try {
         engine_.submit(action);
     } catch (...) {
+        if (obligations_ && group.next_action == 0 && group.prepared.obligation)
+            obligations_->mark_unknown(*group.prepared.obligation, ProgramFailure::SubmitAmbiguous);
         ticket_by_engine_id_.erase(*engine_id);
         return false;
     }
@@ -335,7 +388,7 @@ bool RequestDispatcher::publish(std::uint64_t ticket,
 bool RequestDispatcher::poll_once()
 {
     if (atomic_load(control_.header()->fault, std::memory_order_acquire) != 0) {
-        return false;
+        return obligations_ ? poll_orphan_programs() : false;
     }
 
     bool progressed = false;
@@ -377,7 +430,8 @@ bool RequestDispatcher::poll_once()
                 !terminal(group.prepared.completion.status) ||
                 (group.prepared.media_action_count != 0 &&
                  group.prepared.completion.status !=
-                     static_cast<std::uint32_t>(RequestStatus::Ready)) ||
+                     static_cast<std::uint32_t>(RequestStatus::Ready) &&
+                 !group.prepared.obligation) ||
                 (group.prepared.media_action_count == 0 &&
                  group.prepared.completion.modeled_ns != 0)) {
                 fail_all();
@@ -439,6 +493,18 @@ bool RequestDispatcher::poll_once()
             return true;
         }
         ticket_by_engine_id_.erase(request_ticket);
+        if (obligations_ && action_index == 0 && group.prepared.obligation) {
+            if (!obligations_->acknowledge_ready(*group.prepared.obligation,
+                    completion->request_id, completion->modeled_ns,
+                    completion->modeled_completion_ns)) {
+                fail_all();
+                return true;
+            }
+            // Remaining group/action information is a value copy, independent
+            // of a parent reclaim after producer_done and this detach.
+            obligations_->detach_dispatcher(*group.prepared.obligation);
+            group.prepared.obligation.reset();
+        }
         if (group.legacy) {
             group.prepared.completion = *completion;
             group.prepared.completion.request_id = group.original.request_id;
@@ -471,16 +537,74 @@ bool RequestDispatcher::poll_once()
         }
         groups_by_ticket_.erase(descriptor);
     }
+    return (obligations_ && poll_orphan_programs()) || progressed;
+}
+
+bool RequestDispatcher::poll_orphan_programs()
+{
+    if (!obligations_ || obligations_->header()->fault.load()) return false;
+    bool progressed = false;
+    // Independent records survive demand timeout, handoff reuse and group
+    // erasure. The record itself is the fixed engine-ID association.
+    for (std::uint32_t slot=0; slot<obligations_->capacity(); ++slot) {
+        const auto key=obligations_->key_at(slot);
+        if (!key) continue;
+        auto* r=obligations_->get(*key);
+        if (!r || !r->producer_done.load(std::memory_order_acquire) ||
+            r->state.load()!=static_cast<std::uint64_t>(ProgramState::Committed)) continue;
+        if (!obligations_->claim(*key)) continue;
+        const auto id=next_engine_id();
+        if (!id || !obligations_->mark_submitted(*key,*id)) {
+            obligations_->mark_unknown(*key,ProgramFailure::Identity); return true;
+        }
+        HbfRequest action{};
+        action.request_id=*id; action.sequence=r->ticket.load();
+        action.logical_address=r->page.load()*r->bytes.load();
+        action.bytes=static_cast<std::uint32_t>(r->bytes.load());
+        action.range_id=static_cast<std::uint32_t>(r->range.load());
+        action.page_generation=r->generation.load();
+        action.operation=static_cast<std::uint32_t>(RequestOperation::Write);
+        action.flags=kRequestFlagExplicitCapacityProgram;
+        try {
+            engine_.submit(action);
+            const auto completed=engine_.run_next_completion();
+            if (!completed || completed->request_id!=*id ||
+                completed->page_generation!=action.page_generation ||
+                completed->status!=static_cast<std::uint32_t>(RequestStatus::Ready) ||
+                !obligations_->acknowledge_ready(*key,*id,completed->modeled_ns,
+                    completed->modeled_completion_ns)) {
+                obligations_->mark_unknown(*key,ProgramFailure::BackendFailure);return true;
+            }
+            obligations_->detach_dispatcher(*key);
+            progressed=true;
+        } catch (...) {
+            obligations_->mark_unknown(*key,ProgramFailure::SubmitAmbiguous);return true;
+        }
+    }
     return progressed;
 }
 
 void RequestDispatcher::fail_all() noexcept
 {
+    if (obligations_) {
+        for (std::uint32_t slot=0;slot<obligations_->capacity();++slot) {
+            if (auto key=obligations_->key_at(slot)) {
+                auto* r=obligations_->get(*key);
+                if (r && r->state.load()==static_cast<std::uint64_t>(ProgramState::Submitted))
+                    obligations_->mark_unknown(*key,ProgramFailure::BackendFailure);
+            }
+        }
+    }
     (void)atomic_fetch_or(control_.header()->admission_state,
                           kAdmissionClosedBit, std::memory_order_acq_rel);
+    const auto failure_deadline=std::chrono::steady_clock::now()+
+        std::chrono::nanoseconds(std::min<std::uint64_t>(
+            control_.header()->request_timeout_ns,
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()/2)));
     while ((atomic_load(control_.header()->admission_state,
                         std::memory_order_acquire) &
             kAdmissionCountMask) != 0) {
+        if(obligations_ && std::chrono::steady_clock::now()>=failure_deadline)break;
         std::this_thread::yield();
     }
     HbfRequest queued{};

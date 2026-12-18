@@ -1,0 +1,58 @@
+{
+  "aggregate_bandwidth_bytes_per_s": 80000000000,
+  "capacity_bytes": 17592186044416,
+  "channel_transfer_rate_mtps": 1600,
+  "channel_width_bits": 8,
+  "channels": 32,
+  "charge_filter": "per_launch_page",
+  "dies_per_channel": 8,
+  "hbfsim_arch": {
+    "hbm_budget_bytes": 30532122624,
+    "hbm_budget_fraction": 0.5,
+    "id": "nvme-4x20",
+    "kind": "nvme",
+    "label": "NVMe-4x20",
+    "legacy_approximation": {
+      "aggregate_bandwidth_bytes_per_s": "min(pool, link)",
+      "read_latency_ns": "pool read_latency_ns + link rtt_ns",
+      "valid": "only as a single-pool approximation on builds without per-pool support"
+    },
+    "model": "qwen3-30b",
+    "name": "NVMe 4x20 GB/s",
+    "native_reference": false,
+    "overrides": {}
+  },
+  "hbm_cache": {
+    "bytes": 30532120576,
+    "page_bytes": 4096,
+    "policy": "clock",
+    "ways": 16
+  },
+  "hbm_cache_bytes": 30532120576,
+  "name": "arch-nvme-4x20",
+  "page_bytes": 4096,
+  "pages_per_block": 256,
+  "planes_per_die": 4,
+  "pools": [
+    {
+      "bandwidth_bytes_per_s": 80000000000,
+      "id": 0,
+      "kind": "nvme",
+      "link": {
+        "bandwidth_bytes_per_s": 128000000000,
+        "rtt_ns": 0,
+        "shared_with_native": false
+      },
+      "page_bytes": 4096,
+      "read_latency_ns": 70000,
+      "stacks": 4
+    }
+  ],
+  "program_latency_ns": 100000,
+  "queue_depth": 128,
+  "read_latency_ns": 70000,
+  "reference_sample_rate": 0.01,
+  "reference_warmup_requests": 1024,
+  "time_scale": 1,
+  "timing_tolerance_ns": 10000
+}

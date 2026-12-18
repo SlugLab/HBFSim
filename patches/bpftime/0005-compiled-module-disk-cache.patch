@@ -1,0 +1,145 @@
+diff --git a/attach/nv_attach_impl/nv_attach_fatbin_record.cpp b/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
+index a8ad42c..0b434fa 100644
+--- a/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
++++ b/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
+@@ -22,6 +22,13 @@
+ #include <ptx_pass_config.h>
+ #include "ptx_compiler/ptx_compiler.hpp"
+ #include <utility>
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <optional>
++#include <thread>
++#include <unistd.h>
+ #define CUDA_DRIVER_CHECK_NO_EXCEPTION(expr, message)                          \
+ 	do {                                                                   \
+ 		if (auto err = expr; err != CUDA_SUCCESS) {                    \
+@@ -118,6 +125,81 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
+ 	NVPTXCOMPILER_CHECK_EXCEPTION(nvPTXCompilerGetVersion(&major, &minor),
+ 				      "Unable to get compiler version");
+ 	SPDLOG_INFO("Agent-linked compiler version: {}.{} (wrapper reports its own version)", major, minor);
++	// Optional on-disk cache of compiled modules shared by processes. An entry
++	// is named by the digest of the in-process cache key (prepared PTX plus
++	// compiler options) and the compiler version, holds the compiled module
++	// (an ELF cubin), and is published by rename, so readers never see a
++	// partial entry. A damaged entry is ignored and replaced.
++	std::optional<std::filesystem::path> module_cache_dir;
++	if (const char *value = std::getenv("HBFSIM_MODULE_CACHE_DIR");
++	    value != nullptr && value[0] != '\0') {
++		module_cache_dir = std::filesystem::path(value);
++		if (!module_cache_dir->is_absolute())
++			throw std::runtime_error(
++				"HBFSIM_MODULE_CACHE_DIR must be an absolute directory");
++		SPDLOG_INFO("Compiled module cache directory {}",
++			    module_cache_dir->string());
++	}
++	const std::string compiler_version =
++		std::to_string(major) + "." + std::to_string(minor);
++	auto module_cache_entry =
++		[module_cache_dir, compiler_version](
++			const std::string &input_sha256)
++		-> std::optional<std::filesystem::path> {
++		if (!module_cache_dir)
++			return std::nullopt;
++		const std::string key =
++			input_sha256 + "\nnvPTXCompiler " + compiler_version;
++		return *module_cache_dir /
++		       (sha256(key.data(), key.size()) + ".cubin");
++	};
++	auto read_cached_module = [](const std::filesystem::path &path)
++		-> std::optional<std::vector<uint8_t>> {
++		std::ifstream in(path, std::ios::binary);
++		if (!in)
++			return std::nullopt;
++		std::vector<uint8_t> bytes(
++			(std::istreambuf_iterator<char>(in)),
++			std::istreambuf_iterator<char>());
++		static const uint8_t elf_magic[] = { 0x7f, 'E', 'L', 'F' };
++		if (bytes.size() < sizeof(elf_magic) ||
++		    !std::equal(std::begin(elf_magic), std::end(elf_magic),
++				bytes.begin())) {
++			SPDLOG_WARN("Ignoring damaged module cache entry {}",
++				    path.string());
++			return std::nullopt;
++		}
++		return bytes;
++	};
++	auto write_cached_module = [](const std::filesystem::path &path,
++				      const std::vector<uint8_t> &bytes) {
++		std::error_code error;
++		std::filesystem::create_directories(path.parent_path(), error);
++		const auto temporary =
++			path.parent_path() /
++			("." + path.filename().string() + "." +
++			 std::to_string(::getpid()) + "." +
++			 std::to_string(std::hash<std::thread::id>{}(
++				 std::this_thread::get_id())));
++		{
++			std::ofstream out(temporary,
++					  std::ios::binary | std::ios::trunc);
++			out.write(reinterpret_cast<const char *>(bytes.data()),
++				  static_cast<std::streamsize>(bytes.size()));
++			if (!out) {
++				SPDLOG_WARN("Unable to write module cache entry {}",
++					    temporary.string());
++				std::filesystem::remove(temporary, error);
++				return;
++			}
++		}
++		std::filesystem::rename(temporary, path, error);
++		if (error) {
++			SPDLOG_WARN("Unable to publish module cache entry {}: {}",
++				    path.string(), error.message());
++			std::filesystem::remove(temporary, error);
++		}
++	};
+ 
+ 	std::map<std::string, std::vector<uint8_t>> compiled_ptx;
+ 	const auto &handler = impl.ptx_compiler;
+@@ -159,7 +241,9 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
+ 			boost::asio::post(
+ 				pool,
+ 				[&handler, ptx, name, &compiled_ptx, &map_lock, &failures, this,
+-				 sm_arch, max_register_option, opt_level_option]() -> void {
++				 sm_arch, max_register_option, opt_level_option,
++				 &module_cache_entry, &read_cached_module,
++				 &write_cached_module]() -> void {
+                     try {
+                     const auto prepared = prepare_ptx_for_target(ptx, sm_arch);
+                     const auto &ptx_fixed = prepared.text;
+@@ -187,6 +271,23 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
+ 						map_lock);
+ 					compiled_ptx[name] = itr->second;
+ 				} else {
++					const auto cache_entry =
++						module_cache_entry(sha256_string);
++					if (cache_entry) {
++						if (auto cached = read_cached_module(
++							    *cache_entry)) {
++							SPDLOG_INFO(
++								"PTX {} ({}) loaded from module cache {}",
++								name, sha256_string,
++								cache_entry->string());
++							std::lock_guard<std::mutex> _guard(
++								map_lock);
++							compiled_ptx[name] = *cached;
++							this->ptx_pool->insert(std::make_pair(
++								sha256_string, *cached));
++							return;
++						}
++					}
+ 					SPDLOG_INFO(
+ 						"Start compiling {}, not found in cache",
+ 						name);
+@@ -229,6 +330,9 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
+ 					std::vector<uint8_t> compiled_program(
+ 						data, data + size);
+ 					compiler.reset();
++					if (cache_entry)
++						write_cached_module(*cache_entry,
++								    compiled_program);
+ 					std::lock_guard<std::mutex> _guard(
+ 						map_lock);
+ 					compiled_ptx[name] = compiled_program;

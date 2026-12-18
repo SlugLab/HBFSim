@@ -1,0 +1,428 @@
+diff --git a/attach/nv_attach_impl/native_binding_digest_cache.hpp b/attach/nv_attach_impl/native_binding_digest_cache.hpp
+new file mode 100644
+index 0000000..6e8c0e7
+--- /dev/null
++++ b/attach/nv_attach_impl/native_binding_digest_cache.hpp
+@@ -0,0 +1,125 @@
++// Private implementation; no public ABI. All state belongs to this TU.
++#pragma once
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <vector>
++#include <stdexcept>
++#include <algorithm>
++namespace hbfsim_private_digest {
++// Namespace-scope initialization: no function-local static guard on the call path.
++// Before any state/mutex access child compares this plain inherited PID.
++static const pid_t owner_pid = ::getpid();
++struct fingerprint {
++ dev_t dev; ino_t ino; mode_t mode; nlink_t nlink; uid_t uid; gid_t gid;
++ off_t size; timespec mt, ct;
++ bool operator==(const fingerprint& x) const {
++  return dev==x.dev && ino==x.ino && mode==x.mode && nlink==x.nlink && uid==x.uid && gid==x.gid && size==x.size && mt.tv_sec==x.mt.tv_sec && mt.tv_nsec==x.mt.tv_nsec && ct.tv_sec==x.ct.tv_sec && ct.tv_nsec==x.ct.tv_nsec;
++ }
++};
++static fingerprint fp(const struct stat& s) { return {s.st_dev,s.st_ino,s.st_mode,s.st_nlink,s.st_uid,s.st_gid,s.st_size,s.st_mtim,s.st_ctim}; }
++struct entry { std::string path, digest; fingerprint identity; };
++static std::mutex cache_mutex;
++static std::vector<entry> entries; // at most 32, each path <=4096/digest64
++struct fd_owner { int fd; ~fd_owner(){ if(fd>=0) ::close(fd); } };
++struct system_io {
++ int open(const char* p) const { return ::open(p,O_RDONLY|O_CLOEXEC|O_NOFOLLOW); }
++ int open_parent(const char* p) const { return ::open(p,O_RDONLY|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW); }
++ int open_leaf(int parent,const char* p,bool alias) const { return ::openat(parent,p,O_RDONLY|O_CLOEXEC|(alias?0:O_NOFOLLOW)); }
++ ssize_t readlink(const char* p,char* b,size_t n) const { return ::readlink(p,b,n); }
++ int fstat(int f,struct stat* s) const { return ::fstat(f,s); }
++ int lstat(const char* p,struct stat* s) const { return ::lstat(p,s); }
++ ssize_t read(int f,char* p,size_t n) const { return ::read(f,p,n); }
++};
++struct admission {
++ std::string declared, parent, canonical, link;
++ fingerprint leaf{}, directory{}, target{};
++ bool alias=false;
++};
++template<class IO> static bool inspect(const std::filesystem::path& path,admission& out,const IO& io) {
++ out.declared=path.string();
++ if(out.declared.empty() || out.declared.size()>4096 || !path.is_absolute() || path.lexically_normal()!=path) return false;
++ std::error_code ec;
++ const auto parent=path.parent_path();
++ if(std::filesystem::canonical(parent,ec)!=parent || ec) return false;
++ struct stat parent_stat{},leaf_stat{},target_stat{};
++ if(io.lstat(parent.c_str(),&parent_stat)!=0 || !S_ISDIR(parent_stat.st_mode) || io.lstat(path.c_str(),&leaf_stat)!=0) return false;
++ out.parent=parent.string();out.directory=fp(parent_stat);out.leaf=fp(leaf_stat);
++ auto target=path;
++ if(S_ISLNK(leaf_stat.st_mode)) {
++  char bytes[4097];const auto n=io.readlink(path.c_str(),bytes,sizeof(bytes));
++  if(n<=0 || n>4096) return false;
++  out.alias=true;out.link.assign(bytes,static_cast<size_t>(n));
++  const std::filesystem::path link(out.link);
++  target=(link.is_absolute()?link:parent/link).lexically_normal();
++ } else if(!S_ISREG(leaf_stat.st_mode)) return false;
++ // A single admitted leaf: neither parent nor target contains further aliases.
++ const auto canonical=std::filesystem::canonical(target,ec);
++ if(ec || canonical!=target || io.lstat(target.c_str(),&target_stat)!=0 || !S_ISREG(target_stat.st_mode)) return false;
++ out.canonical=target.string();out.target=fp(target_stat);return true;
++}
++static bool same_admission(const admission& a,const admission& b) {
++ return a.declared==b.declared && a.parent==b.parent && a.canonical==b.canonical && a.link==b.link && a.alias==b.alias && a.leaf==b.leaf && a.directory==b.directory && a.target==b.target;
++}
++template<class IO> static bool stable(const admission& initial,int parent_fd,int fd,const IO& io) {
++ admission now;struct stat parent{},file{};
++ return inspect(initial.declared,now,io) && same_admission(initial,now) && io.fstat(parent_fd,&parent)==0 && fp(parent)==initial.directory && io.fstat(fd,&file)==0 && S_ISREG(file.st_mode) && fp(file)==initial.target;
++}
++// Injected IO is a compile-time fixture seam; production always uses system_io.
++// Hash is the original caller SHA, not a second implementation.
++template<class Original,class Hash,class IO=system_io>
++static std::string digest(const std::filesystem::path& path,const std::filesystem::path& qualified_target,Original original,Hash hash,const IO& io=IO{}) {
++ const char* flag=std::getenv("HBFSIM_NATIVE_BINDING_DSO_DIGEST_CACHE_V1");
++ if(flag==nullptr || std::strcmp(flag,"1")!=0) return original();
++ // This precedes canonicalization, cache object access and mutex acquisition.
++ if(::getpid()!=owner_pid || qualified_target.empty()) return original();
++ admission admitted;
++ if(!inspect(path,admitted,io) || admitted.canonical!=qualified_target.string()) return original();
++ fd_owner directory{io.open_parent(admitted.parent.c_str())};
++ if(directory.fd<0) return original();
++ // Open the ORIGINAL registered leaf through its admitted parent, never the
++ // canonical target directly. Only this explicit one-leaf branch follows it.
++ fd_owner fd{io.open_leaf(directory.fd,path.filename().c_str(),admitted.alias)};
++ if(fd.fd<0) return original();
++ if(!stable(admitted,directory.fd,fd.fd,io)) return original();
++ const auto& name=admitted.canonical;
++ const auto& identity=admitted.target;
++ std::string hit;
++ {
++  std::lock_guard<std::mutex> lock(cache_mutex);
++  for(const auto& e:entries) if(e.path==name && e.identity==identity) { hit=e.digest; break; }
++ }
++ if(!hit.empty()) {
++  if(stable(admitted,directory.fd,fd.fd,io)) return hit;
++  return original();
++ }
++ std::vector<char> bytes;
++ char block[65536];
++ for(;;) {
++  const ssize_t n=io.read(fd.fd,block,sizeof(block));
++  if(n<0) { if(errno==EINTR) continue; throw std::runtime_error("native binding digest cache FD read failed"); }
++  if(n==0) break;
++  if(static_cast<size_t>(n)>sizeof(block)) throw std::runtime_error("native binding digest cache invalid read count");
++  bytes.insert(bytes.end(),block,block+n);
++ }
++ // Actual read/hash exceptions propagate to original auto_bind catch/100.
++ const auto result=hash(bytes.data(),bytes.size());
++ if(!stable(admitted,directory.fd,fd.fd,io)) return original();
++ if(result.size()!=64) throw std::runtime_error("native binding digest cache invalid SHA256 length");
++ {
++  std::lock_guard<std::mutex> lock(cache_mutex);
++  auto i=std::find_if(entries.begin(),entries.end(),[&](const entry& e){return e.path==name;});
++  if(i!=entries.end()) entries.erase(i);
++  if(entries.size()==32) entries.erase(entries.begin());
++  entries.push_back({name,result,identity});
++ }
++ return result;
++}
++} // namespace hbfsim_private_digest
+diff --git a/attach/nv_attach_impl/native_binding_ptx_input_cache.hpp b/attach/nv_attach_impl/native_binding_ptx_input_cache.hpp
+new file mode 100644
+index 0000000..a7cc551
+--- /dev/null
++++ b/attach/nv_attach_impl/native_binding_ptx_input_cache.hpp
+@@ -0,0 +1,171 @@
++// Private to the core TU. No public ABI, class member, CUDA or lifecycle hook.
++#pragma once
++#include "native_binding_digest_cache.hpp"
++#include <atomic>
++#include <array>
++#include <memory>
++#include <limits>
++#include <utility>
++#pragma GCC visibility push(hidden)
++namespace hbfsim_private_ptx {
++namespace id = hbfsim_private_digest;
++static const pid_t owner_pid = ::getpid();
++static constexpr size_t byte_cap = size_t(2)*1024*1024*1024;
++static constexpr size_t entry_cap = 64;
++static constexpr size_t metadata_charge = 65536;
++static_assert(std::atomic<size_t>::is_always_lock_free,"private cache accounting must be lock-free");
++static std::atomic<size_t> charged_bytes{metadata_charge}, charged_entries{0};
++static bool parent_process(){ return ::getpid()==owner_pid; }
++static bool enabled(){
++ if(!parent_process()) return false;
++ const char* v=std::getenv("HBFSIM_NATIVE_BINDING_PTX_INPUT_AUTH_CACHE_V1");
++ return v && std::strcmp(v,"1")==0;
++}
++struct ticket {
++ size_t bytes=0;
++ ticket()=default;
++ ticket(const ticket&)=delete;
++ ticket& operator=(const ticket&)=delete;
++ ~ticket(){
++  // No inherited mutex or cache state in a fork child, including destruction.
++  if(!parent_process() || bytes==0) return;
++  charged_bytes.fetch_sub(bytes,std::memory_order_relaxed);
++  charged_entries.fetch_sub(1,std::memory_order_relaxed);
++ }
++};
++static bool reserve(ticket& t,size_t bytes){
++ if(!parent_process() || bytes>byte_cap) return false;
++ size_t n=charged_entries.load(std::memory_order_relaxed);
++ do { if(n>=entry_cap) return false; }
++ while(!charged_entries.compare_exchange_weak(n,n+1,std::memory_order_relaxed));
++ size_t used=charged_bytes.load(std::memory_order_relaxed);
++ do {
++  if(used>byte_cap-bytes){charged_entries.fetch_sub(1,std::memory_order_relaxed);return false;}
++ } while(!charged_bytes.compare_exchange_weak(used,used+bytes,std::memory_order_relaxed));
++ t.bytes=bytes;return true;
++}
++struct entry {
++ ticket budget;
++ std::string expected, role, digest;
++ id::admission admitted;
++ std::vector<char> bytes;
++};
++struct system_allocation {
++ std::shared_ptr<entry> make_entry()const{return std::make_shared<entry>();}
++ void resize_bytes(std::vector<char>& bytes,size_t n)const{bytes.resize(n);}
++};
++static std::mutex cache_mutex;
++static std::array<std::shared_ptr<const entry>,entry_cap> entries;
++static size_t entries_count=0;
++static std::shared_ptr<const entry> evict_locked(){
++ if(entries_count==0)return {};
++ auto e=std::move(entries[0]);
++ for(size_t i=1;i<entries_count;++i)entries[i-1]=std::move(entries[i]);
++ entries[--entries_count].reset();return e;
++}
++struct input {
++ std::shared_ptr<const entry> owner;
++ std::vector<char> original;
++ std::string digest;
++ const char* data()const{return owner?owner->bytes.data():original.data();}
++ size_t size()const{return owner?owner->bytes.size():original.size();}
++};
++// All lookup/reservation/IO occur BEFORE caller's final registration lock.
++// OriginalRead and Hash are original production functions; IO is a CPU seam.
++template<class OriginalRead,class Hash,class IO=id::system_io,class Allocation=system_allocation>
++static input read(const std::filesystem::path& path,const std::string& expected,
++                  bool raw,OriginalRead original_read,Hash hash,const IO& io=IO{},const Allocation& allocation=Allocation{}){
++ auto original=[&](){input v;v.original=original_read();v.digest=hash(v.original.data(),v.original.size());return v;};
++ if(!enabled() || expected.size()!=64) return original();
++ id::admission admitted;
++ if(!id::inspect(path,admitted,io)) return original();
++ // Only current manifest-selected original path, not arbitrary cached authorization.
++ id::fd_owner parent{io.open_parent(admitted.parent.c_str())};
++ if(parent.fd<0) return original();
++ id::fd_owner fd{io.open_leaf(parent.fd,path.filename().c_str(),admitted.alias)};
++ if(fd.fd<0 || !id::stable(admitted,parent.fd,fd.fd,io)) return original();
++ std::shared_ptr<const entry> hit;
++ const char* role=raw?"RAW_PTX_BYTES_V1":"STAGED_PTX_DIGEST_V1";
++ {
++  std::lock_guard<std::mutex> lock(cache_mutex);
++  for(size_t i=0;i<entries_count;++i){const auto& e=entries[i];if(e->expected==expected && e->role==role && id::same_admission(e->admitted,admitted)){hit=e;break;}}
++ }
++ if(hit){
++  if(!id::stable(admitted,parent.fd,fd.fd,io)) return original();
++  input v;v.owner=std::move(hit);v.digest=v.owner->digest;return v;
++ }
++ if(admitted.target.size<0 || static_cast<uintmax_t>(admitted.target.size)>std::numeric_limits<size_t>::max())return original();
++ const size_t length=static_cast<size_t>(admitted.target.size);
++ if(raw && length>byte_cap-metadata_charge)return original();
++ std::shared_ptr<entry> fresh;
++ // Only cache allocation/admission may decline. No IO/hash exception is caught.
++ try { fresh=allocation.make_entry();fresh->admitted=admitted;fresh->expected=expected;fresh->role=role;fresh->digest.resize(64); }
++ catch(const std::bad_alloc&){return original();}
++ if(!reserve(fresh->budget,metadata_charge+(raw?length:0))){
++  std::shared_ptr<const entry> evicted;
++  {std::lock_guard<std::mutex> lock(cache_mutex);evicted=evict_locked();}
++  evicted.reset();
++  if(!reserve(fresh->budget,metadata_charge+(raw?length:0)))return original();
++ }
++ std::vector<char> bytes;
++ try { allocation.resize_bytes(bytes,length); }
++ catch(const std::bad_alloc&){fresh.reset();return original();}
++ size_t used=0;
++ while(used<length){
++  const size_t remain=std::min<size_t>(65536,length-used);
++  const ssize_t n=io.read(fd.fd,bytes.data()+used,remain);
++  if(n<0){if(errno==EINTR)continue;throw std::runtime_error("PTX input cache FD read failed");}
++  if(n==0)break;
++  if(static_cast<size_t>(n)>remain)throw std::runtime_error("PTX input cache invalid read count");
++  used+=static_cast<size_t>(n);
++ }
++ bytes.resize(used);
++ if(raw && bytes.capacity()>length)return original();
++ // Detect growth/size disagreement even if a fixture leaves metadata unchanged.
++ char extra;ssize_t tail;
++ do {tail=io.read(fd.fd,&extra,1);}while(tail<0 && errno==EINTR);
++ if(tail<0)throw std::runtime_error("PTX input cache final FD read failed");
++ if(tail>0)return original();
++ const auto digest=hash(bytes.data(),bytes.size());
++ if(!id::stable(admitted,parent.fd,fd.fd,io))return original();
++ if(digest.size()!=64)throw std::runtime_error("PTX input cache invalid SHA256 length");
++ if(digest!=expected){input v;v.original=std::move(bytes);v.digest=digest;return v;}
++ fresh->digest=digest;
++ const size_t metadata=sizeof(entry)+fresh->admitted.declared.capacity()+fresh->admitted.parent.capacity()+fresh->admitted.canonical.capacity()+fresh->admitted.link.capacity()+fresh->expected.capacity()+fresh->role.capacity()+fresh->digest.capacity()+7;
++ if(metadata>metadata_charge)return original();
++ if(raw)fresh->bytes=std::move(bytes);
++ std::shared_ptr<const entry> published=std::move(fresh),evicted;
++ {std::lock_guard<std::mutex> lock(cache_mutex);if(entries_count>=entry_cap)evicted=evict_locked();entries[entries_count++]=published;}
++ input v;v.owner=std::move(published);v.digest=digest;return v;
++}
++struct proof {
++ const input* input_owner=nullptr;
++ const char* pointer=nullptr;
++ size_t length=0;
++ const std::string* digest=nullptr;
++ bool consumed=false;
++};
++// Trivial TLS pointer: no local-static initialization guard or new owner protocol.
++static thread_local proof* active_proof=nullptr;
++struct proof_scope {
++ proof state;proof* previous=nullptr;bool armed=false;
++ proof_scope(const input& bytes,bool valid){
++  if(!enabled() || !valid)return;
++  state={&bytes,bytes.data(),bytes.size(),&bytes.digest,false};
++  previous=active_proof;active_proof=&state;armed=true;
++ }
++ ~proof_scope(){if(!parent_process() || !armed)return;active_proof=previous;}
++ proof_scope(const proof_scope&)=delete;
++};
++template<class Hash>static std::string bind_digest(const char* pointer,size_t size,Hash hash){
++ if(!enabled())return hash(pointer,size);
++ proof* p=active_proof;
++ if(p && !p->consumed && p->input_owner && p->pointer==pointer && p->length==size &&
++    p->input_owner->data()==pointer && p->input_owner->size()==size && p->digest==&p->input_owner->digest){
++  p->consumed=true; // Before dlsym, gate or any possible reentrancy.
++  return *p->digest;
++ }
++ return hash(pointer,size);
++}
++} // namespace hbfsim_private_ptx
++#pragma GCC visibility pop
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+index 63253cb..6afef9f 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -1,4 +1,6 @@
+ #include "nv_attach_impl.hpp"
++#include "native_binding_digest_cache.hpp"
++#include "native_binding_ptx_input_cache.hpp"
+ #include "cuda_runtime_api.h"
+ #include "driver_types.h"
+ #include "ebpf_inst.h"
+@@ -812,7 +814,10 @@ int nv_attach_impl::bind_ptx_variant(CUfunction original,
+ 		return -1;
+ 	if (!is_late_bootstrap_done())
+ 		return 1;
+-	const auto digest = sha256(original_ptx, original_ptx_size);
++	const auto digest = hbfsim_private_ptx::enabled()
++		? hbfsim_private_ptx::bind_digest(original_ptx, original_ptx_size,
++			[](const char *p, size_t n) { return sha256(p, n); })
++		: sha256(original_ptx, original_ptx_size);
+ 	using gate_bind_fn = int (*)(CUfunction, CUfunction);
+ 	auto gate_bind = reinterpret_cast<gate_bind_fn>(
+ 		dlsym(RTLD_DEFAULT, "hbfsim_bind_original_cuda_function"));
+@@ -910,6 +915,17 @@ int nv_attach_impl::auto_bind_registered_function(int runtime_domain,
+ 	auto read_bytes = [](const std::filesystem::path &path) {
+ 		std::ifstream stream(path, std::ios::binary);
+ 		if (!stream) throw std::runtime_error("unable to read native binding input");
++		const char *chunked_read = std::getenv("HBFSIM_NATIVE_BINDING_CHUNKED_READ_V1");
++		if (chunked_read != nullptr && std::strcmp(chunked_read, "1") == 0) {
++			std::vector<char> bytes;
++			char chunk[65536];
++			for (;;) {
++				const auto count = stream.rdbuf()->sgetn(chunk, sizeof(chunk));
++				if (count <= 0) break;
++				bytes.insert(bytes.end(), chunk, chunk + count);
++			}
++			return bytes;
++		}
+ 		return std::vector<char>(std::istreambuf_iterator<char>(stream), {});
+ 	};
+ 	try {
+@@ -920,9 +936,26 @@ int nv_attach_impl::auto_bind_registered_function(int runtime_domain,
+ 		    !manifest.contains("bindings") ||
+ 		    !manifest["bindings"].is_array())
+ 			return 3;
++		const auto original_container_digest = [&]() {
+ 		const auto container_bytes = read_bytes(identity.dso_path);
+ 		const auto container_sha = sha256(container_bytes.data(),
+ 						  container_bytes.size());
++			return container_sha;
++		};
++		std::filesystem::path frozen_manifest_file;
++		const char *digest_cache_flag = std::getenv("HBFSIM_NATIVE_BINDING_DSO_DIGEST_CACHE_V1");
++		if (digest_cache_flag != nullptr && std::strcmp(digest_cache_flag, "1") == 0) {
++			std::error_code canonical_error;
++			const auto candidate_target = std::filesystem::canonical(identity.dso_path, canonical_error);
++			for (const auto &row : manifest["bindings"]) {
++				if (row.is_object() && row.contains("container_path") && row["container_path"].is_string() &&
++				    !canonical_error && row["container_path"].get<std::string>() == candidate_target.string() &&
++				    row.contains("container_sha256") && row["container_sha256"].is_string() &&
++				    row["container_sha256"].get<std::string>().size() == 64) frozen_manifest_file = candidate_target;
++			}
++		}
++		const auto container_sha = hbfsim_private_digest::digest(identity.dso_path, frozen_manifest_file,
++			original_container_digest, [](const char *data, size_t size) { return sha256(data, size); });
+ 		const nlohmann::json *selected = nullptr;
+ 		for (const auto &binding : manifest["bindings"]) {
+ 			if (binding.value("runtime_domain", 0) != runtime_domain ||
+@@ -1057,6 +1090,51 @@ int nv_attach_impl::auto_bind_registered_function(int runtime_domain,
+ 			if (member_entry_match) ++module_join_matches;
+ 		}
+ 		if (module_join_matches != 1) return 10;
++		if (hbfsim_private_ptx::enabled()) {
++			const auto staged = hbfsim_private_ptx::read(
++				std::filesystem::path(selected_staged_path), selected_staged_sha, false,
++				[&]() { return read_bytes(selected_staged_path); },
++				[](const char *p, size_t n) { return sha256(p, n); });
++			if (staged.digest != selected_staged_sha) return 11;
++			const auto raw_path = std::filesystem::path(
++				selected->at("raw_ptx_path").get<std::string>());
++			const auto raw_bytes = hbfsim_private_ptx::read(raw_path, selected_member, true,
++				[&]() { return read_bytes(raw_path); },
++				[](const char *p, size_t n) { return sha256(p, n); });
++			if (raw_bytes.digest != selected_member) return 12;
++			// Immutable owner and proof both outlive and are destroyed AFTER final lock.
++			hbfsim_private_ptx::proof_scope raw_proof(raw_bytes, true);
++			// File hashing can be slow for a large native DSO.  Revalidate the
++			// registration identity and generation immediately before publishing
++			// the exact alias so unload/reuse cannot commit a stale binding.
++			int result = 0;
++			{
++				std::lock_guard<std::mutex> guard(fatbin_identity_mutex);
++				auto current = registered_symbol_identity.find(
++					{ runtime_domain, host_stub });
++				if (current == registered_symbol_identity.end() ||
++				    current->second.handle_key != identity.handle_key ||
++				    current->second.generation != identity.generation ||
++				    current->second.symbol != identity.symbol ||
++				    current->second.dso_path != identity.dso_path)
++					return 13;
++				auto handle = fatbin_handle_to_record.find(identity.handle_key);
++				if (handle == fatbin_handle_to_record.end() ||
++				    handle->second.generation != identity.generation)
++					return 14;
++				// Keep this generation pinned against unregister/reuse through
++				// exact gate publication and local alias commit.  The bind path
++				// takes cuda_symbol_map_mutex; registration teardown never takes
++				// that lock while holding fatbin_identity_mutex.
++				result = bind_ptx_variant(original, raw_bytes.data(),
++						  raw_bytes.size(),
++						  identity.symbol.c_str());
++			}
++			SPDLOG_INFO(
++				"Native exact auto-bind domain={} generation={} kernel={} result={}",
++				runtime_domain, identity.generation, identity.symbol, result);
++			return result == 0 ? 0 : 10 + result;
++		}
+ 		const auto staged_bytes = read_bytes(selected_staged_path);
+ 		if (sha256(staged_bytes.data(), staged_bytes.size()) !=
+ 		    selected_staged_sha)

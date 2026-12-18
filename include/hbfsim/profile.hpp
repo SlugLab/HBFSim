@@ -1,11 +1,14 @@
 #pragma once
 
+#include <hbfsim/arch_pool.hpp>
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace hbfsim
 {
@@ -76,6 +79,48 @@ namespace hbfsim
         Pdwc,
     };
 
+    // Optional architecture pools (docs/reference/arch-pools.md). A profile
+    // without "pools" keeps the legacy single-channel fast path unchanged.
+    struct PoolLinkProfile
+    {
+        std::uint64_t rtt_ns{0};
+        std::uint64_t bandwidth_bytes_per_s{0};
+        bool shared_with_native{false};
+    };
+
+    struct PoolProfile
+    {
+        std::uint32_t id{0};
+        arch::PoolKind kind{arch::PoolKind::Hbf};
+        std::uint64_t read_latency_ns{0};
+        std::uint64_t program_latency_ns{0};
+        // Whole pool (all stacks / drives together); split evenly per stack.
+        std::uint64_t bandwidth_bytes_per_s{0};
+        std::uint32_t stacks{1};
+        std::uint32_t page_bytes{0};
+        std::uint64_t capacity_bytes{0};
+        bool hbm_cached{true};
+        std::optional<PoolLinkProfile> link;
+    };
+
+    // Device-side set-associative HBM cache in front of the hbm_cached pools.
+    // Unrelated to Profile::hbm_cache_bytes, which sizes the capacity-mode
+    // host frame cache.
+    struct HbmCacheProfile
+    {
+        std::uint64_t bytes{0};
+        std::uint32_t page_bytes{0};
+        std::uint32_t ways{0};
+        arch::ReplacementPolicy policy{arch::ReplacementPolicy::Clock};
+        std::uint64_t seed{0};
+    };
+
+    enum class ChargeFilter
+    {
+        None,
+        PerLaunchPage
+    };
+
     struct Profile
     {
         std::string name;
@@ -107,6 +152,19 @@ namespace hbfsim
         std::uint64_t page_program_latency_tsb_ns{0};
         PlaneAllocationScheme plane_allocation_scheme{PlaneAllocationScheme::Cwdp};
         std::optional<EmpiricalVmemProfile> empirical_vmem;
+        std::vector<PoolProfile> pools;
+        std::optional<std::uint32_t> default_pool;
+        std::optional<HbmCacheProfile> arch_hbm_cache;
+        ChargeFilter charge_filter{ChargeFilter::None};
+        std::uint32_t charge_filter_slots{arch::kDefaultFilterSlots};
+    };
+
+    // Host image of the device table for a validated profile with pools.
+    // Tag-array addresses are base_address + layout offsets.
+    struct ArchPoolImage
+    {
+        arch::ArchPoolTable table;
+        std::uint64_t allocation_bytes;
     };
 
     // Effective MQSim geometry. The legacy Profile has one chip per channel;
@@ -136,5 +194,8 @@ namespace hbfsim
     std::uint64_t blocks_per_plane(const Profile &profile);
     std::uint64_t blocks_per_plane(const Profile &profile,
                                    const MqsimGeometry &geometry);
+    ArchPoolImage make_arch_pool_image(const Profile &profile,
+                                       std::uint64_t generation,
+                                       std::uint64_t base_address);
 
 } // namespace hbfsim

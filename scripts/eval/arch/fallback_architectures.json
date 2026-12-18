@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "fallback_notice": "Values used only for keys that the parameter file (scripts/eval/arch/params/architectures.json, or the file given with --params or HBFSIM_ARCH_PARAMS) does not define. Every value here has status=assumed.",
+  "defaults": {
+    "page_bytes": {
+      "value": 16384,
+      "unit": "B",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "source_quote_or_note": "nominal.json page_bytes=16384; adapters/vllm/ucie_placement.py PAGE_BYTES 16384",
+      "status": "assumed"
+    },
+    "time_scale": {
+      "value": 1,
+      "unit": "1",
+      "source_key": "assumed:modeling-choice",
+      "source_quote_or_note": "FAST runs use time_scale 1 so that wall-clock waits equal modeled waits",
+      "status": "assumed"
+    },
+    "hbm_budget_fraction": {
+      "value": 0.5,
+      "unit": "fraction of model weight bytes",
+      "source_key": "assumed:modeling-choice",
+      "source_quote_or_note": "default HBM budget is half of the model weight bytes; run_matrix.py sweeps it in its eq4_budget preset",
+      "status": "assumed"
+    },
+    "hbm_cache_ways": {
+      "value": 16,
+      "unit": "ways",
+      "source_key": "assumed:none",
+      "source_quote_or_note": "set associativity of the modeled HBM cache; no source, modeling choice",
+      "status": "assumed"
+    },
+    "hbm_cache_policy": {
+      "value": "clock",
+      "unit": "enum",
+      "source_key": "repo:src/cuda_runtime/hbm_cache.cpp",
+      "source_quote_or_note": "existing capacity-mode HBM frame cache uses second-chance CLOCK",
+      "status": "assumed"
+    },
+    "charge_filter": {
+      "value": "per_launch_page",
+      "unit": "enum",
+      "source_key": "repo:docs/reference/arch-pools.md",
+      "source_quote_or_note": "charge_filter is none or per_launch_page; architecture runs use per_launch_page, which approximates the GPU L2 (a repeat touch of a page within one kernel launch is not charged)",
+      "status": "assumed"
+    },
+    "hbf_read_latency_ns": {
+      "value": 20000,
+      "unit": "ns",
+      "source_key": "assumed:none",
+      "source_quote_or_note": "assumed default read latency of 20 us, also the middle of the EQ1 latency sweep; nominal.json uses 10 us; replace with a cited specification value",
+      "status": "assumed"
+    },
+    "hbf_per_stack_bandwidth_bytes_per_s": {
+      "value": 384000000000,
+      "unit": "B/s",
+      "source_key": "spec:docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt (Table 4)",
+      "source_quote_or_note": "OCP HBF specification v0.7.0 Table 4 lists 0.384 TB/s for Speed Grade 1 and 1.536/3.072 TB/s for SG2/SG3; the fallback keeps SG1",
+      "status": "assumed"
+    },
+    "hbf_stack_capacity_bytes": {
+      "value": 549755813888,
+      "unit": "B",
+      "source_key": "repo:adapters/vllm/ucie_placement.py",
+      "source_quote_or_note": "canonical UCIe layout 512 GiB per stack (vendor figure is 512 GB per stack)",
+      "status": "assumed"
+    },
+    "hbf_program_latency_ns": {
+      "value": 100000,
+      "unit": "ns",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "source_quote_or_note": "nominal.json program_latency_ns; unused by read-only weight runs",
+      "status": "assumed"
+    },
+    "queue_depth": {
+      "value": 128,
+      "unit": "requests",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "source_quote_or_note": "nominal.json queue_depth=128",
+      "status": "assumed"
+    }
+  },
+  "models": {
+    "qwen3-30b": {
+      "label": "Qwen3-30B",
+      "hf_id": "Qwen/Qwen3-30B-A3B",
+      "total_weight_bytes": {
+        "value": 61064245248,
+        "unit": "B",
+        "source_key": "repo:docs/50-integration/hf-inventory-adapter-plan.md",
+        "source_quote_or_note": "total tensor payload 61,064,245,248 B (BF16)",
+        "status": "measured"
+      }
+    },
+    "olmoe-1b-7b": {
+      "label": "OLMoE-1B-7B",
+      "hf_id": "allenai/OLMoE-1B-7B-0924",
+      "total_weight_bytes": {
+        "value": 13838323712,
+        "unit": "B",
+        "source_key": "repo:README.md (OLMoE paragraph)",
+        "source_quote_or_note": "147-storage total 13,838,323,712 B",
+        "status": "measured"
+      }
+    }
+  },
+  "architectures": {
+    "a0": {
+      "name": "All-HBM",
+      "label": "A0",
+      "kind": "native"
+    },
+    "a1": {
+      "name": "HBM-cached HBF",
+      "label": "A1",
+      "kind": "hbm_cached",
+      "pool": {
+        "kind": "hbf",
+        "stacks": {
+          "value": 4,
+          "unit": "stacks",
+          "source_key": "repo:configs/eq3_thermal/topologies/daisy_4hbm_4hbf.json",
+          "source_quote_or_note": "daisy topology 4 HBM + 4 HBF (file itself says source_type ASSUMED, fixed stack-site count)",
+          "status": "assumed"
+        }
+      },
+      "link": {
+        "rtt_ns": {
+          "value": 0,
+          "unit": "ns",
+          "source_key": "assumed:none",
+          "source_quote_or_note": "base-die relay latency of the chain is not modeled (0); sensitivity left to EQ5",
+          "status": "assumed"
+        },
+        "bandwidth_bytes_per_s": {
+          "value": null,
+          "unit": "B/s",
+          "source_key": "derived:pool",
+          "source_quote_or_note": "null = equal to the pool aggregate bandwidth (chain adds no extra bottleneck beyond sharing HBM I/O)",
+          "status": "assumed"
+        },
+        "shared_with_native": {
+          "value": true,
+          "unit": "bool",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "A1: misses read HBF through the chain link that shares HBM I/O",
+          "status": "assumed"
+        }
+      }
+    },
+    "a2": {
+      "name": "Side-by-side",
+      "label": "A2",
+      "kind": "side_by_side",
+      "pool": {
+        "kind": "hbf",
+        "stacks": {
+          "value": 6,
+          "unit": "stacks",
+          "source_key": "repo:configs/eq3_thermal/topologies/mixed_direct_8.json",
+          "source_quote_or_note": "mixed topology 2 HBM + 6 HBF (ASSUMED in file)",
+          "status": "assumed"
+        }
+      }
+    },
+    "a3": {
+      "name": "HBF-only",
+      "label": "A3",
+      "kind": "hbf_only",
+      "pool": {
+        "kind": "hbf",
+        "stacks": {
+          "value": 8,
+          "unit": "stacks",
+          "source_key": "repo:configs/eq3_thermal/topologies/all_hbf_direct_8.json",
+          "source_quote_or_note": "all-HBF topology 8 stacks (ASSUMED in file)",
+          "status": "assumed"
+        }
+      }
+    },
+    "a4-pcie": {
+      "name": "Off-package HBF (PCIe)",
+      "label": "A4-PCIe",
+      "kind": "off_package",
+      "pool": {
+        "kind": "link_remote",
+        "stacks": {
+          "value": 4,
+          "unit": "stacks",
+          "source_key": "assumed:none",
+          "source_quote_or_note": "off-package device holds 4 HBF stacks, same as A1; no source",
+          "status": "assumed"
+        }
+      },
+      "link": {
+        "rtt_ns": {
+          "value": 1000,
+          "unit": "ns",
+          "source_key": "assumed:none",
+          "source_quote_or_note": "placeholder order-of-magnitude PCIe round trip; no source yet, a cited value must replace it",
+          "status": "assumed"
+        },
+        "bandwidth_bytes_per_s": {
+          "value": 128000000000,
+          "unit": "B/s",
+          "source_key": "assumed:pcie6-x16",
+          "source_quote_or_note": "PCIe 6.0 64 GT/s x16 = 128 GB/s per direction raw (spec arithmetic, citation pending)",
+          "status": "assumed"
+        },
+        "shared_with_native": {
+          "value": false,
+          "unit": "bool",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "A4 link is separate from HBM I/O",
+          "status": "assumed"
+        }
+      }
+    },
+    "a4-nvlink": {
+      "name": "Off-package HBF (NVLink)",
+      "label": "A4-NVLink",
+      "kind": "off_package",
+      "pool": {
+        "kind": "link_remote",
+        "stacks": {
+          "value": 4,
+          "unit": "stacks",
+          "source_key": "assumed:none",
+          "source_quote_or_note": "same device as A4-PCIe",
+          "status": "assumed"
+        }
+      },
+      "link": {
+        "rtt_ns": {
+          "value": 500,
+          "unit": "ns",
+          "source_key": "assumed:none",
+          "source_quote_or_note": "placeholder; no source yet, a cited value must replace it",
+          "status": "assumed"
+        },
+        "bandwidth_bytes_per_s": {
+          "value": 450000000000,
+          "unit": "B/s",
+          "source_key": "assumed:nvlink-c2c",
+          "source_quote_or_note": "NVLink-C2C class, 900 GB/s total advertised => 450 GB/s per direction (citation pending)",
+          "status": "assumed"
+        },
+        "shared_with_native": {
+          "value": false,
+          "unit": "bool",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "separate link",
+          "status": "assumed"
+        }
+      }
+    }
+  },
+  "nvme": {
+    "read_latency_ns": {
+      "value": 60000,
+      "unit": "ns",
+      "source_key": "assumed:none",
+      "source_quote_or_note": "placeholder unloaded 4 KiB read latency of a data-center NVMe drive; no source yet, a cited value must replace it",
+      "status": "assumed"
+    },
+    "page_bytes": {
+      "value": 4096,
+      "unit": "B",
+      "source_key": "assumed:none",
+      "source_quote_or_note": "4 KiB NVMe read unit (cd8p-vmem profile also uses 4 KiB)",
+      "status": "assumed"
+    },
+    "drive_capacity_bytes": {
+      "value": 4398046511104,
+      "unit": "B",
+      "source_key": "assumed:none",
+      "source_quote_or_note": "4 TiB per drive; capacity does not affect timing",
+      "status": "assumed"
+    },
+    "variants": {
+      "nvme-1x20": {
+        "name": "NVMe 1x20 GB/s",
+        "label": "NVMe-1x20",
+        "drives": 1,
+        "per_drive_bandwidth_bytes_per_s": {
+          "value": 20000000000,
+          "unit": "B/s",
+          "source_key": "scenario:nvme-comparison",
+          "source_quote_or_note": "comparison point: one NVMe drive at 20 GB/s",
+          "status": "assumed"
+        }
+      },
+      "nvme-4x20": {
+        "name": "NVMe 4x20 GB/s",
+        "label": "NVMe-4x20",
+        "drives": 4,
+        "per_drive_bandwidth_bytes_per_s": {
+          "value": 20000000000,
+          "unit": "B/s",
+          "source_key": "scenario:nvme-comparison",
+          "source_quote_or_note": "comparison point: an array of four 20 GB/s NVMe drives",
+          "status": "assumed"
+        }
+      },
+      "nvme-1x100": {
+        "name": "NVMe 1x100 GB/s",
+        "label": "NVMe-1x100",
+        "drives": 1,
+        "per_drive_bandwidth_bytes_per_s": {
+          "value": 100000000000,
+          "unit": "B/s",
+          "source_key": "scenario:nvme-comparison",
+          "source_quote_or_note": "comparison point: a hypothetical future NVMe drive at 100 GB/s",
+          "status": "assumed"
+        }
+      }
+    }
+  }
+}

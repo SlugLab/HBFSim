@@ -1,0 +1,253 @@
+{
+  "schema": "hbfsim.fastpath.v1",
+  "tier": "model",
+  "round": "i2",
+  "package": "i12",
+  "commit": "69338f6bee6772373d18758dd975aa28fdd38f54",
+  "base_commit": "0429441",
+  "dirty": false,
+  "build": {
+    "dir": "<scratch>/build/i12/fast-rel",
+    "cmake_flags": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "120",
+      "CMAKE_CUDA_FLAGS": "",
+      "CMAKE_CUDA_FLAGS_DEBUG": "-g",
+      "CMAKE_CUDA_FLAGS_MINSIZEREL": "-O1 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "CMAKE_CXX_FLAGS": "",
+      "CMAKE_CXX_FLAGS_DEBUG": "-g",
+      "CMAKE_CXX_FLAGS_MINSIZEREL": "-Os -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "HBFSIM_ENABLE_CUDA": "ON",
+      "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+      "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+      "HBFSIM_ENABLE_MQSIM": "OFF",
+      "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+      "HBFSIM_ENABLE_THERMAL": "OFF",
+      "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+      "HBFSIM_ENABLE_UCIE": "OFF"
+    },
+    "build_type": "Release"
+  },
+  "bpftime_build": "<scratch>/build/i12/bpftime-rel",
+  "env": {
+    "captured": "run",
+    "time_utc": "2026-12-18T13:26:42.188235+00:00",
+    "host": "<host>",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 2370 MHz, 12481 MHz, 44, 119.69 W, 0 %",
+    "compute_apps_at_start": "1292514, python3, 82380 MiB",
+    "kernel": "7.0.0-38-generic",
+    "python": "3.13.9",
+    "cmake_flags": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "120",
+      "CMAKE_CUDA_FLAGS": "",
+      "CMAKE_CUDA_FLAGS_DEBUG": "-g",
+      "CMAKE_CUDA_FLAGS_MINSIZEREL": "-O1 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "CMAKE_CXX_FLAGS": "",
+      "CMAKE_CXX_FLAGS_DEBUG": "-g",
+      "CMAKE_CXX_FLAGS_MINSIZEREL": "-Os -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "HBFSIM_ENABLE_CUDA": "ON",
+      "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+      "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+      "HBFSIM_ENABLE_MQSIM": "OFF",
+      "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+      "HBFSIM_ENABLE_THERMAL": "OFF",
+      "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+      "HBFSIM_ENABLE_UCIE": "OFF"
+    }
+  },
+  "profile": {
+    "path": "<scratch>/wt-i12/configs/profiles/arch/a3.json",
+    "label": "a3"
+  },
+  "registration": "all",
+  "cases": [
+    {
+      "name": "qwen-all",
+      "mode": "native",
+      "launches": null,
+      "repeats": 3,
+      "native_ms": 88.80461799708428,
+      "median_ms": 88.80461799708428,
+      "p10_ms": null,
+      "p90_ms": null,
+      "median_s": 0.08880461799708428,
+      "min_s": 0.08815824199700728,
+      "max_s": 0.08901800299645402,
+      "native_s": 0.08880461799708428,
+      "dilation": 1.0,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": null,
+      "in_range_accesses": null,
+      "out_of_range_accesses": null,
+      "requests": null,
+      "charged_pages": null,
+      "wait_stats": null,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "tokens_equal": true,
+      "outputs_equal": true,
+      "states": [
+        "DONE",
+        "DONE",
+        "DONE"
+      ],
+      "load_s": 17.659582970001793,
+      "warmup_s": 0.12228440200124169,
+      "cell_wall_s": 139.64371,
+      "cell_wall_after_lock_s": 25.911366,
+      "phases": {
+        "process_start": 0.08876394599792548,
+        "imports": 5.606562393004424,
+        "weight_load": 11.351883338000334,
+        "registration": 0.0,
+        "init_engine": 6.310664422999253,
+        "warmup": 0.12228440200124169,
+        "request": 0.08880461799708428,
+        "teardown": 0.00017373399896314368
+      },
+      "contended": false,
+      "cells": [
+        "native.a0.qwen3-30b.b1.clkdef.decode.r0",
+        "native.a0.qwen3-30b.b1.clkdef.decode.r0",
+        "native.a0.qwen3-30b.b1.clkdef.decode.r0"
+      ]
+    },
+    {
+      "name": "qwen-all",
+      "mode": "zero_injected",
+      "launches": null,
+      "repeats": 3,
+      "native_ms": 88.80461799708428,
+      "median_ms": 2992.526236004778,
+      "p10_ms": null,
+      "p90_ms": null,
+      "median_s": 2.992526236004778,
+      "min_s": 2.8223145920055686,
+      "max_s": 2.9943089520020294,
+      "native_s": 0.08880461799708428,
+      "dilation": 33.69786733504142,
+      "ns_per_in_range_lane": 4.435162729269329,
+      "ns_per_out_of_range_lane": null,
+      "in_range_accesses": 654704640,
+      "out_of_range_accesses": 105885696,
+      "requests": 68198400,
+      "charged_pages": null,
+      "wait_stats": {
+        "wait_events": 2802371,
+        "charged_wait_ns": 16116610903319,
+        "realized_wait_ns": 0,
+        "critical_wait_ns": 2762385619
+      },
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "tokens_equal": true,
+      "outputs_equal": true,
+      "states": [
+        "DONE",
+        "DONE",
+        "DONE"
+      ],
+      "load_s": 18.86501710900484,
+      "warmup_s": 0.47275982800056227,
+      "cell_wall_s": 99.475471,
+      "cell_wall_after_lock_s": 32.007908,
+      "phases": {
+        "process_start": 0.7880306229999405,
+        "imports": 7.338273592002224,
+        "weight_load": 11.569987597002182,
+        "registration": 0.19972217098984402,
+        "init_engine": 7.303963626007317,
+        "warmup": 0.47275982800056227,
+        "request": 2.992526236004778,
+        "teardown": 0.0016100879947771318
+      },
+      "contended": false,
+      "cells": [
+        "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0",
+        "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0",
+        "zero.all.pf-none.qwen3-30b.b1.clkdef.decode.r0"
+      ]
+    },
+    {
+      "name": "qwen-all",
+      "mode": "nominal",
+      "launches": null,
+      "repeats": 3,
+      "native_ms": 88.80461799708428,
+      "median_ms": 2823.324222001247,
+      "p10_ms": null,
+      "p90_ms": null,
+      "median_s": 2.823324222001247,
+      "min_s": 2.821693283993227,
+      "max_s": 2.9938295249958173,
+      "native_s": 0.08880461799708428,
+      "dilation": 31.79253833504408,
+      "ns_per_in_range_lane": 4.176722504982037,
+      "ns_per_out_of_range_lane": null,
+      "in_range_accesses": 654704640,
+      "out_of_range_accesses": 105885696,
+      "requests": 68198400,
+      "charged_pages": null,
+      "wait_stats": {
+        "wait_events": 2804435,
+        "charged_wait_ns": 15139673905403,
+        "realized_wait_ns": 984719552,
+        "critical_wait_ns": 2597166074
+      },
+      "expected_added_ns": 2597166074.0,
+      "measured_added_ns": -169202014.00353107,
+      "tokens_equal": true,
+      "outputs_equal": true,
+      "states": [
+        "DONE",
+        "DONE",
+        "DONE"
+      ],
+      "load_s": 18.71817236700008,
+      "warmup_s": 0.47527413099305704,
+      "cell_wall_s": 116.545377,
+      "cell_wall_after_lock_s": 31.641409,
+      "phases": {
+        "process_start": 0.7973912689994904,
+        "imports": 7.28691427600279,
+        "weight_load": 11.689964864999638,
+        "registration": 0.22076471999753267,
+        "init_engine": 7.099704703010502,
+        "warmup": 0.47527413099305704,
+        "request": 2.823324222001247,
+        "teardown": 0.001594919005583506
+      },
+      "contended": false,
+      "cells": [
+        "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0",
+        "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0",
+        "nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0"
+      ]
+    }
+  ],
+  "verdict": {
+    "correctness_a": true,
+    "correctness_b": null,
+    "correctness_c": false,
+    "model_check_ratio": -0.06514870793107821,
+    "model_check_enforced": false,
+    "all_cells_done": true,
+    "contended": false
+  },
+  "raw": {
+    "smoke_dirs": [
+      "<scratch>/build/i12/bench/i2-i12-model-all-r0",
+      "<scratch>/build/i12/bench/i2-i12-model-all-r1",
+      "<scratch>/build/i12/bench/i2-i12-model-all-r2"
+    ]
+  }
+}

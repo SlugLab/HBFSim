@@ -1,0 +1,36 @@
+.version 8.7
+.target sm_120
+.address_size 64
+
+// wrong recovery: negative displacement dropped
+.visible .entry hbfsim_admission_probe(
+    .param .u64 out,
+    .param .u64 in,
+    .param .u32 n
+)
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<12>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    ld.param.u32 %r1, [n];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    shl.b32 %r6, %r5, 1;
+    mov.b64 {%r7, %r8}, %rd2;
+    add.cc.u32 %r9, %r7, %r6;
+    addc.u32 %r10, %r8, 0;
+    mov.b64 %rd3, {%r9, %r10};
+    ld.global.u16 %h1, [%rd3];
+    mul.wide.u32 %rd8, %r5, 2;
+    add.s64 %rd9, %rd1, %rd8;
+    st.global.u16 [%rd9], %h1;
+DONE:
+    ret;
+}

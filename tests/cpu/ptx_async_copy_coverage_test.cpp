@@ -111,13 +111,11 @@ int main()
         "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 "
         "[%rd1], [%r1], %r2;"));
 
-    // The bulk TENSOR families are counted here too. Branch
-    // feature/sm120-exact-stage1 models them in parse_tma, and an earlier
-    // version of this test required them NOT to be counted so the two would
-    // not collide on merge. That was wrong: hybrid has no parse_tma, so the
-    // exclusion left them neither modeled nor reported, preserving the exact
-    // hole this file exists to close. They stay counted until that branch
-    // merges, and the merge commit removes them from both sides at once.
+    // The bulk TENSOR families are no longer matched by the generic
+    // unsupported pattern: the TMA path in transform_ptx owns them. Until the
+    // device helpers that the TMA transform calls exist, that path keeps the
+    // instruction and still counts it as unsupported, with a bracketed TMA
+    // reason after the opcode, so they must stay counted here.
     CHECK(counted_unsupported(
         "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::"
         "complete_tx::bytes [%r1], [tmap, {%r2,%r3}], [%r4];"));
@@ -127,6 +125,23 @@ int main()
     CHECK(counted_unsupported(
         "cp.async.bulk.prefetch.tensor.2d.L2.global.tile "
         "[tmap, {%r2,%r3}];"));
+
+    for (const auto* instruction : {
+             "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::"
+             "complete_tx::bytes [%r1], [tmap, {%r2,%r3}], [%r4];",
+             "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile."
+             "bulk_group [tmap, {%r2,%r3}], [%r1];",
+             "cp.async.bulk.prefetch.tensor.2d.L2.global.tile "
+             "[tmap, {%r2,%r3}];"}) {
+        const auto result = run(instruction);
+        const auto with_reason = std::count_if(
+            result.coverage.unsupported_opcodes.begin(),
+            result.coverage.unsupported_opcodes.end(),
+            [](const std::string& opcode) {
+                return opcode.find(" [tma_") != std::string::npos;
+            });
+        CHECK(with_reason == 1);
+    }
 
     // Same family, but pure synchronisation: these touch no memory and must
     // not be reported as unsupported memory operations.

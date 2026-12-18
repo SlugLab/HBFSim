@@ -1,12 +1,27 @@
 #include "hbf_device.cuh"
+#include "control_snapshot.cuh"
+#include "uniform_account_logic.hpp"
 
+#include <hbfsim/arch_pool.hpp>
 #include <hbfsim/control_flags.hpp>
+#include <hbfsim/fast_settle.hpp>
+#include <hbfsim/fast_prefilter.hpp>
+
+static_assert(sizeof(hbfsim::device::DeviceTimingState) +
+                  sizeof(hbfsim::device::DeviceWaitTrack) +
+                  offsetof(hbfsim::device::ControlSnapshotHead, fast_area_address) ==
+              hbfsim::fast_prefilter::kStatePrefilterAddressOffset);
 
 #include <cuda/atomic>
 #include <cuda_runtime.h>
 
 extern "C" __device__ unsigned long long __hbfsim_control = 0;
 extern "C" __device__ unsigned long long __hbfsim_control_generation = 0;
+// Written by the helper itself: the device timing state found for
+// (control alias, generation), so later calls need not read the host-mapped
+// header to find it. Keyed by the generation, which is unique per
+// activation, and checked against the state's own magic and generation.
+extern "C" __device__ unsigned long long __hbfsim_device_state_cache[3] = {};
 extern "C" __device__ hbfsim::device::EvalDelayConfig
     __hbfsim_eval_delay_config = {};
 extern "C" __device__ hbfsim::device::EvalDelayCounters
@@ -106,11 +121,44 @@ __device__ void device_fetch_sub_release(std::uint64_t* address,
 }
 
 __device__ hbfsim::device::DeviceTimingState* device_timing_state(
+    SharedControlHeader* header, std::uint64_t expected_generation);
+
+// device_timing_state through __hbfsim_device_state_cache: no host read
+// when the cache holds this alias and generation.
+__device__ hbfsim::device::DeviceTimingState* cached_timing_state(
+    std::uint64_t control_address, std::uint64_t expected_generation)
+{
+    auto* cache = reinterpret_cast<volatile unsigned long long*>(
+        __hbfsim_device_state_cache);
+    if (cache[0] == control_address && cache[1] == expected_generation &&
+        cache[2] != 0) {
+        auto* state =
+            reinterpret_cast<hbfsim::device::DeviceTimingState*>(cache[2]);
+        const auto* fields = reinterpret_cast<volatile const std::uint64_t*>(state);
+        if (fields[0] == hbfsim::device::kDeviceTimingStateMagic &&
+            fields[1] == expected_generation &&
+            device_acquire(&state->poisoned) == 0) {
+            return state;
+        }
+    }
+    auto* header = reinterpret_cast<SharedControlHeader*>(control_address);
+    if (header->producer_mode != hbfsim::device::kProducerModeGpuExclusive) {
+        return nullptr;
+    }
+    auto* state = device_timing_state(header, expected_generation);
+    if (state != nullptr) {
+        cache[2] = reinterpret_cast<std::uintptr_t>(state);
+        cache[1] = expected_generation;
+        cache[0] = control_address;
+    }
+    return state;
+}
+
+__device__ hbfsim::device::DeviceTimingState* device_timing_state(
     SharedControlHeader* header, std::uint64_t expected_generation)
 {
     if (header->producer_mode != hbfsim::device::kProducerModeGpuExclusive ||
-        header->device_state_bytes !=
-            sizeof(hbfsim::device::DeviceTimingState) ||
+        header->device_state_bytes != hbfsim::device::kDeviceStateBytes ||
         header->device_state_address == 0 ||
         header->device_state_generation != expected_generation) {
         return nullptr;
@@ -130,6 +178,38 @@ __device__ std::uint64_t gpu_time_ns()
     std::uint64_t now;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
     return now;
+}
+
+// %gridid is the temporal launch number of this grid within the CUDA context;
+// it keys the per-launch charge filter (one charge per page per launch).
+__device__ std::uint64_t grid_epoch()
+{
+    std::uint64_t id;
+    asm volatile("mov.u64 %0, %%gridid;" : "=l"(id));
+    return id;
+}
+
+struct ArchPoolLookup {
+    hbfsim::arch::ArchPoolTable* table;
+    hbfsim::arch::TableState state;
+};
+
+// Both header slots zero: no pools, the single-channel path runs unchanged.
+// A malformed or stale table is Invalid and the access must be rejected.
+__device__ ArchPoolLookup arch_pool_lookup(const SharedControlHeader* header)
+{
+    const auto address =
+        header->reserved_device_state[hbfsim::arch::kHeaderTableAddressSlot];
+    const auto bytes =
+        header->reserved_device_state[hbfsim::arch::kHeaderTableBytesSlot];
+    auto* table = reinterpret_cast<hbfsim::arch::ArchPoolTable*>(
+        static_cast<std::uintptr_t>(address));
+    const auto state = hbfsim::arch::classify_table(
+        address, bytes,
+        address != 0 && bytes == sizeof(hbfsim::arch::ArchPoolTable) ? table
+                                                                      : nullptr,
+        header->control_generation);
+    return {state == hbfsim::arch::TableState::Valid ? table : nullptr, state};
 }
 
 struct FirstFaultObservation {
@@ -334,6 +414,10 @@ __device__ bool eval_chain_record(
 // spinning the tail is what absorbs the ISA's [0, 2*t] approximation.
 constexpr std::uint32_t kWaitBackoffCapNs = 1048576U;
 constexpr std::uint32_t kWaitSpinFloorNs = 64U;
+// FAST-path waits nap at most kWaitLivenessNapCapNs at a time, so a shutdown
+// or fault is seen at most about one liveness-poll interval plus one nap after
+// it is raised.
+using hbfsim::device::kWaitLivenessNapCapNs;
 
 __device__ void bounded_sleep(std::uint32_t& delay_ns)
 {
@@ -376,6 +460,14 @@ struct CompletionResult {
     RequestStatus status{RequestStatus::IoError};
     std::uint64_t frame_address{0};
     std::uint32_t admitted{0};
+    // FAST path only: max(0, target - arrival) and the GPU-clock time spent
+    // waiting for it (0 under zero-injected wait).
+    std::uint64_t charged_wait_ns{0};
+    std::uint64_t realized_wait_ns{0};
+    // 1 when the page went through the per-launch charge filter, so every
+    // later access of it in this launch has the same outcome (FAST
+    // pre-filter, include/hbfsim/fast_prefilter.hpp).
+    std::uint32_t launch_filtered{0};
 };
 
 __device__ bool access_accounting_enabled()
@@ -384,6 +476,107 @@ __device__ bool access_accounting_enabled()
     return config.magic == hbfsim::device::kAccessAccountingMagic &&
            config.version == hbfsim::device::kAccessAccountingVersion &&
            config.struct_bytes == sizeof(config) && config.enabled == 1;
+}
+
+// Module globals written by the host only while no launch of the module is
+// running (binding, activation, invalidation after quiesce); a launch sees
+// them as constants, so a plain load is enough.
+__device__ std::uint64_t module_constant(const unsigned long long* address)
+{
+    return *reinterpret_cast<const volatile unsigned long long*>(address);
+}
+
+// The static checks of the host-mapped control header the helper relies on,
+// and the live generation.
+__device__ bool control_header_valid(const SharedControlHeader* header,
+                                     std::uint64_t expected_generation)
+{
+    const auto capacity = header->ring_capacity;
+    const auto expected_range_offset = sizeof(SharedControlHeader);
+    const auto expected_request_offset =
+        expected_range_offset +
+        sizeof(SharedRangeRecord) * hbfsim::device::kRangeCapacity;
+    const auto expected_completion_offset =
+        expected_request_offset + sizeof(SharedRequestSlot) * capacity;
+    const auto expected_page_offset =
+        expected_completion_offset + sizeof(SharedCompletionSlot) * capacity;
+    const auto expected_region_bytes =
+        expected_page_offset + sizeof(hbfsim::device::PageEntry) * capacity;
+    return header->magic == hbfsim::device::kControlMagic &&
+           header->abi_version == hbfsim::device::kControlAbiVersion &&
+           header->header_bytes == sizeof(SharedControlHeader) &&
+           header->range_capacity == hbfsim::device::kRangeCapacity &&
+           hbfsim::device::valid_ring_capacity(capacity) &&
+           header->page_capacity == capacity &&
+           header->range_offset == expected_range_offset &&
+           header->request_offset == expected_request_offset &&
+           header->completion_offset == expected_completion_offset &&
+           header->page_offset == expected_page_offset &&
+           header->region_bytes == expected_region_bytes &&
+           header->timing_model <= 2 && header->read_latency_ns != 0 &&
+           header->program_latency_ns != 0 &&
+           header->aggregate_bandwidth_bytes_per_s != 0 &&
+           system_acquire(&header->control_generation) == expected_generation;
+}
+
+// The range a lane's access starts in (if any) and, for an access that starts
+// outside every range, the next range above it; both copied out of the table
+// so a later change of the table cannot change them under the lane.
+struct RangeFind {
+    bool inside{false};
+    bool overlap{false};
+    SharedRangeRecord record{};
+    SharedRangeRecord next{};
+};
+
+__device__ RangeFind find_in_table(const SharedRangeRecord* ranges,
+                                   std::uint32_t count, std::uint64_t address,
+                                   std::uint32_t bytes)
+{
+    RangeFind found{};
+    const auto index = hbfsim::device::find_range_index(ranges, count, address);
+    if (index != count) {
+        found.record = ranges[index];
+        found.inside = address >= found.record.base &&
+                       address - found.record.base < found.record.length;
+    }
+    if (!found.inside) {
+        // find_range keys on the START address only; see the overlap check
+        // in __hbfsim_resolve.
+        const auto successor = index == count ? 0U : index + 1U;
+        if (successor < count) {
+            found.next = ranges[successor];
+            found.overlap = hbfsim::device::range_overlaps(found.next, address, bytes);
+        }
+    }
+    return found;
+}
+
+__device__ const hbfsim::device::ControlSnapshot* control_snapshot_of(
+    const hbfsim::device::DeviceTimingState* state)
+{
+    return reinterpret_cast<const hbfsim::device::ControlSnapshot*>(
+        reinterpret_cast<const std::byte*>(state) +
+        sizeof(hbfsim::device::DeviceTimingState) +
+        sizeof(hbfsim::device::DeviceWaitTrack));
+}
+
+// Opens the device copy of the range table (control_snapshot.cuh): sequence
+// first, with acquire, then the rest of the head.
+__device__ hbfsim::device::control_snapshot::View open_control_snapshot(
+    const hbfsim::device::ControlSnapshot* snapshot,
+    std::uint64_t control_address, std::uint64_t expected_generation)
+{
+    hbfsim::device::ControlSnapshotHead head{};
+    head.sequence = device_acquire(&snapshot->head.sequence);
+    head.magic = snapshot->head.magic;
+    head.control_address = snapshot->head.control_address;
+    head.generation = snapshot->head.generation;
+    head.range_count = snapshot->head.range_count;
+    head.envelope_begin = snapshot->head.envelope_begin;
+    head.envelope_end = snapshot->head.envelope_end;
+    return hbfsim::device::control_snapshot::open(head, *snapshot, control_address,
+                                                  expected_generation);
 }
 
 __device__ void account_add(std::uint64_t* field, std::uint64_t value)
@@ -402,6 +595,110 @@ __device__ void account_add(std::uint64_t* field, std::uint64_t value)
             return;
         }
         observed = expected;
+    }
+}
+
+// The FAST channel tail (reserve_channel in hbf_device.cuh), in device
+// memory (GPU-exclusive producer) or in the host-mapped header.
+template <cuda::thread_scope Scope>
+struct ChannelTail {
+    std::uint64_t* word;
+    __device__ std::uint64_t load() const
+    {
+        return cuda::atomic_ref<std::uint64_t, Scope>(*word).load(
+            cuda::memory_order_relaxed);
+    }
+    __device__ void fetch_max(std::uint64_t value) const
+    {
+        (void)cuda::atomic_ref<std::uint64_t, Scope>(*word).fetch_max(
+            value, cuda::memory_order_relaxed);
+    }
+    __device__ std::uint64_t fetch_add(std::uint64_t value) const
+    {
+        return cuda::atomic_ref<std::uint64_t, Scope>(*word).fetch_add(
+            value, cuda::memory_order_relaxed);
+    }
+};
+
+__device__ hbfsim::device::ChannelSlot reserve_fast_channel(
+    SharedControlHeader* header, hbfsim::device::DeviceTimingState* state,
+    std::uint64_t arrival_ns, std::uint64_t transfer_ns)
+{
+    if (state != nullptr) {
+        ChannelTail<cuda::thread_scope_device> tail{&state->fast_channel_tail_ns};
+        return hbfsim::device::reserve_channel(tail, arrival_ns, transfer_ns);
+    }
+    ChannelTail<cuda::thread_scope_system> tail{&header->fast_channel_tail_ns};
+    return hbfsim::device::reserve_channel(tail, arrival_ns, transfer_ns);
+}
+
+struct SystemCounter {
+    std::uint64_t* word;
+    __device__ std::uint64_t load() const { return system_acquire(word); }
+    __device__ bool cas(std::uint64_t& expected, std::uint64_t desired) const
+    {
+        return system_compare_exchange(word, expected, desired);
+    }
+};
+
+// Adds the 32-bit values of the lanes in mask to one counter with a single
+// atomic from the lowest lane. Every lane in mask must call this with the
+// same field. If the total would saturate the counter, the lanes replay
+// their own adds in lane order with the scalar rule (account_add), which
+// keeps saturation and counter_overflow per lane.
+__device__ void account_cohort(std::uint32_t mask, std::uint32_t field_index,
+                               std::uint32_t value)
+{
+    namespace ua = hbfsim::device::uniform_account;
+    if (field_index == ua::kNoField) return;
+    auto* field = reinterpret_cast<std::uint64_t*>(
+                      &__hbfsim_access_accounting_counters) + field_index;
+    const auto sum =
+        static_cast<std::uint64_t>(__reduce_add_sync(mask, value & 0xffffU)) +
+        (static_cast<std::uint64_t>(__reduce_add_sync(mask, value >> 16)) << 16);
+    const auto leader = __ffs(static_cast<int>(mask)) - 1;
+    std::uint32_t fallback = 0;
+    if (static_cast<int>(lane_id()) == leader && sum != 0) {
+        SystemCounter counter{field};
+        if (ua::can_fetch_add(counter.load(), sum)) {
+            (void)system_fetch_add(field, sum);
+        } else {
+            fallback = ua::try_commit(counter, sum) == ua::Commit::Fallback ? 1U : 0U;
+        }
+    }
+    if (__shfl_sync(mask, fallback, leader) == 0) return;
+    for (std::uint32_t lane = 0; lane < 32; ++lane) {
+        if (((mask >> lane) & 1U) == 0) continue;
+        if (lane_id() == lane) account_add(field, value);
+        __syncwarp(mask);
+    }
+}
+
+// Request accounting of one warp call of __hbfsim_resolve, once the lanes'
+// outcomes are known. Every lane in entry calls it; one atomic per counter
+// and lane class.
+__device__ void account_warp(std::uint32_t entry,
+                             hbfsim::device::uniform_account::LaneClass lane_class,
+                             std::uint32_t bytes, std::uint32_t intersection,
+                             bool request, bool translation_failed)
+{
+    namespace ua = hbfsim::device::uniform_account;
+    account_cohort(entry, ua::kSupportedAccessesField, 1);
+    account_cohort(entry, ua::kSupportedBytesField, bytes);
+    const auto cohort =
+        __match_any_sync(entry, static_cast<std::uint32_t>(lane_class));
+    const auto fields = ua::class_fields(lane_class);
+    for (int k = 0; k < 3; ++k) {
+        account_cohort(cohort, fields.access_fields[k], 1);
+        account_cohort(cohort, fields.byte_fields[k],
+                       fields.byte_value_is_access_bytes ? bytes : intersection);
+    }
+    const auto requests = __ballot_sync(entry, request);
+    if (request) account_cohort(requests, ua::kServiceRequestsField, 1);
+    const auto failed = __ballot_sync(entry, translation_failed);
+    if (translation_failed) {
+        account_cohort(failed, ua::kTranslationFailedAccessesField, 1);
+        account_cohort(failed, ua::kTranslationFailedBytesField, intersection);
     }
 }
 
@@ -762,155 +1059,132 @@ __device__ CompletionResult resolve_leader(
                : CompletionResult{.status = reserved, .admitted = 0};
 }
 
-__device__ CompletionResult resolve_fast_or_hybrid(
-    SharedControlHeader* header, hbfsim::device::DeviceTimingState* state,
-    const SharedRangeRecord& range,
-    const hbfsim::device::MediaDescriptor& media,
-    std::uint32_t operation)
+// Completes one FAST-path page group: adds its wait to the per-context wait
+// counters (GPU-exclusive producer only) and hands the charge to the caller,
+// which folds it into the warp's critical wait.
+__device__ CompletionResult fast_ready(
+    hbfsim::device::DeviceTimingState* state, std::uint64_t arrival,
+    std::uint64_t target, std::uint64_t wait_begin, std::uint64_t wait_end)
 {
-    constexpr std::uint32_t kFast = 1;
-    constexpr std::uint32_t kHybrid = 2;
-    const auto empirical_enabled = header->empirical_flags != 0;
-    if (empirical_enabled &&
-        !hbfsim::device::empirical_control_valid(*header)) {
-        return {.status = RequestStatus::Unsupported, .admitted = 0};
+    CompletionResult result{.status = RequestStatus::Ready, .admitted = 1};
+    if (target <= arrival) {
+        return result;
     }
-    const auto sequence = (state != nullptr ? device_fetch_add(&state->fast_request_sequence, 1) : system_fetch_add(&header->fast_request_sequence, 1));
-    const auto sample_key = media.logical_address ^
-                            (static_cast<std::uint64_t>(range.range_id) << 32) ^
-                            operation;
-    if (header->timing_model == kHybrid &&
-        hbfsim::device::hybrid_reference_sample(
-            sequence, header->reference_warmup_requests,
-            header->reference_sample_threshold, sample_key)) {
-        (void)(state != nullptr ? device_fetch_add(&state->reference_requests, 1) : system_fetch_add(&header->reference_requests, 1));
-        return resolve_leader(header, state, range, media, operation);
+    result.charged_wait_ns = target - arrival;
+    result.realized_wait_ns = wait_end > wait_begin ? wait_end - wait_begin : 0;
+    if (state != nullptr) {
+        (void)device_fetch_add(&state->wait_events, 1);
+        (void)device_fetch_add(&state->charged_wait_ns, result.charged_wait_ns);
+        if (result.realized_wait_ns != 0) {
+            (void)device_fetch_add(&state->realized_wait_ns,
+                                   result.realized_wait_ns);
+        }
     }
-    if (header->timing_model != kFast && header->timing_model != kHybrid) {
-        return {.status = RequestStatus::Unsupported, .admitted = 0};
-    }
-    const bool zero_injected_wait =
-        (system_acquire(&header->reserved0) &
-         hbfsim::control_flags::kZeroInjectedWait) != 0;
+    return result;
+}
 
-    if (empirical_enabled) {
-        if (media.bytes != 4096 || range.page_bytes != 4096 ||
-            media.logical_address % media.bytes != 0 ||
-            header->time_scale == 0 || header->request_timeout_ns == 0) {
-            return {.status = RequestStatus::Unsupported, .admitted = 0};
-        }
-        const auto page = media.logical_address / media.bytes;
-        auto previous_state =
-            (state != nullptr ? device_acquire(&state->empirical_burst_state) : system_acquire(&header->empirical_burst_state));
-        hbfsim::device::EmpiricalRequestService request{};
-        for (;;) {
-            request = hbfsim::device::empirical_request_service(
-                *header, previous_state, page, operation);
-            if (!request.valid) {
-                return {.status = RequestStatus::Unsupported, .admitted = 0};
-            }
-            auto expected = previous_state;
-            if ((state != nullptr ? device_compare_exchange(&state->empirical_burst_state, expected, request.packed_state) : system_compare_exchange(&header->empirical_burst_state, expected, request.packed_state))) {
-                break;
-            }
-            previous_state = expected;
-        }
-
-        const auto arrival = gpu_time_ns();
-        const auto scaled_service = hbfsim::device::saturating_multiply(
-            request.service_ns, header->time_scale);
-        auto tail = (state != nullptr ? device_acquire(&state->fast_channel_tail_ns) : system_acquire(&header->fast_channel_tail_ns));
-        std::uint64_t target = 0;
-        for (;;) {
-            const auto start = tail > arrival ? tail : arrival;
-            target = hbfsim::device::saturating_add(start, scaled_service);
-            auto expected = tail;
-            if ((state != nullptr ? device_compare_exchange(&state->fast_channel_tail_ns,
-                                        expected, target) : system_compare_exchange(&header->fast_channel_tail_ns, expected, target))) {
-                break;
-            }
-            tail = expected;
-        }
-        const auto deadline = hbfsim::device::saturating_add(
-            arrival, header->request_timeout_ns);
-        // Sleep only as far as the modeled target allows. The old schedule
-        // doubled from 64 ns without consulting the target and overshot it by
-        // 63 percent on a 10,000 ns target; wait_sleep_ns takes at most half
-        // the remaining time, which the PTX ISA's [0, 2*t] bound makes safe.
-        while (!zero_injected_wait && gpu_time_ns() < target) {
-            const auto now = gpu_time_ns();
-            if (now >= deadline) {
-                FirstFaultObservation observed{};
-                observed.reason = hbfsim::device::FirstFaultReason::FastWait;
-                observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
-                observed.status = RequestStatus::Timeout;
-                observed.valid_bits = hbfsim::device::FirstFaultHasArrival |
-                                      hbfsim::device::FirstFaultHasDeadline |
-                                      hbfsim::device::FirstFaultHasTarget;
-                observed.arrival_ns = arrival;
-                observed.deadline_ns = deadline;
-                observed.target_ns = target;
-                first_fault_record(header, state, header->control_generation, observed);
-                return {.status = RequestStatus::Timeout, .admitted = 1};
-            }
-            if (system_acquire(&header->shutdown) != 0 ||
-                system_acquire(&header->fault) != 0) {
-                FirstFaultObservation observed{};
-                observed.reason = hbfsim::device::FirstFaultReason::Liveness;
-                observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
-                observed.status = RequestStatus::DaemonLost;
-                observed.valid_bits = hbfsim::device::FirstFaultHasArrival |
-                                      hbfsim::device::FirstFaultHasDeadline |
-                                      hbfsim::device::FirstFaultHasTarget;
-                observed.arrival_ns = arrival;
-                observed.deadline_ns = deadline;
-                observed.target_ns = target;
-                first_fault_record(header, state, header->control_generation, observed);
-                return {.status = RequestStatus::DaemonLost, .admitted = 1};
-            }
-            const auto nap = hbfsim::device::wait_sleep_ns(
-                now, target, kWaitBackoffCapNs, kWaitSpinFloorNs);
-            if (nap != 0) {
-                __nanosleep(nap);
-            }
-        }
-        (void)(state != nullptr ? device_fetch_add(&state->fast_requests, 1) : system_fetch_add(&header->fast_requests, 1));
-        (void)(state != nullptr ? device_fetch_add(&state->fast_modeled_ns,
-                               request.service_ns) : system_fetch_add(&header->fast_modeled_ns, request.service_ns));
-        return {.status = RequestStatus::Ready, .admitted = 1};
+// Adds one warp step (the largest charge among the warp's page groups in this
+// access) to the warp's cumulative wait in this launch, and raises the
+// launch's maximum, adding the increase to critical_wait_ns. Called by one
+// lane per warp.
+__device__ void record_warp_critical_wait(
+    hbfsim::device::DeviceTimingState* state, std::uint64_t step_ns)
+{
+    using hbfsim::device::kWaitTrackLaunchSlots;
+    using hbfsim::device::kWaitTrackSms;
+    using hbfsim::device::kWaitTrackValueBits;
+    using hbfsim::device::kWaitTrackWarpsPerSm;
+    auto* track = reinterpret_cast<hbfsim::device::DeviceWaitTrack*>(state + 1);
+    std::uint32_t sm = 0;
+    std::uint32_t hardware_warp = 0;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+    asm volatile("mov.u32 %0, %%warpid;" : "=r"(hardware_warp));
+    const auto grid = grid_epoch();
+    const auto block = static_cast<std::uint64_t>(blockIdx.x) +
+                       static_cast<std::uint64_t>(gridDim.x) *
+                           (blockIdx.y + static_cast<std::uint64_t>(gridDim.y) *
+                                             blockIdx.z);
+    const auto thread = threadIdx.x +
+                        blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    const auto warps_per_block =
+        (blockDim.x * blockDim.y * blockDim.z + warpSize - 1) / warpSize;
+    const auto warp = block * warps_per_block + thread / warpSize;
+    auto& slot = track->warps[(sm % kWaitTrackSms) * kWaitTrackWarpsPerSm +
+                              hardware_warp % kWaitTrackWarpsPerSm];
+    // A hardware warp slot holds one warp at a time, so only this warp
+    // touches the slot while it is resident; a different tag is a new warp.
+    cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device> slot_grid(slot.grid);
+    cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device> slot_warp(slot.warp);
+    cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device> slot_sum(
+        slot.cumulative_ns);
+    std::uint64_t cumulative = step_ns;
+    if (slot_grid.load(cuda::memory_order_relaxed) == grid &&
+        slot_warp.load(cuda::memory_order_relaxed) == warp) {
+        cumulative += slot_sum.load(cuda::memory_order_relaxed);
+    } else {
+        slot_grid.store(grid, cuda::memory_order_relaxed);
+        slot_warp.store(warp, cuda::memory_order_relaxed);
     }
+    slot_sum.store(cumulative, cuda::memory_order_relaxed);
 
-    const auto base_latency = operation == 0 ? header->read_latency_ns
-                                             : header->program_latency_ns;
-    const auto transfer_ns = hbfsim::device::fast_transfer_ns(
-        media.bytes, header->aggregate_bandwidth_bytes_per_s);
-    if (base_latency == 0 || transfer_ns == 0 || header->time_scale == 0) {
+    constexpr std::uint64_t value_mask = (std::uint64_t{1} << kWaitTrackValueBits) - 1;
+    constexpr std::uint64_t tag_mask =
+        (std::uint64_t{1} << (64 - kWaitTrackValueBits)) - 1;
+    const auto value = cumulative < value_mask ? cumulative : value_mask;
+    const auto tag = (grid / kWaitTrackLaunchSlots) & tag_mask;
+    auto* entry = &track->launch_max[grid % kWaitTrackLaunchSlots];
+    auto observed = device_acquire(entry);
+    for (;;) {
+        const auto observed_tag = observed >> kWaitTrackValueBits;
+        const auto observed_value = observed & value_mask;
+        std::uint64_t increase = 0;
+        if (observed_tag != tag || observed == 0) {
+            increase = value;
+        } else if (value > observed_value) {
+            increase = value - observed_value;
+        } else {
+            return;
+        }
+        const auto desired = (tag << kWaitTrackValueBits) | value;
+        auto expected = observed;
+        if (device_compare_exchange(entry, expected, desired)) {
+            (void)device_fetch_add(&state->critical_wait_ns, increase);
+            return;
+        }
+        observed = expected;
+    }
+}
+
+// Architecture-pool fast path, used only when the context published an
+// ArchPoolTable (profile "pools"; docs/reference/arch-pools.md). The target
+// comes from hbfsim::arch::arch_access (per-launch filter, HBM cache tags,
+// per-pool stack/link tails); the wait loop and failure reporting are the
+// single-channel path's, verbatim.
+__device__ CompletionResult resolve_arch_pool(
+    SharedControlHeader* header, const SharedControlHeader* config,
+    hbfsim::device::DeviceTimingState* state,
+    hbfsim::arch::ArchPoolTable& table, const SharedRangeRecord& range,
+    const hbfsim::device::MediaDescriptor& media, std::uint32_t operation,
+    bool zero_injected_wait)
+{
+    const auto pool = hbfsim::arch::select_pool(table, range.reserved1);
+    if (!pool.valid || media.bytes == 0 || config->time_scale == 0) {
         return {.status = RequestStatus::Unsupported, .admitted = 0};
     }
     const auto arrival = gpu_time_ns();
-    const auto base_scaled = hbfsim::device::saturating_multiply(
-        base_latency, header->time_scale);
-    const auto transfer_scaled = hbfsim::device::saturating_multiply(
-        transfer_ns, header->time_scale);
-    auto tail = (state != nullptr ? device_acquire(&state->fast_channel_tail_ns) : system_acquire(&header->fast_channel_tail_ns));
-    std::uint64_t transfer_target = 0;
-    for (;;) {
-        const auto transfer_start = tail > arrival ? tail : arrival;
-        transfer_target = hbfsim::device::saturating_add(
-            transfer_start, transfer_scaled);
-        auto expected = tail;
-        if ((state != nullptr ? device_compare_exchange(&state->fast_channel_tail_ns, expected, transfer_target) : system_compare_exchange(&header->fast_channel_tail_ns, expected, transfer_target))) {
-            break;
-        }
-        tail = expected;
+    hbfsim::arch::DeviceArchOps ops{};
+    const auto outcome = hbfsim::arch::arch_access(
+        ops, table, pool.index, media.logical_address / media.bytes,
+        media.bytes, operation, arrival, grid_epoch(), config->time_scale);
+    if (!outcome.valid) {
+        return {.status = RequestStatus::Unsupported, .admitted = 0};
     }
-    const auto latency_target = hbfsim::device::saturating_add(
-        arrival, base_scaled);
-    const auto target = latency_target > transfer_target ? latency_target
-                                                          : transfer_target;
+    const auto target = outcome.ready_ns;
     const auto deadline = hbfsim::device::saturating_add(
-        arrival, header->request_timeout_ns);
-    // Same clamp as the empirical path above: never sleep past `target`.
+        arrival, config->request_timeout_ns);
+    const auto wait_begin = gpu_time_ns();
+    std::uint64_t next_liveness_poll = hbfsim::device::saturating_add(
+        wait_begin, hbfsim::device::kLivenessPollIntervalNs);
     while (!zero_injected_wait && gpu_time_ns() < target) {
         const auto now = gpu_time_ns();
         if (now >= deadline) {
@@ -927,8 +1201,9 @@ __device__ CompletionResult resolve_fast_or_hybrid(
             first_fault_record(header, state, header->control_generation, observed);
             return {.status = RequestStatus::Timeout, .admitted = 1};
         }
-        if (system_acquire(&header->shutdown) != 0 ||
-            system_acquire(&header->fault) != 0) {
+        if (hbfsim::device::liveness_poll_due(now, next_liveness_poll) &&
+            (system_acquire(&header->shutdown) != 0 ||
+             system_acquire(&header->fault) != 0)) {
             FirstFaultObservation observed{};
             observed.reason = hbfsim::device::FirstFaultReason::Liveness;
             observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
@@ -943,19 +1218,221 @@ __device__ CompletionResult resolve_fast_or_hybrid(
             return {.status = RequestStatus::DaemonLost, .admitted = 1};
         }
         const auto nap = hbfsim::device::wait_sleep_ns(
-            now, target, kWaitBackoffCapNs, kWaitSpinFloorNs);
+            now, target, kWaitLivenessNapCapNs, kWaitSpinFloorNs);
         if (nap != 0) {
             __nanosleep(nap);
         }
     }
+    const auto wait_end = zero_injected_wait ? wait_begin : gpu_time_ns();
+    if (outcome.charged) {
+        (void)(state != nullptr ? device_fetch_add(&state->fast_requests, 1) : system_fetch_add(&header->fast_requests, 1));
+        (void)(state != nullptr
+                   ? device_fetch_add(&state->fast_modeled_ns, outcome.service_ns)
+                   : system_fetch_add(&header->fast_modeled_ns, outcome.service_ns));
+    }
+    auto ready = fast_ready(state, arrival, target, wait_begin, wait_end);
+    ready.launch_filtered =
+        outcome.filter != hbfsim::arch::FilterOutcome::None ? 1U : 0U;
+    return ready;
+}
+
+// header is the host-mapped control region (dynamic fields, reference path,
+// fault records); config is where the fixed fields are read: the device copy
+// of the header when the range lookup used it, else header itself.
+__device__ CompletionResult resolve_fast_or_hybrid(
+    SharedControlHeader* header, const SharedControlHeader* config,
+    hbfsim::device::DeviceTimingState* state,
+    const SharedRangeRecord& range,
+    const hbfsim::device::MediaDescriptor& media,
+    std::uint32_t operation)
+{
+    constexpr std::uint32_t kFast = 1;
+    constexpr std::uint32_t kHybrid = 2;
+    const auto empirical_enabled = config->empirical_flags != 0;
+    if (empirical_enabled &&
+        !hbfsim::device::empirical_control_valid(*config)) {
+        return {.status = RequestStatus::Unsupported, .admitted = 0};
+    }
+    const auto sequence = (state != nullptr ? device_fetch_add(&state->fast_request_sequence, 1) : system_fetch_add(&header->fast_request_sequence, 1));
+    const auto sample_key = media.logical_address ^
+                            (static_cast<std::uint64_t>(range.range_id) << 32) ^
+                            operation;
+    if (config->timing_model == kHybrid &&
+        hbfsim::device::hybrid_reference_sample(
+            sequence, config->reference_warmup_requests,
+            config->reference_sample_threshold, sample_key)) {
+        (void)(state != nullptr ? device_fetch_add(&state->reference_requests, 1) : system_fetch_add(&header->reference_requests, 1));
+        return resolve_leader(header, state, range, media, operation);
+    }
+    if (config->timing_model != kFast && config->timing_model != kHybrid) {
+        return {.status = RequestStatus::Unsupported, .admitted = 0};
+    }
+    const auto flags = config == header ? system_acquire(&header->reserved0)
+                                        : config->reserved0;
+    const bool zero_injected_wait =
+        (flags & hbfsim::control_flags::kZeroInjectedWait) != 0;
+    const auto pools = arch_pool_lookup(config);
+    if (pools.state == hbfsim::arch::TableState::Invalid) {
+        return {.status = RequestStatus::Unsupported, .admitted = 0};
+    }
+    if (pools.table != nullptr) {
+        return resolve_arch_pool(header, config, state, *pools.table, range, media,
+                                 operation, zero_injected_wait);
+    }
+
+    if (empirical_enabled) {
+        if (media.bytes != 4096 || range.page_bytes != 4096 ||
+            media.logical_address % media.bytes != 0 ||
+            config->time_scale == 0 || config->request_timeout_ns == 0) {
+            return {.status = RequestStatus::Unsupported, .admitted = 0};
+        }
+        const auto page = media.logical_address / media.bytes;
+        auto previous_state =
+            (state != nullptr ? device_acquire(&state->empirical_burst_state) : system_acquire(&header->empirical_burst_state));
+        hbfsim::device::EmpiricalRequestService request{};
+        for (;;) {
+            request = hbfsim::device::empirical_request_service(
+                *config, previous_state, page, operation);
+            if (!request.valid) {
+                return {.status = RequestStatus::Unsupported, .admitted = 0};
+            }
+            auto expected = previous_state;
+            if ((state != nullptr ? device_compare_exchange(&state->empirical_burst_state, expected, request.packed_state) : system_compare_exchange(&header->empirical_burst_state, expected, request.packed_state))) {
+                break;
+            }
+            previous_state = expected;
+        }
+
+        const auto arrival = gpu_time_ns();
+        const auto scaled_service = hbfsim::device::saturating_multiply(
+            request.service_ns, config->time_scale);
+        const auto target =
+            reserve_fast_channel(header, state, arrival, scaled_service).end;
+        const auto deadline = hbfsim::device::saturating_add(
+            arrival, config->request_timeout_ns);
+        // Sleep only as far as the modeled target allows. The old schedule
+        // doubled from 64 ns without consulting the target and overshot it by
+        // 63 percent on a 10,000 ns target; wait_sleep_ns takes at most half
+        // the remaining time, which the PTX ISA's [0, 2*t] bound makes safe.
+        const auto wait_begin = gpu_time_ns();
+        std::uint64_t next_liveness_poll = hbfsim::device::saturating_add(
+            wait_begin, hbfsim::device::kLivenessPollIntervalNs);
+        while (!zero_injected_wait && gpu_time_ns() < target) {
+            const auto now = gpu_time_ns();
+            if (now >= deadline) {
+                FirstFaultObservation observed{};
+                observed.reason = hbfsim::device::FirstFaultReason::FastWait;
+                observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
+                observed.status = RequestStatus::Timeout;
+                observed.valid_bits = hbfsim::device::FirstFaultHasArrival |
+                                      hbfsim::device::FirstFaultHasDeadline |
+                                      hbfsim::device::FirstFaultHasTarget;
+                observed.arrival_ns = arrival;
+                observed.deadline_ns = deadline;
+                observed.target_ns = target;
+                first_fault_record(header, state, header->control_generation, observed);
+                return {.status = RequestStatus::Timeout, .admitted = 1};
+            }
+            if (hbfsim::device::liveness_poll_due(now, next_liveness_poll) &&
+                (system_acquire(&header->shutdown) != 0 ||
+                 system_acquire(&header->fault) != 0)) {
+                FirstFaultObservation observed{};
+                observed.reason = hbfsim::device::FirstFaultReason::Liveness;
+                observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
+                observed.status = RequestStatus::DaemonLost;
+                observed.valid_bits = hbfsim::device::FirstFaultHasArrival |
+                                      hbfsim::device::FirstFaultHasDeadline |
+                                      hbfsim::device::FirstFaultHasTarget;
+                observed.arrival_ns = arrival;
+                observed.deadline_ns = deadline;
+                observed.target_ns = target;
+                first_fault_record(header, state, header->control_generation, observed);
+                return {.status = RequestStatus::DaemonLost, .admitted = 1};
+            }
+            const auto nap = hbfsim::device::wait_sleep_ns(
+                now, target, kWaitLivenessNapCapNs, kWaitSpinFloorNs);
+            if (nap != 0) {
+                __nanosleep(nap);
+            }
+        }
+        const auto wait_end = zero_injected_wait ? wait_begin : gpu_time_ns();
+        (void)(state != nullptr ? device_fetch_add(&state->fast_requests, 1) : system_fetch_add(&header->fast_requests, 1));
+        (void)(state != nullptr ? device_fetch_add(&state->fast_modeled_ns,
+                               request.service_ns) : system_fetch_add(&header->fast_modeled_ns, request.service_ns));
+        return fast_ready(state, arrival, target, wait_begin, wait_end);
+    }
+
+    const auto base_latency = operation == 0 ? config->read_latency_ns
+                                             : config->program_latency_ns;
+    const auto transfer_ns = hbfsim::device::fast_transfer_ns(
+        media.bytes, config->aggregate_bandwidth_bytes_per_s);
+    if (base_latency == 0 || transfer_ns == 0 || config->time_scale == 0) {
+        return {.status = RequestStatus::Unsupported, .admitted = 0};
+    }
+    const auto arrival = gpu_time_ns();
+    const auto base_scaled = hbfsim::device::saturating_multiply(
+        base_latency, config->time_scale);
+    const auto transfer_scaled = hbfsim::device::saturating_multiply(
+        transfer_ns, config->time_scale);
+    const auto transfer_target =
+        reserve_fast_channel(header, state, arrival, transfer_scaled).end;
+    const auto latency_target = hbfsim::device::saturating_add(
+        arrival, base_scaled);
+    const auto target = latency_target > transfer_target ? latency_target
+                                                          : transfer_target;
+    const auto deadline = hbfsim::device::saturating_add(
+        arrival, config->request_timeout_ns);
+    // Same clamp as the empirical path above: never sleep past `target`.
+    const auto wait_begin = gpu_time_ns();
+    std::uint64_t next_liveness_poll = hbfsim::device::saturating_add(
+        wait_begin, hbfsim::device::kLivenessPollIntervalNs);
+    while (!zero_injected_wait && gpu_time_ns() < target) {
+        const auto now = gpu_time_ns();
+        if (now >= deadline) {
+            FirstFaultObservation observed{};
+            observed.reason = hbfsim::device::FirstFaultReason::FastWait;
+            observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
+            observed.status = RequestStatus::Timeout;
+            observed.valid_bits = hbfsim::device::FirstFaultHasArrival |
+                                  hbfsim::device::FirstFaultHasDeadline |
+                                  hbfsim::device::FirstFaultHasTarget;
+            observed.arrival_ns = arrival;
+            observed.deadline_ns = deadline;
+            observed.target_ns = target;
+            first_fault_record(header, state, header->control_generation, observed);
+            return {.status = RequestStatus::Timeout, .admitted = 1};
+        }
+        if (hbfsim::device::liveness_poll_due(now, next_liveness_poll) &&
+            (system_acquire(&header->shutdown) != 0 ||
+             system_acquire(&header->fault) != 0)) {
+            FirstFaultObservation observed{};
+            observed.reason = hbfsim::device::FirstFaultReason::Liveness;
+            observed.phase = hbfsim::device::FirstFaultPhase::FastTarget;
+            observed.status = RequestStatus::DaemonLost;
+            observed.valid_bits = hbfsim::device::FirstFaultHasArrival |
+                                  hbfsim::device::FirstFaultHasDeadline |
+                                  hbfsim::device::FirstFaultHasTarget;
+            observed.arrival_ns = arrival;
+            observed.deadline_ns = deadline;
+            observed.target_ns = target;
+            first_fault_record(header, state, header->control_generation, observed);
+            return {.status = RequestStatus::DaemonLost, .admitted = 1};
+        }
+        const auto nap = hbfsim::device::wait_sleep_ns(
+            now, target, kWaitLivenessNapCapNs, kWaitSpinFloorNs);
+        if (nap != 0) {
+            __nanosleep(nap);
+        }
+    }
+    const auto wait_end = zero_injected_wait ? wait_begin : gpu_time_ns();
     (void)(state != nullptr ? device_fetch_add(&state->fast_requests, 1) : system_fetch_add(&header->fast_requests, 1));
     const auto modeled_ns = hbfsim::device::fast_service_ns(
         base_latency, media.bytes,
-        header->aggregate_bandwidth_bytes_per_s);
+        config->aggregate_bandwidth_bytes_per_s);
     (void)(state != nullptr
                ? device_fetch_add(&state->fast_modeled_ns, modeled_ns)
                : system_fetch_add(&header->fast_modeled_ns, modeled_ns));
-    return {.status = RequestStatus::Ready, .admitted = 1};
+    return fast_ready(state, arrival, target, wait_begin, wait_end);
 }
 
 }  // namespace
@@ -964,273 +1441,268 @@ extern "C" __device__ hbfsim::device::ResolveResult
 __hbfsim_resolve(std::uint64_t address, std::uint32_t bytes,
                  std::uint32_t operation)
 {
-    const bool accounting = access_accounting_enabled();
-    if (accounting) {
-        account_add(&__hbfsim_access_accounting_counters.supported_accesses, 1);
-        account_add(&__hbfsim_access_accounting_counters.supported_bytes, bytes);
-    }
-    const auto control_address =
-        system_acquire(reinterpret_cast<const unsigned long long*>(
-            &__hbfsim_control));
+    using hbfsim::device::uniform_account::LaneClass;
+    // The lanes that called together. Every lane in entry reaches the page
+    // grouping and the accounting below (no early return before them), so
+    // the grouping sees the whole call even when lanes took different paths
+    // (out of range, unsupported) or waited in atomics on the way. A lane
+    // whose outcome is decided before grouping joins it with a key no other
+    // lane shares.
+    const auto entry = __activemask();
+    const bool accounting = __any_sync(entry, access_accounting_enabled());
+    ResolveResult early{};
+    bool decided = true;
+    LaneClass lane_class = LaneClass::Unclassified;
+    std::uint64_t intersection = 0;
+    const auto control_address = module_constant(&__hbfsim_control);
     const auto expected_generation =
-        system_acquire(reinterpret_cast<const unsigned long long*>(
-            &__hbfsim_control_generation));
-    auto* mutable_control =
-        reinterpret_cast<SharedControlHeader*>(control_address);
+        module_constant(&__hbfsim_control_generation);
     auto* timing_state =
-        mutable_control != nullptr &&
-                mutable_control->producer_mode ==
-                    hbfsim::device::kProducerModeGpuExclusive
-            ? device_timing_state(mutable_control, expected_generation)
+        control_address != 0 && expected_generation != 0
+            ? cached_timing_state(control_address, expected_generation)
             : nullptr;
-    // An unbound module must preserve ordinary HBM semantics. Accounting cannot
-    // infer whether the address overlaps a registration without the control
-    // range table, so keep this path explicitly unclassified.
-    if (control_address == 0) {
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unclassified_bytes, bytes);
-        }
-        return fail(address, bytes == 0 ? RequestStatus::Unsupported
-                                        : RequestStatus::Ready);
-    }
-    if (expected_generation == 0 || bytes == 0) {
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unclassified_bytes, bytes);
-        }
-        return fail(address, RequestStatus::Unsupported);
-    }
-
     const auto* header = reinterpret_cast<const SharedControlHeader*>(
         static_cast<std::uintptr_t>(control_address));
-    const auto capacity = header->ring_capacity;
-    const auto expected_range_offset = sizeof(SharedControlHeader);
-    const auto expected_request_offset =
-        expected_range_offset +
-        sizeof(SharedRangeRecord) * hbfsim::device::kRangeCapacity;
-    const auto expected_completion_offset =
-        expected_request_offset + sizeof(SharedRequestSlot) * capacity;
-    const auto expected_page_offset =
-        expected_completion_offset + sizeof(SharedCompletionSlot) * capacity;
-    const auto expected_region_bytes =
-        expected_page_offset + sizeof(hbfsim::device::PageEntry) * capacity;
-    if (header->magic != hbfsim::device::kControlMagic ||
-        header->abi_version != hbfsim::device::kControlAbiVersion ||
-        header->header_bytes != sizeof(SharedControlHeader) ||
-        header->range_capacity != hbfsim::device::kRangeCapacity ||
-        !hbfsim::device::valid_ring_capacity(capacity) ||
-        header->page_capacity != capacity ||
-        header->range_offset != expected_range_offset ||
-        header->request_offset != expected_request_offset ||
-        header->completion_offset != expected_completion_offset ||
-        header->page_offset != expected_page_offset ||
-        header->region_bytes != expected_region_bytes ||
-        header->timing_model > 2 || header->read_latency_ns == 0 ||
-        header->program_latency_ns == 0 ||
-        header->aggregate_bandwidth_bytes_per_s == 0 ||
-        system_acquire(&header->control_generation) != expected_generation) {
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unclassified_bytes, bytes);
-        }
-        return fail(address, RequestStatus::Unsupported);
-    }
-    const auto count = system_acquire(&header->range_count);
-    if (count > hbfsim::device::kRangeCapacity) {
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unclassified_bytes, bytes);
-        }
-        return fail(address, RequestStatus::Unsupported);
-    }
+    const SharedRangeRecord* range = nullptr;
+    // Fixed header fields: from the device copy when the lookup used it.
+    const SharedControlHeader* config = header;
+    hbfsim::device::MediaDescriptor media{};
+    auto experiment = hbfsim::device::EvalDelayAction::Off;
 #if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
     HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
     const auto chain_config = __hbfsim_eval_chain_diagnostic_config;
-    const auto chain_experiment = hbfsim::device::eval_chain_diagnostic_action(
-        chain_config, __hbfsim_eval_delay_config.magic);
-    if (chain_experiment ==
-            hbfsim::device::EvalChainDiagnosticAction::Reject ||
-        (chain_experiment ==
-             hbfsim::device::EvalChainDiagnosticAction::Apply &&
-         !hbfsim::device::eval_chain_launch_matches(
-             chain_config, gridDim.x, gridDim.y, gridDim.z, blockDim.x,
-             blockDim.y, blockDim.z))) {
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unclassified_bytes, bytes);
-        }
-        return fail(address, RequestStatus::Unsupported);
-    }
-    const auto chain_producer =
-        chain_experiment == hbfsim::device::EvalChainDiagnosticAction::Apply
-            ? hbfsim::device::eval_chain_producer(
-                  chain_config, blockIdx.x, blockIdx.y, blockIdx.z,
-                  threadIdx.x, threadIdx.y, threadIdx.z)
-            : hbfsim::device::EvalChainProducer{};
-    if (chain_experiment ==
-            hbfsim::device::EvalChainDiagnosticAction::Apply &&
-        chain_producer.valid == 0) {
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unclassified_bytes, bytes);
-        }
-        return fail(address, RequestStatus::Unsupported);
-    }
+    auto chain_experiment = hbfsim::device::EvalChainDiagnosticAction::Off;
+    hbfsim::device::EvalChainProducer chain_producer{};
 #endif
-    const auto* ranges = reinterpret_cast<const SharedRangeRecord*>(
-        reinterpret_cast<const std::byte*>(header) + header->range_offset);
-    const auto* range = find_range(ranges, count, address);
-    if (range == nullptr || address < range->base ||
-        address - range->base >= range->length) {
-        // find_range keys on the START address only. An access that begins
-        // below every registered range but whose span reaches into one would
-        // otherwise fall through to the bypass below and run at native speed
-        // on HBF-backed bytes, counted as bypass_bytes and never modeled.
-        // The mirror case -- starts inside, ends past the end -- is already
-        // rejected by media_descriptor/access_supported, and the store side
-        // already rejects any overlap in timing_future_native_store_span.
-        // This makes the load side agree with both.
-        const auto index = hbfsim::device::find_range_index(ranges, count, address);
-        const auto successor = index == count ? 0U : index + 1U;
-        const SharedRangeRecord* overlap =
-            successor < count && hbfsim::device::range_overlaps(
-                ranges[successor], address, bytes) ? &ranges[successor] : nullptr;
-        if (overlap != nullptr) {
-            if (accounting) {
-                account_add(&__hbfsim_access_accounting_counters.in_range_accesses, 1);
-                account_add(&__hbfsim_access_accounting_counters.in_range_intersection_bytes,
-                            range_intersection_bytes(*overlap, address, bytes));
-                account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_accesses, 1);
-                account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_bytes,
-                            range_intersection_bytes(*overlap, address, bytes));
+    do {
+        // An unbound module must preserve ordinary HBM semantics. Accounting
+        // cannot infer whether the address overlaps a registration without
+        // the control range table, so keep this path explicitly unclassified.
+        if (control_address == 0) {
+            early = fail(address, bytes == 0 ? RequestStatus::Unsupported
+                                             : RequestStatus::Ready);
+            break;
+        }
+        if (expected_generation == 0 || bytes == 0) {
+            early = fail(address, RequestStatus::Unsupported);
+            break;
+        }
+        // The range table: the device copy when it is current (no read of
+        // host memory), else the host-mapped header and table.
+        RangeFind found{};
+        bool found_valid = false;
+        if (timing_state != nullptr) {
+            const auto* snapshot = control_snapshot_of(timing_state);
+            const auto view = open_control_snapshot(
+                snapshot, control_address, expected_generation);
+            if (view.usable) {
+                // An access outside [lowest base, highest end) needs no
+                // search; the sequence check below still covers the decision.
+                if (!hbfsim::device::control_snapshot::outside_envelope(
+                        view, address, bytes)) {
+                    found = find_in_table(view.ranges, view.count, address, bytes);
+                }
+                __threadfence();
+                found_valid = hbfsim::device::control_snapshot::still_valid(
+                    view, device_acquire(&snapshot->head.sequence));
+                if (found_valid) {
+                    config = view.header;
+                }
             }
-            return fail(address, RequestStatus::Unsupported);
+        }
+        if (!found_valid) {
+            if (!control_header_valid(header, expected_generation)) {
+                early = fail(address, RequestStatus::Unsupported);
+                break;
+            }
+            const auto count = system_acquire(&header->range_count);
+            if (count > hbfsim::device::kRangeCapacity) {
+                early = fail(address, RequestStatus::Unsupported);
+                break;
+            }
+            const auto* ranges = reinterpret_cast<const SharedRangeRecord*>(
+                reinterpret_cast<const std::byte*>(header) + header->range_offset);
+            found = find_in_table(ranges, count, address, bytes);
+        }
+#if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
+    HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
+        chain_experiment = hbfsim::device::eval_chain_diagnostic_action(
+            chain_config, __hbfsim_eval_delay_config.magic);
+        if (chain_experiment ==
+                hbfsim::device::EvalChainDiagnosticAction::Reject ||
+            (chain_experiment ==
+                 hbfsim::device::EvalChainDiagnosticAction::Apply &&
+             !hbfsim::device::eval_chain_launch_matches(
+                 chain_config, gridDim.x, gridDim.y, gridDim.z, blockDim.x,
+                 blockDim.y, blockDim.z))) {
+            early = fail(address, RequestStatus::Unsupported);
+            break;
+        }
+        chain_producer =
+            chain_experiment == hbfsim::device::EvalChainDiagnosticAction::Apply
+                ? hbfsim::device::eval_chain_producer(
+                      chain_config, blockIdx.x, blockIdx.y, blockIdx.z,
+                      threadIdx.x, threadIdx.y, threadIdx.z)
+                : hbfsim::device::EvalChainProducer{};
+        if (chain_experiment ==
+                hbfsim::device::EvalChainDiagnosticAction::Apply &&
+            chain_producer.valid == 0) {
+            early = fail(address, RequestStatus::Unsupported);
+            break;
+        }
+#endif
+        if (!found.inside) {
+            // find_range keys on the START address only. An access that
+            // begins below every registered range but whose span reaches
+            // into one would otherwise fall through to the bypass below and
+            // run at native speed on HBF-backed bytes, counted as
+            // bypass_bytes and never modeled. The mirror case -- starts
+            // inside, ends past the end -- is already rejected by
+            // media_descriptor/access_supported, and the store side already
+            // rejects any overlap in timing_future_native_store_span. This
+            // makes the load side agree with both.
+            if (found.overlap) {
+                lane_class = LaneClass::OverlapUnsupported;
+                intersection = range_intersection_bytes(found.next, address, bytes);
+                early = fail(address, RequestStatus::Unsupported);
+                break;
+            }
+#if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
+    HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
+            if (chain_experiment ==
+                hbfsim::device::EvalChainDiagnosticAction::Apply) {
+                const auto event_class = hbfsim::device::eval_chain_event_class(
+                    chain_config, false, address, bytes, operation);
+                const auto status =
+                    event_class == hbfsim::device::EvalChainEventClass::Rejected
+                        ? RequestStatus::Unsupported
+                        : RequestStatus::Ready;
+                const auto observed_ns = gpu_time_ns();
+                if (!eval_chain_record(chain_config, chain_producer, event_class,
+                                       address, bytes, operation, observed_ns,
+                                       observed_ns, status) ||
+                    status != RequestStatus::Ready) {
+                    early = fail(address, RequestStatus::Unsupported);
+                    break;
+                }
+            }
+#endif
+            if (__hbfsim_eval_delay_config.magic != 0) {
+                (void)system_fetch_add(&__hbfsim_eval_delay_counters.bypass_accesses, 1);
+                (void)system_fetch_add(&__hbfsim_eval_delay_counters.bypass_bytes, bytes);
+            }
+            lane_class = LaneClass::NativeOutOfRange;
+            early = fail(address, RequestStatus::Ready);
+            break;
+        }
+        range = &found.record;
+        intersection = range_intersection_bytes(*range, address, bytes);
+        if (timing_state == nullptr &&
+            header->producer_mode ==
+                hbfsim::device::kProducerModeGpuExclusive) {
+            FirstFaultObservation observed{};
+            observed.reason = hbfsim::device::FirstFaultReason::GenerationValidation;
+            observed.phase = hbfsim::device::FirstFaultPhase::Validation;
+            observed.status = RequestStatus::DaemonLost;
+            first_fault_record(header, nullptr, expected_generation, observed);
+            lane_class = LaneClass::FailedPreissue;
+            early = fail(address, RequestStatus::DaemonLost);
+            break;
+        }
+        media = hbfsim::device::media_descriptor(*range, address, bytes, operation);
+        if (!media.valid) {
+#if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
+    HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
+            if (chain_experiment ==
+                hbfsim::device::EvalChainDiagnosticAction::Apply) {
+                const auto observed_ns = gpu_time_ns();
+                (void)eval_chain_record(
+                    chain_config, chain_producer,
+                    hbfsim::device::EvalChainEventClass::Rejected, address, bytes,
+                    operation, observed_ns, observed_ns,
+                    RequestStatus::Unsupported);
+            }
+#endif
+            lane_class = LaneClass::UnsupportedPreissue;
+            early = fail(address, RequestStatus::Unsupported);
+            break;
         }
 #if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
     HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
         if (chain_experiment ==
             hbfsim::device::EvalChainDiagnosticAction::Apply) {
             const auto event_class = hbfsim::device::eval_chain_event_class(
-                chain_config, false, address, bytes, operation);
-            const auto status =
-                event_class == hbfsim::device::EvalChainEventClass::Rejected
-                    ? RequestStatus::Unsupported
-                    : RequestStatus::Ready;
-            const auto observed_ns = gpu_time_ns();
-            if (!eval_chain_record(chain_config, chain_producer, event_class,
-                                   address, bytes, operation, observed_ns,
-                                   observed_ns, status) ||
-                status != RequestStatus::Ready) {
-                if (accounting) {
-                    account_add(&__hbfsim_access_accounting_counters.unclassified_accesses, 1);
-                    account_add(&__hbfsim_access_accounting_counters.unclassified_bytes,
-                                bytes);
-                }
-                return fail(address, RequestStatus::Unsupported);
+                chain_config, true, address, bytes, operation);
+            if (event_class != hbfsim::device::EvalChainEventClass::CoveredLoad ||
+                range->mode != 1 || header->time_scale != 1) {
+                const auto observed_ns = gpu_time_ns();
+                (void)eval_chain_record(chain_config, chain_producer,
+                                        hbfsim::device::EvalChainEventClass::Rejected,
+                                        address, bytes, operation, observed_ns,
+                                        observed_ns, RequestStatus::Unsupported);
+                lane_class = LaneClass::UnsupportedPreissue;
+                early = fail(address, RequestStatus::Unsupported);
+                break;
             }
         }
 #endif
-        if (__hbfsim_eval_delay_config.magic != 0) {
-            (void)system_fetch_add(&__hbfsim_eval_delay_counters.bypass_accesses, 1);
-            (void)system_fetch_add(&__hbfsim_eval_delay_counters.bypass_bytes, bytes);
+        // header->time_scale is a host read; the experiment is off unless
+        // its module-local config is set.
+        experiment = __hbfsim_eval_delay_config.magic == 0
+                         ? hbfsim::device::EvalDelayAction::Off
+                         : hbfsim::device::eval_delay_action(
+                               __hbfsim_eval_delay_config, *range, operation,
+                               header->time_scale);
+        if (experiment == hbfsim::device::EvalDelayAction::Reject) {
+            (void)system_fetch_add(&__hbfsim_eval_delay_counters.rejected_accesses, 1);
+            lane_class = LaneClass::UnsupportedPreissue;
+            early = fail(address, RequestStatus::Unsupported);
+            break;
         }
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.native_out_of_range_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.native_out_of_range_bytes, bytes);
-        }
-        return fail(address, RequestStatus::Ready);
-    }
-    const auto intersection = range_intersection_bytes(*range, address, bytes);
-    if (accounting) {
-        account_add(&__hbfsim_access_accounting_counters.in_range_accesses, 1);
-        account_add(&__hbfsim_access_accounting_counters.in_range_intersection_bytes,
-                    intersection);
-    }
-    if (header->producer_mode ==
-            hbfsim::device::kProducerModeGpuExclusive &&
-        timing_state == nullptr) {
-        FirstFaultObservation observed{};
-        observed.reason = hbfsim::device::FirstFaultReason::GenerationValidation;
-        observed.phase = hbfsim::device::FirstFaultPhase::Validation;
-        observed.status = RequestStatus::DaemonLost;
-        first_fault_record(header, nullptr, expected_generation, observed);
-        if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.failed_preissue_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.failed_preissue_bytes,
-                        intersection);
-        }
-        return fail(address, RequestStatus::DaemonLost);
-    }
-    const auto media = hbfsim::device::media_descriptor(
-        *range, address, bytes, operation);
-    if (!media.valid) {
+        decided = false;
+    } while (false);
+
+    // FAST pre-filter (include/hbfsim/fast_prefilter.hpp): whether the caller
+    // may mark its cell so that later accesses of it in this launch skip
+    // this call. Request accounting and the eval-delay experiment count
+    // every lane, so they never allow it.
+    bool eval_active = __hbfsim_eval_delay_config.magic != 0;
 #if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
     HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
-        if (chain_experiment ==
-            hbfsim::device::EvalChainDiagnosticAction::Apply) {
-            const auto observed_ns = gpu_time_ns();
-            (void)eval_chain_record(
-                chain_config, chain_producer,
-                hbfsim::device::EvalChainEventClass::Rejected, address, bytes,
-                operation, observed_ns, observed_ns,
-                RequestStatus::Unsupported);
-        }
+    eval_active = eval_active ||
+                  chain_experiment != hbfsim::device::EvalChainDiagnosticAction::Off;
 #endif
-        if (accounting)
-            account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_accesses, 1);
-        if (accounting)
-            account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_bytes,
-                        intersection);
-        return fail(address, RequestStatus::Unsupported);
+    const auto mark_word = [&](hbfsim::fast_prefilter::LaneOutcome outcome) {
+        return hbfsim::fast_prefilter::mark_allowed(accounting, eval_active, outcome)
+                   ? hbfsim::fast_prefilter::kMarkAllowed
+                   : 0U;
+    };
+    if (decided && lane_class == LaneClass::NativeOutOfRange) {
+        early.reserved = mark_word(hbfsim::fast_prefilter::LaneOutcome::OutOfRange);
     }
 
-#if defined(HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC) && \
-    HBFSIM_ENABLE_EVAL_CHAIN_DIAGNOSTIC
-    if (chain_experiment ==
-        hbfsim::device::EvalChainDiagnosticAction::Apply) {
-        const auto event_class = hbfsim::device::eval_chain_event_class(
-            chain_config, true, address, bytes, operation);
-        if (event_class != hbfsim::device::EvalChainEventClass::CoveredLoad ||
-            range->mode != 1 || header->time_scale != 1) {
-            const auto observed_ns = gpu_time_ns();
-            (void)eval_chain_record(chain_config, chain_producer,
-                                    hbfsim::device::EvalChainEventClass::Rejected,
-                                    address, bytes, operation, observed_ns,
-                                    observed_ns, RequestStatus::Unsupported);
-            if (accounting) {
-                account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_accesses, 1);
-                account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_bytes,
-                            intersection);
-            }
-            return fail(address, RequestStatus::Unsupported);
-        }
-    }
-#endif
-
-    const auto experiment = hbfsim::device::eval_delay_action(
-        __hbfsim_eval_delay_config, *range, operation, header->time_scale);
-    if (experiment == hbfsim::device::EvalDelayAction::Reject) {
-        (void)system_fetch_add(&__hbfsim_eval_delay_counters.rejected_accesses, 1);
+    // Nothing to model in this call (every lane out of range, unsupported or
+    // unbound): no grouping, no request.
+    if (__all_sync(entry, decided)) {
         if (accounting) {
-            account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_bytes,
-                        intersection);
+            account_warp(entry, lane_class, bytes,
+                         static_cast<std::uint32_t>(intersection), false, false);
         }
-        return fail(address, RequestStatus::Unsupported);
+        __syncwarp(entry);
+        return early;
     }
 
-    const auto logical_page = media.logical_address / media.bytes;
-    const auto active = __activemask();
-    const auto same_range = __match_any_sync(active, range->range_id);
-    const auto same_page_low = __match_any_sync(
-        active, static_cast<std::uint32_t>(logical_page));
-    const auto same_page_high = __match_any_sync(
-        active, static_cast<std::uint32_t>(logical_page >> 32));
-    const auto group = same_range & same_page_low & same_page_high;
+    // Page groups over the whole call: lanes of one range and one page share
+    // one request. Decided lanes get a key no other lane has.
+    const auto logical_page = decided ? 0ULL : media.logical_address / media.bytes;
+    const std::uint64_t range_key =
+        decided ? (1ULL << 32) : static_cast<std::uint64_t>(range->range_id);
+    const std::uint64_t page_key = decided ? ~0ULL - lane_id() : logical_page;
+    const auto group = __match_any_sync(entry, range_key) &
+                       __match_any_sync(entry, page_key);
     const auto leader = __ffs(static_cast<int>(group)) - 1;
     CompletionResult resolution{.status = RequestStatus::Ready};
-    if (static_cast<int>(lane_id()) == leader) {
+    if (!decided && static_cast<int>(lane_id()) == leader) {
         auto* mutable_header = const_cast<SharedControlHeader*>(header);
         if (experiment == hbfsim::device::EvalDelayAction::Apply) {
             // This synchronous experiment isolates only fixed added latency;
@@ -1291,56 +1763,72 @@ __hbfsim_resolve(std::uint64_t address, std::uint32_t bytes,
         }
 #endif
         else {
-            resolution = range->mode == 1 && header->timing_model != 0
-                         ? resolve_fast_or_hybrid(mutable_header, timing_state, *range, media, operation)
+            resolution = range->mode == 1 && config->timing_model != 0
+                         ? resolve_fast_or_hybrid(mutable_header, config, timing_state, *range, media, operation)
                          : resolve_leader(mutable_header, timing_state, *range, media, operation);
         }
     }
-    auto status = __shfl_sync(
+    const auto status = __shfl_sync(
         group, static_cast<std::uint32_t>(resolution.status), leader);
     const auto admitted = __shfl_sync(group, resolution.admitted, leader);
-    if (accounting) {
-        if (admitted != 0) {
-            account_add(&__hbfsim_access_accounting_counters.modeled_admitted_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.modeled_admitted_bytes,
-                        intersection);
-            if (status == static_cast<std::uint32_t>(RequestStatus::Ready))
-                account_add(&__hbfsim_access_accounting_counters.service_completed_accesses, 1);
-            else
-                account_add(&__hbfsim_access_accounting_counters.failed_after_issue_accesses, 1);
-            if (status == static_cast<std::uint32_t>(RequestStatus::Ready))
-                account_add(&__hbfsim_access_accounting_counters.service_completed_bytes,
-                            intersection);
-            else
-                account_add(&__hbfsim_access_accounting_counters.failed_after_issue_bytes,
-                            intersection);
-        } else if (status == static_cast<std::uint32_t>(RequestStatus::Unsupported)) {
-            account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.unsupported_preissue_bytes,
-                        intersection);
-        } else {
-            account_add(&__hbfsim_access_accounting_counters.failed_preissue_accesses, 1);
-            account_add(&__hbfsim_access_accounting_counters.failed_preissue_bytes,
-                        intersection);
-        }
-        if (static_cast<int>(lane_id()) == leader && admitted != 0)
-            account_add(&__hbfsim_access_accounting_counters.service_requests, 1);
-    }
     const auto frame = __shfl_sync(group, resolution.frame_address, leader);
-    if (status != static_cast<std::uint32_t>(RequestStatus::Ready)) {
-        return {.address = address, .status = status, .reserved = 0};
+    const auto launch_filtered =
+        __shfl_sync(group, resolution.launch_filtered, leader);
+    {
+        // The warp waits as long as its longest page group: fold that charge
+        // into the warp's cumulative wait for critical_wait_ns.
+        const auto charged = resolution.charged_wait_ns;
+        const auto charged32 = static_cast<std::uint32_t>(
+            charged < 0xffffffffULL ? charged : 0xffffffffULL);
+        const auto step = __reduce_max_sync(
+            entry, decided ? 0U : __shfl_sync(group, charged32, leader));
+        const auto holders = __ballot_sync(entry, !decided && timing_state != nullptr);
+        if (step != 0 && holders != 0 &&
+            static_cast<int>(lane_id()) == __ffs(static_cast<int>(holders)) - 1) {
+            record_warp_critical_wait(timing_state, step);
+        }
     }
-    const auto translated =
-        hbfsim::device::resolved_address(*range, address, frame);
-    if (translated == 0) {
-        if (accounting)
-            account_add(&__hbfsim_access_accounting_counters.translation_failed_accesses, 1);
-        if (accounting)
-            account_add(&__hbfsim_access_accounting_counters.translation_failed_bytes,
-                        intersection);
-        return fail(address, RequestStatus::CopyError);
+    ResolveResult result = early;
+    bool translation_failed = false;
+    if (!decided) {
+        if (admitted != 0) {
+            lane_class = status == static_cast<std::uint32_t>(RequestStatus::Ready)
+                             ? LaneClass::ModeledCompleted
+                             : LaneClass::ModeledFailed;
+        } else {
+            lane_class = status == static_cast<std::uint32_t>(RequestStatus::Unsupported)
+                             ? LaneClass::UnsupportedPreissue
+                             : LaneClass::FailedPreissue;
+        }
+        if (status != static_cast<std::uint32_t>(RequestStatus::Ready)) {
+            result = {.address = address, .status = status, .reserved = 0};
+        } else {
+            const auto translated =
+                hbfsim::device::resolved_address(*range, address, frame);
+            translation_failed = translated == 0;
+            result = translation_failed
+                         ? fail(address, RequestStatus::CopyError)
+                         : ResolveResult{
+                               .address = translated,
+                               .status = status,
+                               .reserved = mark_word(
+                                   launch_filtered != 0 && range->mode == 1
+                                       ? hbfsim::fast_prefilter::LaneOutcome::FilteredReady
+                                       : hbfsim::fast_prefilter::LaneOutcome::Other)};
+        }
     }
-    return {.address = translated, .status = status, .reserved = 0};
+    if (accounting) {
+        account_warp(entry, lane_class, bytes,
+                     static_cast<std::uint32_t>(intersection),
+                     !decided && static_cast<int>(lane_id()) == leader && admitted != 0,
+                     translation_failed);
+    }
+    // Leave as converged as the warp entered: a lane still inside an atomic
+    // above (the critical-wait record, a group leader's counters) would
+    // otherwise make the next call's entry mask a partial warp and split its
+    // page groups into extra requests.
+    __syncwarp(entry);
+    return result;
 }
 
 extern "C" __device__ void __hbfsim_fault(std::uint32_t status)
@@ -1364,6 +1852,73 @@ extern "C" __device__ void __hbfsim_fault(std::uint32_t status)
     // the record when those pointers were validated.
     first_fault_record(nullptr, nullptr, 0, observed);
     asm volatile("trap;");
+}
+
+// Device half of an architecture-pool prefetch: for every page of
+// [address, address + bytes) inside one registered TIMING range whose pool sits
+// behind the HBM cache, reserve pool bandwidth now and record the fill's ready
+// time in the cache tag (hbfsim::arch::arch_prefetch_page). A later demand
+// access to such a page waits only for what is left of the fill. One calling
+// thread walks the pages in order. Returns a RequestStatus value: Ready, or
+// Unsupported when there is no valid table, no such range, or the pool is not
+// cached. The host-side launch (hbfsim_prefetch_async) is not part of this
+// helper.
+extern "C" __device__ std::uint32_t
+__hbfsim_arch_prefetch_v1(std::uint64_t address, std::uint64_t bytes)
+{
+    constexpr auto kUnsupported = static_cast<std::uint32_t>(RequestStatus::Unsupported);
+    const auto control_address =
+        system_acquire(reinterpret_cast<const unsigned long long*>(
+            &__hbfsim_control));
+    const auto expected_generation =
+        system_acquire(reinterpret_cast<const unsigned long long*>(
+            &__hbfsim_control_generation));
+    if (control_address == 0 || expected_generation == 0 || bytes == 0 ||
+        address > UINT64_MAX - bytes) {
+        return kUnsupported;
+    }
+    const auto* header = reinterpret_cast<const SharedControlHeader*>(
+        static_cast<std::uintptr_t>(control_address));
+    if (header->magic != hbfsim::device::kControlMagic ||
+        header->abi_version != hbfsim::device::kControlAbiVersion ||
+        header->time_scale == 0 ||
+        system_acquire(&header->control_generation) != expected_generation) {
+        return kUnsupported;
+    }
+    const auto pools = arch_pool_lookup(header);
+    const auto count = system_acquire(&header->range_count);
+    if (pools.table == nullptr || count > hbfsim::device::kRangeCapacity) {
+        return kUnsupported;
+    }
+    const auto* ranges = reinterpret_cast<const SharedRangeRecord*>(
+        reinterpret_cast<const std::byte*>(header) + header->range_offset);
+    const auto* range = find_range(ranges, count, address);
+    if (range == nullptr || range->mode != 1 || range->page_bytes == 0 ||
+        address < range->base || address - range->base >= range->length ||
+        bytes > range->length - (address - range->base)) {
+        return kUnsupported;
+    }
+    const auto pool = hbfsim::arch::select_pool(*pools.table, range->reserved1);
+    if (!pool.valid) {
+        return kUnsupported;
+    }
+    hbfsim::arch::DeviceArchOps ops{};
+    const auto first = (address - range->base) / range->page_bytes;
+    const auto last = (address - range->base + bytes - 1) / range->page_bytes;
+    for (auto index = first; index <= last; ++index) {
+        const auto media = hbfsim::device::media_descriptor(
+            *range, range->base + index * range->page_bytes, 1, 0);
+        if (!media.valid) {
+            return kUnsupported;
+        }
+        const auto outcome = hbfsim::arch::arch_prefetch_page(
+            ops, *pools.table, pool.index, media.logical_address / media.bytes,
+            media.bytes, gpu_time_ns(), header->time_scale);
+        if (!outcome.valid) {
+            return kUnsupported;
+        }
+    }
+    return static_cast<std::uint32_t>(RequestStatus::Ready);
 }
 
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES) && HBFSIM_ENABLE_TIMING_FUTURES
@@ -1669,7 +2224,8 @@ __device__ void future_account(SharedControlHeader* h,const future::DeviceTiming
             (void)system_fetch_add(&c.groups_completed,1);
             // The issue-time leader accounts once; there is no wait-time
             // collective with a mask whose lanes may have diverged.
-            if (h) {
+            // Pool mode accounts per pool in the ArchPoolTable at issue time.
+            if (h && arch_pool_lookup(h).state==hbfsim::arch::TableState::Absent) {
                 const auto* ranges=reinterpret_cast<const SharedRangeRecord*>(
                     reinterpret_cast<const std::byte*>(h)+h->range_offset);
                 const auto* range=find_range(ranges,system_acquire(&h->range_count),f.original_address);
@@ -1828,9 +2384,36 @@ __hbfsim_timing_future_issue_v1(std::uint64_t address,std::uint32_t bytes,
             if(system_compare_exchange(&counters.next_reservation,expected,id+1)) {reservation=id;break;}
             id=expected;
         }
+        // Pool mode: the ready time comes from the ArchPoolTable instead of
+        // the single fast_channel_tail_ns reservation below.
+        const auto pools=arch_pool_lookup(h);
+        if (status==tf::kPending && pools.state==hbfsim::arch::TableState::Invalid)
+            status=tf::kUnsupported;
+        if (status==tf::kPending && pools.table) {
+            const auto pool=hbfsim::arch::select_pool(*pools.table,range->reserved1);
+            hbfsim::arch::DeviceArchOps ops{};
+            const auto outcome=pool.valid
+                ? hbfsim::arch::arch_access(ops,*pools.table,pool.index,page,media.bytes,0,
+                      arrival,grid_epoch(),h->time_scale)
+                : hbfsim::arch::AccessOutcome{};
+            if (!outcome.valid) {
+                status=tf::kUnsupported;
+            } else {
+#if defined(HBFSIM_ENABLE_EVAL_FUTURE_DELAY_DIAGNOSTIC) && \
+    HBFSIM_ENABLE_EVAL_FUTURE_DELAY_DIAGNOSTIC
+                ready=diagnostic_record
+                    ? arrival+diagnostic_record->configured_delay_ns
+                    : outcome.ready_ns;
+#else
+                ready=outcome.ready_ns;
+#endif
+                (void)system_fetch_add(&h->fast_request_sequence,1);
+                (void)system_fetch_add(&counters.groups_issued,1);
+            }
+        }
         auto tail=system_acquire(&h->fast_channel_tail_ns);
         const auto transfer=hbfsim::device::fast_transfer_ns(media.bytes,h->aggregate_bandwidth_bytes_per_s);
-        while (status==tf::kPending) {
+        while (!pools.table && status==tf::kPending) {
             const auto now=EvalDelayClock{}();
             if ((status=future_liveness(h,f.control_generation,now,&watch))!=0) break;
             if (now>=deadline) {status=tf::kTimeout;break;}
@@ -1980,3 +2563,338 @@ __hbfsim_timing_future_wait_v1(hbfsim::timing_future::DeviceTimingFutureV1* f,
     }
 }
 #endif
+
+
+// --------------------------------------------------------------- FAST settle
+// Entry points of the settle mode (include/hbfsim/fast_settle.hpp): the PTX
+// pass calls __hbfsim_settle_enter once per thread at the top of an entry
+// kernel and __hbfsim_settle_exit before every return. Loads in between log
+// their first touch of a page inline (no call, no wait).
+
+namespace {
+
+namespace settle = hbfsim::fast_settle;
+
+constexpr std::uint64_t kSettleLivenessPollNs = 10'000'000;
+
+// The device timing state through the helper's cache with plain loads: every
+// field read here is written by the host before the launch (or by an earlier
+// launch), so no acquire is needed. A miss takes the helper's lookup.
+__device__ hbfsim::device::DeviceTimingState* settle_timing_state(
+    std::uint64_t control_address, std::uint64_t generation)
+{
+    const auto* cache = reinterpret_cast<const volatile unsigned long long*>(
+        __hbfsim_device_state_cache);
+    if (cache[0] == control_address && cache[1] == generation && cache[2] != 0) {
+        auto* state = reinterpret_cast<hbfsim::device::DeviceTimingState*>(
+            static_cast<std::uintptr_t>(cache[2]));
+        const auto* fields = reinterpret_cast<const volatile std::uint64_t*>(state);
+        if (fields[0] == hbfsim::device::kDeviceTimingStateMagic &&
+            fields[1] == generation &&
+            *reinterpret_cast<const volatile std::uint64_t*>(&state->poisoned) == 0) {
+            return state;
+        }
+    }
+    return cached_timing_state(control_address, generation);
+}
+
+// The settle area the host published for this control generation, or null.
+__device__ settle::Area* settle_area_of(
+    const hbfsim::device::DeviceTimingState* state, std::uint64_t generation)
+{
+    const auto* snapshot = control_snapshot_of(state);
+    const auto address =
+        *reinterpret_cast<const volatile std::uint64_t*>(&snapshot->head.fast_area_address);
+    if (address == 0) {
+        return nullptr;
+    }
+    auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(address));
+    const auto* fields =
+        reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor);
+    return fields[0] == settle::kDescriptorMagic && fields[1] == generation
+               ? area
+               : nullptr;
+}
+
+__device__ std::uint64_t device_load(const std::uint64_t* address)
+{
+    return *reinterpret_cast<const volatile std::uint64_t*>(address);
+}
+
+// Runs in one thread: the last warp of a launch to finish.
+// registers: the native kernel's registers per thread (0 = unknown).
+__device__ __noinline__ void settle_launch(settle::Area* area,
+                                           settle::LaunchSlot* slot,
+                                           std::uint64_t grid,
+                                           std::uint64_t threads,
+                                           std::uint32_t registers)
+{
+    const auto pages = device_load(&slot->pages) + (device_load(&slot->packed) >> 32);
+    const auto warp_chain = device_load(&slot->chain);
+    const std::uint64_t block_threads =
+        static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z;
+    // Waves of the blocks that read a registered page: a block that returns
+    // before any such load frees its slot at once and forms no wave.
+    const auto busy_threads = device_load(&slot->busy_threads);
+    const std::uint64_t blocks =
+        busy_threads != 0 ? (busy_threads + block_threads - 1) / block_threads
+                          : static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
+    // Shared memory of this block, static + dynamic, for the occupancy limit.
+    std::uint32_t block_smem = 0;
+    asm volatile("mov.u32 %0, %%total_smem_size;" : "=r"(block_smem));
+    const auto waves = settle::launch_waves(
+        blocks, block_threads, block_smem, registers,
+        settle::DeviceLimits{area->descriptor.sm_count, area->descriptor.max_threads_per_sm,
+                             area->descriptor.max_blocks_per_sm,
+                             area->descriptor.max_smem_per_sm,
+                             area->descriptor.reserved_smem_per_block,
+                             area->descriptor.max_regs_per_sm});
+    const auto chain = settle::sat_mul64(warp_chain, waves);
+    const auto accesses = device_load(&slot->accesses);
+    const auto access_bytes = device_load(&slot->access_bytes);
+    // The slot is reused by launch grid + kLaunchSlots.
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->accesses) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->busy_threads) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->access_bytes) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->packed) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->pages) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->chain) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->threads) = 0;
+    const settle::Descriptor descriptor = area->descriptor;
+    const auto delay = settle::settle_delay_ns(descriptor, pages, chain);
+
+    const auto control_address = module_constant(&__hbfsim_control);
+    const auto generation = module_constant(&__hbfsim_control_generation);
+    auto* header = reinterpret_cast<SharedControlHeader*>(
+        static_cast<std::uintptr_t>(control_address));
+    auto* state = cached_timing_state(control_address, generation);
+    std::uint32_t flags = 0;
+    if (state != nullptr) {
+        const auto* snapshot = control_snapshot_of(state);
+        const auto view = open_control_snapshot(snapshot, control_address, generation);
+        flags = view.usable ? view.header->reserved0
+                            : system_acquire(&header->reserved0);
+    } else {
+        flags = system_acquire(&header->reserved0);
+    }
+    const bool zero = (flags & hbfsim::control_flags::kZeroInjectedWait) != 0;
+    const bool apply = !zero && delay != 0 &&
+                       descriptor.mode == static_cast<std::uint32_t>(settle::Mode::Apply);
+    const auto begin = gpu_time_ns();
+    auto end = begin;
+    bool timed_out = false;
+    if (apply) {
+        const auto target = hbfsim::device::saturating_add(begin, delay);
+        const auto deadline =
+            hbfsim::device::saturating_add(begin, descriptor.request_timeout_ns);
+        auto next_poll = hbfsim::device::saturating_add(begin, kSettleLivenessPollNs);
+        for (;;) {
+            const auto now = gpu_time_ns();
+            if (now >= target) {
+                end = now;
+                break;
+            }
+            if (descriptor.request_timeout_ns != 0 && now >= deadline) {
+                end = now;
+                timed_out = true;
+                break;
+            }
+            if (now >= next_poll) {
+                next_poll = hbfsim::device::saturating_add(now, kSettleLivenessPollNs);
+                if (system_acquire(&header->shutdown) != 0 ||
+                    system_acquire(&header->fault) != 0) {
+                    end = now;
+                    timed_out = true;
+                    break;
+                }
+            }
+            const auto nap = hbfsim::device::wait_sleep_ns(
+                now, target, kWaitBackoffCapNs, kWaitSpinFloorNs);
+            if (nap != 0) {
+                __nanosleep(nap);
+            }
+        }
+    }
+    const auto realized = end - begin;
+
+    auto& totals = area->totals;
+    const auto sequence = device_fetch_add(&totals.launches, 1);
+    (void)device_fetch_add(&totals.pages, pages);
+    (void)device_fetch_add(&totals.delay_ns, delay);
+    (void)device_fetch_add(&totals.realized_ns, realized);
+    if (timed_out) {
+        (void)device_fetch_add(&totals.timeouts, 1);
+    }
+    atomicMax(reinterpret_cast<unsigned long long*>(&totals.max_chain),
+              static_cast<unsigned long long>(chain));
+    auto& record = area->records[sequence % settle::kRecordSlots];
+    record.grid = grid;
+    record.pages = pages;
+    record.chain = chain;
+    record.delay_ns = delay;
+    record.realized_ns = realized;
+    record.settle_begin_ns = begin;
+    record.applied = apply ? 1U : 0U;
+    record.waves = static_cast<std::uint32_t>(waves);
+    __threadfence();
+    *reinterpret_cast<volatile std::uint64_t*>(&record.sequence) = sequence + 1;
+
+    if (access_accounting_enabled()) {
+        // Settle mode counts the loads that read a registered page: each is
+        // admitted and completed (the delay is charged per launch), and each
+        // first-touched page is one service request. Loads outside every
+        // range are not counted (supported/out-of-range counters stay 0).
+        auto& counters = __hbfsim_access_accounting_counters;
+        (void)system_fetch_add(&counters.in_range_accesses, accesses);
+        (void)system_fetch_add(&counters.in_range_intersection_bytes, access_bytes);
+        (void)system_fetch_add(&counters.modeled_admitted_accesses, accesses);
+        (void)system_fetch_add(&counters.modeled_admitted_bytes, access_bytes);
+        (void)system_fetch_add(&counters.service_completed_accesses, accesses);
+        (void)system_fetch_add(&counters.service_completed_bytes, access_bytes);
+        (void)system_fetch_add(&counters.service_requests, pages);
+    }
+    if (state != nullptr) {
+        (void)device_fetch_add(&state->fast_requests, pages);
+        (void)device_fetch_add(
+            &state->fast_modeled_ns,
+            settle::sat_mul64(pages, descriptor.unscaled_page_service_ns));
+        if (delay != 0) {
+            (void)device_fetch_add(&state->wait_events, 1);
+            (void)device_fetch_add(&state->charged_wait_ns, delay);
+            (void)device_fetch_add(&state->critical_wait_ns, delay);
+        }
+        if (realized != 0) {
+            (void)device_fetch_add(&state->realized_wait_ns, realized);
+        }
+    }
+}
+
+}  // namespace
+
+struct alignas(8) HbfsimSettleView {
+    std::uint64_t begin;
+    std::uint64_t span;
+    std::uint64_t states;
+    std::uint64_t area;
+    std::uint32_t epoch;
+    std::uint32_t shift;
+};
+static_assert(sizeof(HbfsimSettleView) == 40);
+
+// The page-state view of this launch. An unbound module (no control alias)
+// gets an empty view: its loads keep native semantics, as with the helper.
+// A bound module without a usable settle area traps: settle mode cannot model
+// this configuration and must not run it silently unmodeled.
+extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter()
+{
+    // One lane of each converged group looks the view up; the others take
+    // it by shuffle (the view is the same for every thread of the launch).
+    const auto mask = __activemask();
+    const auto leader = __ffs(static_cast<int>(mask)) - 1;
+    HbfsimSettleView view{};
+    std::uint32_t fault = 0;
+    if (static_cast<int>(lane_id()) == leader) {
+        const auto control_address = module_constant(&__hbfsim_control);
+        const auto generation = module_constant(&__hbfsim_control_generation);
+        if (control_address != 0 && generation != 0) {
+            auto* state = settle_timing_state(control_address, generation);
+            auto* area = state != nullptr ? settle_area_of(state, generation) : nullptr;
+            if (area == nullptr) {
+                fault = 1;
+            } else {
+                const auto& d = area->descriptor;
+                view.begin = d.hull_begin;
+                view.shift = d.page_shift;
+                view.span = d.hull_pages << d.page_shift;
+                view.states = d.page_states;
+                view.area = reinterpret_cast<std::uintptr_t>(area);
+                view.epoch = settle::epoch_of(grid_epoch());
+            }
+        }
+    }
+    if (__shfl_sync(mask, fault, leader) != 0) {
+        __hbfsim_fault(static_cast<std::uint32_t>(RequestStatus::Unsupported));
+    }
+    view.begin = __shfl_sync(mask, view.begin, leader);
+    view.span = __shfl_sync(mask, view.span, leader);
+    view.states = __shfl_sync(mask, view.states, leader);
+    view.area = __shfl_sync(mask, view.area, leader);
+    view.epoch = __shfl_sync(mask, view.epoch, leader);
+    view.shift = __shfl_sync(mask, view.shift, leader);
+    return view;
+}
+
+// Called by every thread before it returns: one lane per converged group adds
+// the group's first touches and longest chain to the launch slot and counts
+// its threads; the lane that completes the count settles the launch.
+// registers: the native kernel's registers per thread, an immediate the pass
+// read with ptxas (0 = unknown: the waves ignore the register limit).
+extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
+    std::uint32_t chain, std::uint32_t pages, std::uint32_t accesses,
+    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address)
+{
+    if (area_address == 0) {
+        return;
+    }
+    const auto mask = __activemask();
+    const auto longest = __reduce_max_sync(mask, chain);
+    const auto touched = __reduce_add_sync(mask, pages);
+    // In-range loads and bytes for the request accounting; 64-bit sums of
+    // the lanes' 32-bit counts (two 16-bit halves each, as account_cohort).
+    const auto group_accesses =
+        static_cast<std::uint64_t>(__reduce_add_sync(mask, accesses & 0xffffU)) +
+        (static_cast<std::uint64_t>(__reduce_add_sync(mask, accesses >> 16)) << 16);
+    const auto group_bytes =
+        static_cast<std::uint64_t>(__reduce_add_sync(mask, access_bytes & 0xffffU)) +
+        (static_cast<std::uint64_t>(__reduce_add_sync(mask, access_bytes >> 16)) << 16);
+    const auto busy = __popc(__ballot_sync(mask, accesses != 0));
+    if (static_cast<int>(lane_id()) != __ffs(static_cast<int>(mask)) - 1) {
+        return;
+    }
+    auto* area = reinterpret_cast<settle::Area*>(
+        static_cast<std::uintptr_t>(area_address));
+    const auto grid = grid_epoch();
+    auto* slot = &area->slots[grid % settle::kLaunchSlots];
+    // Request accounting (module-local, off unless the driver enabled it):
+    // the slot collects the launch's in-range loads; the settling thread
+    // adds them to the module's counters once.
+    if (busy != 0) {
+        (void)device_fetch_add(&slot->busy_threads, static_cast<std::uint64_t>(busy));
+    }
+    if (group_accesses != 0 && access_accounting_enabled()) {
+        (void)device_fetch_add(&slot->accesses, group_accesses);
+        (void)device_fetch_add(&slot->access_bytes, group_bytes);
+    }
+    // Raise the launch's longest warp chain only when this group's is longer
+    // than what the slot already holds (most groups' chains are equal).
+    if (longest != 0 &&
+        longest > *reinterpret_cast<const volatile std::uint64_t*>(&slot->chain)) {
+        atomicMax(reinterpret_cast<unsigned long long*>(&slot->chain),
+                  static_cast<unsigned long long>(longest));
+    }
+    const auto threads =
+        static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z *
+        (static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z);
+    const std::uint64_t arrivals = __popc(mask);
+    if (threads < (1ULL << 32)) {
+        // One atomic: first touches in the high half, threads in the low
+        // half. acq_rel orders the chain update above before the count, so
+        // the group that completes the count sees every chain.
+        const auto add = (static_cast<std::uint64_t>(touched) << 32) | arrivals;
+        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device> packed(slot->packed);
+        const auto now = packed.fetch_add(add, cuda::memory_order_acq_rel) + add;
+        if ((now & 0xffffffffULL) != threads) {
+            return;
+        }
+    } else {
+        __threadfence();
+        if (touched != 0) {
+            (void)device_fetch_add(&slot->pages, touched);
+        }
+        if (device_fetch_add(&slot->threads, arrivals) + arrivals != threads) {
+            return;
+        }
+    }
+    __threadfence();
+    settle_launch(area, slot, grid, threads, registers);
+}

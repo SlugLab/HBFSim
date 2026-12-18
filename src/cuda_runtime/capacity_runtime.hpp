@@ -43,7 +43,8 @@ class CapacityRuntime {
   public:
     static std::unique_ptr<CapacityRuntime> create(
         const Profile& profile, host_service::ControlView control,
-        std::uintptr_t cuda_context, int device_ordinal);
+        std::uintptr_t cuda_context, int device_ordinal,
+        host_service::CapacityProgramObligationTable* obligations = nullptr);
 
     ~CapacityRuntime();
     CapacityRuntime(const CapacityRuntime&) = delete;
@@ -55,6 +56,9 @@ class CapacityRuntime {
         host_service::CapacityPageService::ModelProgram model_program,
         std::optional<std::uint32_t> range_id = std::nullopt);
     void stop();
+    RequestStatus stop_until(std::chrono::steady_clock::time_point deadline);
+    RequestStatus flush_until(host_service::CapacityPageService::ModelProgram model_program,
+        std::optional<std::uint32_t> range_id, std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] CapacityRuntimeStats stats();
     [[nodiscard]] bool release_cuda_resources() noexcept;
 
@@ -79,7 +83,8 @@ class CapacityRuntime {
 
     CapacityRuntime(const Profile& profile,
                     host_service::ControlView control,
-                    std::uintptr_t cuda_context, int device_ordinal);
+                    std::uintptr_t cuda_context, int device_ordinal,
+                    host_service::CapacityProgramObligationTable* obligations);
 
     static bool start_worker(void* opaque) noexcept;
     static void stop_worker(void* opaque) noexcept;
@@ -94,7 +99,6 @@ class CapacityRuntime {
     std::uintptr_t transfer_stream_{0};
     CudaVmmDriver driver_;
     bool stats_enabled_{false};
-    std::size_t vmm_granularity_{0};
     VmmFramePool vmm_;
     HbmCache cache_;
     host_service::CapacityBackingRouter router_;

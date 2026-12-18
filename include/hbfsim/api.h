@@ -63,6 +63,20 @@ typedef struct hbfsim_stats {
     uint64_t fast_modeled_ns;
 } hbfsim_stats;
 
+/* Wait counters of the GPU-local FAST path, monotonic per context; read before
+ * and after a request and subtract. charged_wait_ns and realized_wait_ns are
+ * sums over page groups and overlap across warps: they are not wall time.
+ * critical_wait_ns is, summed over launches, the largest cumulative charged
+ * wait of a single warp in the launch, the part that lengthens a kernel.
+ * Under HBFSIM_HBF_WAIT_MODE=zero_injected the charge is still counted and
+ * realized_wait_ns stays 0. */
+typedef struct hbfsim_wait_stats {
+    uint64_t wait_events;
+    uint64_t charged_wait_ns;
+    uint64_t realized_wait_ns;
+    uint64_t critical_wait_ns;
+} hbfsim_wait_stats;
+
 #define HBFSIM_CAPACITY_STATS_V1_VERSION 1u
 typedef struct hbfsim_capacity_stats_v1 {
     uint32_t struct_size;
@@ -101,6 +115,9 @@ int hbfsim_map_file(hbfsim_context* context, const char* path,
                     void** logical_device_ptr_out);
 int hbfsim_flush(hbfsim_context* context);
 int hbfsim_get_stats(hbfsim_context* context, hbfsim_stats* out);
+/* HBFSIM_UNSUPPORTED on a host-native-atomic device, which keeps no wait
+ * counters. */
+int hbfsim_get_wait_stats(hbfsim_context* context, hbfsim_wait_stats* out);
 int hbfsim_get_capacity_stats_v1(hbfsim_context* context,
                                  hbfsim_capacity_stats_v1* out);
 int hbfsim_unregister(hbfsim_context* context, void* range_base);

@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""CPU test of SASS discovery and recovered-kernel binding logic in the agent.
+
+Prepares the patched bpftime source (patches/bpftime, in name order) and
+compiles attach/nv_attach_impl/sass_recovered_binding.hpp, the logic the
+agent's cuModuleLoadData*/cuModuleGetFunction/cuLaunchKernel hooks call, with
+a fake driver: byte images built here stand for what an application hands to
+cuModuleLoadData.
+
+Checked:
+- discovery: a PTX-less ELF or fatbin image is saved once as <sha256>.bin with
+  exactly its bytes and one discovery.jsonl line; a PTX image or a fatbin with
+  a PTX member is not saved; function and unmodeled-launch lines are written
+  once per (kernel, image);
+- binding lookup in recovered-variants.json by (kernel, image sha256): only a
+  variant whose admission passed is bound;
+- launch parameters: the original kernelParams are packed with the original
+  layout, the recovered kernel gets pointers into that block through the
+  parameter byte map, and a launch outside the admitted domain (another
+  scalar, block or grid) is refused while a different pointer is accepted.
+No CUDA and no GPU.
+"""
+import argparse
+import pathlib
+import subprocess
+import tempfile
+
+HARNESS = r'''
+#include "json.hpp"
+#include "sass_recovered_binding.hpp"
+#include <cassert>
+#include <iostream>
+#include <openssl/sha.h>
+
+using json = nlohmann::json;
+using namespace hbfsim_sass;
+
+static std::string sha(const void *p, std::size_t n) {
+    unsigned char d[32]; SHA256(static_cast<const unsigned char *>(p), n, d);
+    static const char *x = "0123456789abcdef"; std::string s;
+    for (auto b : d) { s += x[b >> 4]; s += x[b & 15]; }
+    return s;
+}
+static void need(bool ok, const char *what) {
+    if (!ok) { std::cerr << "FAIL: " << what << "\n"; std::exit(1); }
+}
+static std::size_t lines(const std::filesystem::path &p) {
+    std::ifstream in(p); std::size_t n = 0; std::string l;
+    while (std::getline(in, l)) ++n;
+    return n;
+}
+// 64-bit ELF: header, 0x30 bytes of section data at 0x40, two section headers at 0x70.
+static std::vector<unsigned char> fake_elf() {
+    std::vector<unsigned char> e(0x70 + 2 * 0x40, 0);
+    e[0] = 0x7f; e[1] = 'E'; e[2] = 'L'; e[3] = 'F'; e[4] = 2; e[5] = 1;
+    std::uint64_t shoff = 0x70; std::memcpy(&e[0x28], &shoff, 8);
+    std::uint16_t shentsize = 0x40, shnum = 2; std::memcpy(&e[0x3a], &shentsize, 2); std::memcpy(&e[0x3c], &shnum, 2);
+    std::uint32_t progbits = 1; std::uint64_t off = 0x40, size = 0x30;
+    std::memcpy(&e[0x70 + 0x40 + 4], &progbits, 4); std::memcpy(&e[0x70 + 0x40 + 0x18], &off, 8);
+    std::memcpy(&e[0x70 + 0x40 + 0x20], &size, 8);
+    for (int i = 0; i < 0x30; ++i) e[0x40 + i] = static_cast<unsigned char>(i * 7 + 1);
+    return e;
+}
+static std::vector<unsigned char> fake_fatbin(std::uint16_t kind, const std::vector<unsigned char> &member) {
+    std::vector<unsigned char> f(16 + 64, 0);
+    std::uint32_t magic = 0xBA55ED50u; std::uint16_t version = 1, header = 16;
+    std::uint64_t payload = 64 + member.size();
+    std::memcpy(&f[0], &magic, 4); std::memcpy(&f[4], &version, 2); std::memcpy(&f[6], &header, 2); std::memcpy(&f[8], &payload, 8);
+    std::uint32_t entry_header = 64; std::uint64_t entry_size = member.size();
+    std::memcpy(&f[16], &kind, 2); std::memcpy(&f[16 + 4], &entry_header, 4); std::memcpy(&f[16 + 8], &entry_size, 8);
+    f.insert(f.end(), member.begin(), member.end());
+    f.resize(f.size() + 32, 0xEE); // bytes after the image are not part of it
+    return f;
+}
+
+int main(int argc, char **argv) {
+    const std::filesystem::path dir(argv[1]);
+    discovery d(dir, sha);
+    auto elf = fake_elf();
+    const auto elf_bytes = elf.size();
+    elf.resize(elf.size() + 64, 0xEE);
+    auto info = inspect_image(elf.data());
+    need(info.format == image_format::elf && info.bytes == elf_bytes && !info.has_ptx, "ELF image size");
+    auto s1 = d.record_module(elf.data());
+    need(s1.has_value(), "PTX-less ELF image was not recorded");
+    need(*s1 == sha(elf.data(), elf_bytes), "image sha256 covers exactly the ELF bytes");
+    const auto saved = dir / (*s1 + ".bin");
+    need(std::filesystem::file_size(saved) == elf_bytes, "saved image has the image size");
+    need(lines(dir / "discovery.jsonl") == 1, "one module line");
+    need(d.record_module(elf.data()) == s1 && lines(dir / "discovery.jsonl") == 1, "image recorded once");
+    std::cout << "discovery: PTX-less ELF saved once as <sha256>.bin\n";
+
+    const char *ptx = ".version 8.7\n.target sm_120\n";
+    need(!d.record_module(ptx).has_value(), "PTX text image must not be recorded");
+    auto with_ptx = fake_fatbin(1, std::vector<unsigned char>(ptx, ptx + std::strlen(ptx)));
+    need(!d.record_module(with_ptx.data()).has_value(), "fatbin with a PTX member must not be recorded");
+    auto elf_only = fake_fatbin(2, fake_elf());
+    auto s2 = d.record_module(elf_only.data());
+    need(s2.has_value() && *s2 == sha(elf_only.data(), elf_only.size() - 32), "ELF-only fatbin recorded with its size");
+    need(lines(dir / "discovery.jsonl") == 2, "two module lines");
+    std::cout << "discovery: PTX image and fatbin with PTX are not saved; ELF-only fatbin is\n";
+
+    need(d.record_function("k", *s1) && !d.record_function("k", *s1), "function line once");
+    need(d.record_unmodeled_launch("k", *s1) && !d.record_unmodeled_launch("k", *s1), "unmodeled launch line once");
+    need(lines(dir / "discovery.jsonl") == 4, "function and unmodeled launch lines");
+    {
+        std::ifstream in(dir / "discovery.jsonl"); std::string l; std::size_t unmodeled = 0;
+        while (std::getline(in, l)) {
+            auto j = json::parse(l);
+            need(j["schema"] == "hbfsim.sass_discovery.v1", "line schema");
+            if (j["event"] == "unmodeled_launch") { ++unmodeled; need(j["image_sha256"] == *s1, "unmodeled launch names the image"); }
+        }
+        need(unmodeled == 1, "one unmodeled launch line");
+    }
+    std::cout << "discovery: unmodeled launch record carries the image sha256\n";
+
+    // Original kernel: (u64 out, u64 in, u32 hidden at 0x10, u32 n at 0x14); the
+    // recovered entry named slots so that 'param2' reads 8 bytes at 0x10.
+    json domain = {{"grid", {8, 1, 1}}, {"block", {256, 1, 1}}, {"shared_bytes", 0},
+                   {"pointer_offsets", {0, 8}},
+                   {"parameters_hex", "0000000000000000" "0000000000000000" "00080000" "08000000"}};
+    json manifest = {{"schema", "hbfsim.sass_recovered_variants.v1"}, {"variants", json::array({
+        {{"kernel", "k"}, {"source_image_sha256", *s1}, {"recovered_ptx", "a.recovered.ptx"},
+         {"recovered_ptx_sha256", std::string(64, 'a')},
+         {"admission", {{"status", "passed"}, {"domains", {domain}},
+                        {"parameter_byte_map", {{{"source_offset", 0}, {"bytes", 8}}, {{"source_offset", 8}, {"bytes", 8}},
+                                                {{"source_offset", 16}, {"bytes", 8}}}}}}},
+        {{"kernel", "k"}, {"source_image_sha256", *s2}, {"recovered_ptx", "b.recovered.ptx"},
+         {"recovered_ptx_sha256", std::string(64, 'b')}, {"admission", {{"status", "failed"}}}}})}};
+    variant v;
+    need(find_variant(manifest, "/r", "k", *s1, v) == lookup_status::found, "admitted variant found");
+    need(v.recovered_ptx == "/r/a.recovered.ptx" && v.byte_map.size() == 3, "variant fields");
+    variant w;
+    need(find_variant(manifest, "/r", "k", *s2, w) == lookup_status::not_admitted, "variant that failed admission is not bound");
+    need(find_variant(manifest, "/r", "other", *s1, w) == lookup_status::no_variant, "unknown kernel");
+    need(find_variant(manifest, "/r", "k", std::string(64, 'c'), w) == lookup_status::no_variant, "other image");
+    std::cout << "binding: only an admitted variant of the same (kernel, image) is bound\n";
+
+    std::uint64_t out = 0x7000, in = 0x8000; std::uint32_t hidden = 2048, n = 8;
+    void *params[] = {&out, &in, &hidden, &n};
+    const std::vector<std::pair<std::size_t, std::size_t>> layout{{0, 8}, {8, 8}, {16, 4}, {20, 4}};
+    auto packed = pack_parameters(params, layout);
+    unsigned grid[3] = {8, 1, 1}, block[3] = {256, 1, 1};
+    need(in_domain(v, grid, block, 0, packed), "launch in the admitted domain");
+    std::vector<void *> rec;
+    need(recovered_parameters(packed, v, rec) && rec.size() == 3, "recovered parameters");
+    need(*static_cast<std::uint64_t *>(rec[1]) == 0x8000, "slot 1 gets the original in pointer");
+    std::uint64_t slot2; std::memcpy(&slot2, rec[2], 8);
+    need(slot2 == (std::uint64_t(8) << 32 | 2048), "slot 2 reads the two u32 parameters at 0x10");
+    out = 0x9000;
+    need(in_domain(v, grid, block, 0, pack_parameters(params, layout)), "another pointer stays in the domain");
+    hidden = 1024;
+    need(!in_domain(v, grid, block, 0, pack_parameters(params, layout)), "another scalar leaves the domain");
+    hidden = 2048; block[0] = 128;
+    need(!in_domain(v, grid, block, 0, pack_parameters(params, layout)), "another block leaves the domain");
+    block[0] = 256; grid[0] = 4;
+    need(!in_domain(v, grid, block, 0, pack_parameters(params, layout)), "another grid leaves the domain");
+    std::cout << "binding: parameters follow the byte map; launches outside the admitted domain are refused\n";
+    return 0;
+}
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--bpftime', required=True, type=pathlib.Path)
+    parser.add_argument('--prepare', required=True, type=pathlib.Path)
+    parser.add_argument('--patch-dir', required=True, type=pathlib.Path)
+    parser.add_argument('--cxx', default='c++')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='hbfsim-sass-binding-') as tmp:
+        root = pathlib.Path(tmp)
+        source = root / 'bpftime-hbfsim-src'
+        subprocess.run(['cmake', f'-DBPFTIME_SOURCE={args.bpftime.resolve()}',
+                        f'-DPATCH_DIR={args.patch_dir.resolve()}', f'-DOUTPUT_SOURCE={source}',
+                        '-P', str(args.prepare.resolve())], check=True, stdout=subprocess.DEVNULL)
+        attach = source / 'attach/nv_attach_impl'
+        header = attach / 'sass_recovered_binding.hpp'
+        if not header.is_file():
+            raise SystemExit('FAIL: the patched agent has no attach/nv_attach_impl/sass_recovered_binding.hpp')
+        (root / 'harness.cpp').write_text(HARNESS)
+        binary = root / 'harness'
+        subprocess.run([args.cxx, '-std=c++20', '-O1', '-I', str(attach), '-I', str(source / 'third_party'),
+                        str(root / 'harness.cpp'), '-lcrypto', '-o', str(binary)], check=True)
+        subprocess.run([str(binary), str(root / 'discovery')], check=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -30,6 +31,20 @@ int control_copy_calls = 0;
 bool unload_fails = false;
 bool lifecycle_fails = false;
 std::atomic_int launch_count{0};
+std::atomic_int param_info_calls{0};
+// Prefetch-entry fixtures: module loads, cuModuleGetFunction, and the last
+// cuLaunchKernel (function, geometry, stream and the first N arguments read
+// as 64-bit values when a test asks for them).
+int module_load_count = 0;
+int capture_argument_count = 0;
+constexpr std::uintptr_t fake_function_value = 0x5100;
+std::string fake_function_name;
+void* last_launch_function = nullptr;
+unsigned int last_launch_grid[3]{};
+unsigned int last_launch_block[3]{};
+void* last_launch_stream = nullptr;
+std::uint64_t last_launch_arguments[8]{};
+int last_launch_argument_count = 0;
 int launch_error=0;
 int nested_launch_approval_mode=0;
 int nested_launch_approval_result=-1;
@@ -279,6 +294,7 @@ int cuModuleLoadDataEx(void** module, const void* image, unsigned int, void*,
         std::strcmp(image_name, "fail-a") == 0) {
         return 1;
     }
+    ++module_load_count;
     if(future_image_mode) {
         auto state=std::make_unique<FutureImage>();
         const std::string ptx(image_name);
@@ -501,9 +517,12 @@ int cuFuncGetName(const char** name, void* function)
     return 0;
 }
 
+int fakeCudaParamInfoCalls() { return param_info_calls.load(); }
+
 int cuFuncGetParamInfo(void*, std::size_t index, std::size_t* offset,
                        std::size_t* size)
 {
+    ++param_info_calls;
     if (!module_loaded || index != 0 || offset == nullptr || size == nullptr) {
         return 1;
     }
@@ -983,11 +1002,27 @@ int fakeCudaImplMemcpyDtoH(void* destination, std::uintptr_t source,
     return 0;
 }
 
-int cuLaunchKernel(void* function, unsigned int, unsigned int, unsigned int,
-                   unsigned int, unsigned int, unsigned int, unsigned int,
-                   void*, void** parameters, void** extra)
+int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y,
+                   unsigned int grid_z, unsigned int block_x,
+                   unsigned int block_y, unsigned int block_z, unsigned int,
+                   void* stream, void** parameters, void** extra)
 {
     ++launch_count;
+    last_launch_function = function;
+    last_launch_stream = stream;
+    last_launch_grid[0] = grid_x;
+    last_launch_grid[1] = grid_y;
+    last_launch_grid[2] = grid_z;
+    last_launch_block[0] = block_x;
+    last_launch_block[1] = block_y;
+    last_launch_block[2] = block_z;
+    last_launch_argument_count = 0;
+    for (int index = 0; parameters != nullptr && index < capture_argument_count;
+         ++index) {
+        last_launch_arguments[index] =
+            *static_cast<const std::uint64_t*>(parameters[index]);
+        last_launch_argument_count = index + 1;
+    }
     if (nested_launch_approval_mode != 0) {
         using approve_type = int (*)(void*, void**, void**);
         auto approve = reinterpret_cast<approve_type>(
@@ -1002,6 +1037,50 @@ int cuLaunchKernel(void* function, unsigned int, unsigned int, unsigned int,
                                : approve(nested_function, parameters, extra);
     }
     return launch_error;
+}
+
+int cuModuleGetFunction(void** function, void* module, const char* name)
+{
+    if (!module_loaded || function == nullptr || module == nullptr ||
+        name == nullptr) {
+        return 1;
+    }
+    fake_function_name = name;
+    *function = reinterpret_cast<void*>(fake_function_value);
+    return 0;
+}
+
+int fakeCudaModuleLoadCount()
+{
+    return module_load_count;
+}
+
+void fakeCudaCaptureLaunchArguments(int count)
+{
+    capture_argument_count = count < 0 ? 0 : count > 8 ? 8 : count;
+}
+
+int fakeCudaLastLaunch(void** function, unsigned int* grid, unsigned int* block,
+                       void** stream, std::uint64_t* arguments, int capacity)
+{
+    if (function != nullptr) *function = last_launch_function;
+    if (stream != nullptr) *stream = last_launch_stream;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (grid != nullptr) grid[axis] = last_launch_grid[axis];
+        if (block != nullptr) block[axis] = last_launch_block[axis];
+    }
+    const int count = std::min(capacity, last_launch_argument_count);
+    for (int index = 0; arguments != nullptr && index < count; ++index) {
+        arguments[index] = last_launch_arguments[index];
+    }
+    return count;
+}
+
+const char* fakeCudaLastFunctionName()
+{
+    return last_launch_function == reinterpret_cast<void*>(fake_function_value)
+               ? fake_function_name.c_str()
+               : nullptr;
 }
 
 int cuLaunchKernelEx(const void*, void*, void**, void**)
@@ -1357,5 +1436,143 @@ int fakeCudaCapacityEvent(std::size_t index)
 {
     std::lock_guard lock(capacity_mutex);
     return index < capacity_events.size() ? capacity_events[index] : 0;
+}
+
+// Runtime-API device memory (cudaMalloc, cudaFree, cudaMemcpy) is host memory
+// here; only ranges returned by cudaMalloc count as device memory, so a copy
+// that names any other address on its device side fails.
+namespace {
+
+std::mutex device_memory_mutex;
+std::unordered_map<std::uintptr_t, std::size_t> device_allocations;
+bool device_malloc_fails = false;
+// HBFSIM_FAKE_CUDA_HOST_NATIVE_ATOMIC=0 starts the fake as a GPU without
+// host-native atomics (the usual x86 PCIe case), so a whole test runs the
+// device-memory producer mode; any other value or none keeps the default 1.
+// In that mode the process also fails at exit when no cudaMalloc happened
+// (the device-memory mode was not reached), and, when
+// HBFSIM_FAKE_CUDA_DEVICE_MEMORY_FREED_AT_EXIT=1 is set as well, when device
+// memory is still allocated (the timing state was not freed on a path that
+// should free it; a quarantined context keeps it on purpose).
+int device_malloc_calls = 0;
+void check_device_state_mode_at_exit();
+int initial_host_native_atomic_supported()
+{
+    const char* value = std::getenv("HBFSIM_FAKE_CUDA_HOST_NATIVE_ATOMIC");
+    if (value == nullptr || std::strcmp(value, "0") != 0) {
+        return 1;
+    }
+    std::atexit(check_device_state_mode_at_exit);
+    return 0;
+}
+std::atomic_int host_native_atomic_supported{initial_host_native_atomic_supported()};
+
+bool device_range_locked(const void* data, std::size_t size)
+{
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    return std::any_of(device_allocations.begin(), device_allocations.end(),
+                       [&](const auto& item) {
+                           return address >= item.first &&
+                                  size <= item.second &&
+                                  address - item.first <= item.second - size;
+                       });
+}
+
+}  // namespace
+
+void fakeCudaSetHostNativeAtomicSupported(int supported)
+{
+    host_native_atomic_supported = supported != 0 ? 1 : 0;
+}
+
+void fakeCudaSetDeviceMallocFailure(int fail)
+{
+    std::lock_guard lock(device_memory_mutex);
+    device_malloc_fails = fail != 0;
+}
+
+std::size_t fakeCudaLiveDeviceAllocations()
+{
+    std::lock_guard lock(device_memory_mutex);
+    return device_allocations.size();
+}
+
+int fakeCudaImplHostNativeAtomicSupported(int* value, int device)
+{
+    if (value == nullptr || device < 0) {
+        return 1;
+    }
+    *value = host_native_atomic_supported.load();
+    return 0;
+}
+
+int fakeCudaImplDeviceMalloc(void** data, std::size_t bytes)
+{
+    std::lock_guard lock(device_memory_mutex);
+    if (data == nullptr || bytes == 0 || device_malloc_fails) {
+        return 1;
+    }
+    void* storage = std::malloc(bytes);
+    if (storage == nullptr) {
+        return 1;
+    }
+    device_allocations.emplace(reinterpret_cast<std::uintptr_t>(storage), bytes);
+    ++device_malloc_calls;
+    *data = storage;
+    return 0;
+}
+
+namespace {
+
+void check_device_state_mode_at_exit()
+{
+    std::lock_guard lock(device_memory_mutex);
+    const char* freed = std::getenv("HBFSIM_FAKE_CUDA_DEVICE_MEMORY_FREED_AT_EXIT");
+    const bool expect_freed = freed != nullptr && std::strcmp(freed, "1") == 0;
+    if (device_malloc_calls == 0 ||
+        (expect_freed && !device_allocations.empty())) {
+        std::fprintf(stderr,
+                     "fake CUDA device-state mode: %d cudaMalloc calls, %zu "
+                     "allocations still live at exit\n",
+                     device_malloc_calls, device_allocations.size());
+        std::_Exit(3);
+    }
+}
+
+}  // namespace
+
+int fakeCudaImplDeviceFree(void* data)
+{
+    if (data == nullptr) {
+        return 0;
+    }
+    std::lock_guard lock(device_memory_mutex);
+    const auto found =
+        device_allocations.find(reinterpret_cast<std::uintptr_t>(data));
+    if (found == device_allocations.end()) {
+        return 1;
+    }
+    std::free(data);
+    device_allocations.erase(found);
+    return 0;
+}
+
+// direction: 1 host to device, 2 device to host, 3 device to device.
+int fakeCudaImplDeviceMemcpy(void* destination, const void* source,
+                             std::size_t bytes, int direction)
+{
+    std::lock_guard lock(device_memory_mutex);
+    if (destination == nullptr || source == nullptr) {
+        return 1;
+    }
+    const bool device_destination = direction == 1 || direction == 3;
+    const bool device_source = direction == 2 || direction == 3;
+    if ((direction < 1 || direction > 3) ||
+        (device_destination && !device_range_locked(destination, bytes)) ||
+        (device_source && !device_range_locked(source, bytes))) {
+        return 1;
+    }
+    std::memmove(destination, source, bytes);
+    return 0;
 }
 }

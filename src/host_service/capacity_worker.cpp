@@ -51,6 +51,11 @@ CapacityWorker::CapacityWorker(ControlView control,
             if (ready) {
                 run(stop);
             }
+            {
+                std::lock_guard lock(command_mutex_);
+                exited_ = true;
+            }
+            command_ready_.notify_all();
         });
     if (!readiness.get()) {
         thread_.join();
@@ -95,9 +100,64 @@ RequestStatus CapacityWorker::flush(
     return service_.flush(model_program, range_id);
 }
 
+RequestStatus CapacityWorker::stop_until(
+    std::chrono::steady_clock::time_point deadline)
+{
+    std::unique_lock lifecycle(lifecycle_mutex_);
+    if (!thread_.joinable()) return RequestStatus::Ready;
+    thread_.request_stop();
+    idle_condition_.notify_all();
+    std::unique_lock command(command_mutex_);
+    if (!command_ready_.wait_until(command, deadline, [&]{return exited_;}))
+        return RequestStatus::Timeout;
+    command.unlock();
+    thread_.join();
+    return RequestStatus::Ready;
+}
+
+RequestStatus CapacityWorker::flush_until(
+    const CapacityPageService::ModelProgram& model_program,
+    std::optional<std::uint32_t> range_id,
+    std::chrono::steady_clock::time_point deadline)
+{
+    std::unique_lock lock(command_mutex_);
+    if (exited_ || flush_pending_ || flush_running_)
+        return RequestStatus::IoError;
+    flush_model_ = model_program;
+    flush_range_ = range_id;
+    flush_result_ = RequestStatus::Pending;
+    flush_pending_ = true;
+    idle_condition_.notify_all();
+    if (!command_ready_.wait_until(lock, deadline, [&]{
+            return flush_result_ != RequestStatus::Pending || exited_;
+        })) return RequestStatus::Timeout;
+    return flush_result_ == RequestStatus::Pending ? RequestStatus::IoError : flush_result_;
+}
+
 void CapacityWorker::run(std::stop_token stop)
 {
     while (!stop.stop_requested()) {
+        CapacityPageService::ModelProgram model;
+        std::optional<std::uint32_t> range;
+        {
+            std::lock_guard lock(command_mutex_);
+            if (flush_pending_) {
+                model = std::move(flush_model_);
+                range = flush_range_;
+                flush_pending_ = false;
+                flush_running_ = true;
+            }
+        }
+        if (model) {
+            RequestStatus result = RequestStatus::IoError;
+            try { result = service_.flush(model, range); } catch (...) {}
+            {
+                std::lock_guard lock(command_mutex_);
+                flush_result_ = result;
+                flush_running_ = false;
+            }
+            command_ready_.notify_all();
+        }
         bool claimed = false;
         for (std::uint32_t slot = 0;
              slot < slot_count_ && !stop.stop_requested(); ++slot) {
@@ -108,8 +168,17 @@ void CapacityWorker::run(std::stop_token stop)
             claimed = true;
             CapacityResolveResult resolved{};
             try {
-                resolved = service_.resolve(handoff.logical_page,
-                                            handoff.operation);
+                if (auto* table = service_.obligations()) {
+                    const auto origin = table->copy_origin(handoff.ticket,
+                                                          handoff.request_id);
+                    if (origin) {
+                        resolved = service_.resolve(handoff.logical_page,
+                                                    handoff.operation, *origin);
+                    }
+                } else {
+                    resolved = service_.resolve(handoff.logical_page,
+                                                handoff.operation);
+                }
             } catch (...) {
                 resolved = {.status = RequestStatus::IoError,
                             .frame_address = 0};

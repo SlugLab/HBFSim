@@ -30,6 +30,10 @@ def request_for(ptx: str, kernel: str) -> bytes:
 
 
 def main() -> int:
+    # This test checks the per-access helper emission (resolver calls, stores
+    # rewritten, coverage counts); settle mode, the default, has its own
+    # tests (fast_impl_plugin, ptx_settle_transform).
+    os.environ["HBFSIM_FAST_IMPL"] = "helper"
     source = pathlib.Path(sys.argv[2]).read_text()
     ptxas = pathlib.Path(sys.argv[3]).resolve()
     configured_target = sys.argv[4]

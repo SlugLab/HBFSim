@@ -1,0 +1,120 @@
+{
+  "access_accounting": null,
+  "accounting_epoch": 1,
+  "attention_backend": "FLASHINFER",
+  "cache_root": "<scratch>/vllm-cache",
+  "compiler": {
+    "CC": "/usr/bin/gcc-13",
+    "CXX": "/usr/bin/g++-13"
+  },
+  "eval_delay_ns": -1,
+  "generation_seconds": 0.34457665299851215,
+  "git_commit": "915614fbae433b07773d2bd585d0b343e234ab42",
+  "hbf_selection": {
+    "max_bytes_per_storage": 0,
+    "parameter_regex": ""
+  },
+  "hbf_timing_model": "hybrid",
+  "input_len": 32,
+  "load_seconds": 19.229248141000426,
+  "max_model_len": 256,
+  "max_num_batched_tokens": 256,
+  "mode": "baseline",
+  "model": "<models>/Qwen3-30B-A3B",
+  "moe_backend": "triton",
+  "moe_backend_control": "VLLM_0_15_DEFAULT_TRITON_RUNTIME_BINDING_REQUIRED",
+  "num_prompts": 1,
+  "output_len": 8,
+  "output_token_ids": [
+    [
+      271,
+      32313,
+      11,
+      1077,
+      594,
+      1430,
+      311,
+      7071
+    ]
+  ],
+  "output_token_ids_sha256": "d9c035a6f55b7daba090b6e8f3ba62a8ca92f2673c6a2fab777d0409b334496a",
+  "output_tokens_per_second": 23.216895080917,
+  "profile": null,
+  "prompt_token_ids": [
+    [
+      101089,
+      110350,
+      10712,
+      67973,
+      134127,
+      127483,
+      106251,
+      79611,
+      125037,
+      93960,
+      57363,
+      132400,
+      36609,
+      73982,
+      36733,
+      24959,
+      65768,
+      139708,
+      38625,
+      81403,
+      25990,
+      19431,
+      86659,
+      123869,
+      146851,
+      26498,
+      92844,
+      113915,
+      82989,
+      53702,
+      144940,
+      125145
+    ]
+  ],
+  "request_accounting": false,
+  "request_terminal_status": "success",
+  "request_timeout_ns": 1000000000,
+  "requests_per_second": 2.902111885114625,
+  "schema_version": 1,
+  "scientific_status": "COMPLETE",
+  "seed": 0,
+  "total_tokens_per_second": 116.08447540458499,
+  "triton_exact_bindings": 0,
+  "versions": {
+    "flashinfer-python": "0.6.1",
+    "torch": "2.9.1",
+    "triton": "3.5.1",
+    "vllm": "0.15.1"
+  },
+  "wait_stats": null,
+  "warmup_output_token_ids": [
+    [
+      [
+        271,
+        32313,
+        11,
+        1077,
+        594,
+        1430,
+        311,
+        7071
+      ]
+    ]
+  ],
+  "warmup_requests": 1,
+  "warmup_seconds": 0.3830530630002613,
+  "warmup_wait_stats": null,
+  "weight_binding": {
+    "accept_storage_closure": false,
+    "exclude_patterns": [],
+    "include_patterns": [],
+    "instrumentation_policy": "strict",
+    "legacy": false,
+    "selection": "all"
+  }
+}

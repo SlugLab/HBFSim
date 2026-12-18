@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -140,6 +141,12 @@ int main()
         CHECK(driver.created_bytes.size() == 1);
         CHECK(driver.created_bytes.front() == 8192);
         CHECK(driver.mapped_handles.size() == 1);
+        CHECK(frames.granularity() == 4096);
+        const auto queries = driver.granularity_devices.size();
+        auto moved = std::move(frames);
+        CHECK(moved.granularity() == 4096);
+        CHECK(frames.granularity() == 0);
+        CHECK(driver.granularity_devices.size() == queries);
     }
     CHECK(driver.unmapped_addresses.size() == 1);
     CHECK(driver.released.size() == 1);

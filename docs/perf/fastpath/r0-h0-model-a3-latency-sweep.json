@@ -1,0 +1,399 @@
+{
+ "schema": "hbfsim.fastpath.v1",
+ "tier": "model",
+ "package": "h0",
+ "commit": "see cells",
+ "dirty": false,
+ "build": {
+  "dir": "<scratch>/build/h0/fast",
+  "cmake_flags": "-DHBFSIM_ENABLE_CUDA=ON -DHBFSIM_ENABLE_MQSIM=OFF -DHBFSIM_ENABLE_TIMING_FUTURES=OFF -DHBFSIM_ENABLE_THERMAL=OFF -DHBFSIM_ENABLE_SASS_LIFTER=OFF -DHBFSIM_ENABLE_UCIE=OFF -DCMAKE_CUDA_ARCHITECTURES=120",
+  "build_type": ""
+ },
+ "bpftime_build": "<scratch>/build/int-w2/bpftime",
+ "env": {
+  "gpu": "RTX PRO 6000 Blackwell Server Edition",
+  "model": "Qwen3-30B (all 48 layers, expert weights w13/w2 registered)",
+  "input_len": 2,
+  "output_len": 2,
+  "warmup_requests": 1,
+  "policy": "partial",
+  "request_accounting": true,
+  "launches_per_request": 192
+ },
+ "profile": {
+  "base": "configs/profiles/arch/a3.json",
+  "varied": "read_latency_ns (top level and pool 0)"
+ },
+ "cells": [
+  {
+   "cell": "native",
+   "mode": "native",
+   "read_latency_ns": 0,
+   "commit": "20b383c",
+   "generation_seconds": 0.09034709399929852,
+   "warmup_seconds": 0.5075018240022473,
+   "load_seconds": 49.83547515400278,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": null,
+   "in_range_accesses": null,
+   "in_range_intersection_bytes": null
+  },
+  {
+   "cell": "zero",
+   "mode": "zero_injected",
+   "read_latency_ns": 20000,
+   "commit": "20b383c",
+   "generation_seconds": 2.955996167002013,
+   "warmup_seconds": 2.94762849199833,
+   "load_seconds": 23.178066011998453,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15916680497598,
+    "critical_wait_ns": 2738783221,
+    "realized_wait_ns": 0,
+    "status": "AVAILABLE",
+    "wait_events": 2802675
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "nomL20u",
+   "mode": "nominal",
+   "read_latency_ns": 20000,
+   "commit": "20b383c",
+   "generation_seconds": 2.9544597759995668,
+   "warmup_seconds": 2.9524864300001354,
+   "load_seconds": 23.843971121998038,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15906484926427,
+    "critical_wait_ns": 2736752676,
+    "realized_wait_ns": 865639872,
+    "status": "AVAILABLE",
+    "wait_events": 2802545
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "nomL2m",
+   "mode": "nominal",
+   "read_latency_ns": 2000000,
+   "commit": "20b383c",
+   "generation_seconds": 3.4126435140024114,
+   "warmup_seconds": 3.4028760909968696,
+   "load_seconds": 25.39073679700232,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 16143789569798,
+    "critical_wait_ns": 2920939533,
+    "realized_wait_ns": 3988827879424,
+    "status": "AVAILABLE",
+    "wait_events": 2839101
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "nomL20m",
+   "mode": "nominal",
+   "read_latency_ns": 20000000,
+   "commit": "20b383c",
+   "generation_seconds": 11.221597720003047,
+   "warmup_seconds": 11.189163897997787,
+   "load_seconds": 42.41460523599744,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 56828332250023,
+    "critical_wait_ns": 8651505062,
+    "realized_wait_ns": 51486885210816,
+    "status": "AVAILABLE",
+    "wait_events": 2841751
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "zero2",
+   "mode": "zero_injected",
+   "read_latency_ns": 20000,
+   "commit": "20b383c",
+   "generation_seconds": 2.9489455729999463,
+   "warmup_seconds": 2.9445585280009254,
+   "load_seconds": 26.008664223998494,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15894629980617,
+    "critical_wait_ns": 2734170348,
+    "realized_wait_ns": 0,
+    "status": "AVAILABLE",
+    "wait_events": 2802195
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "nomL20u2",
+   "mode": "nominal",
+   "read_latency_ns": 20000,
+   "commit": "20b383c",
+   "generation_seconds": 2.947470434002753,
+   "warmup_seconds": 2.9420032480011287,
+   "load_seconds": 22.70782087399857,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15877070931387,
+    "critical_wait_ns": 2732649534,
+    "realized_wait_ns": 880285696,
+    "status": "AVAILABLE",
+    "wait_events": 2801990
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "nomL200u",
+   "mode": "nominal",
+   "read_latency_ns": 200000,
+   "commit": "20b383c",
+   "generation_seconds": 2.9865993359999266,
+   "warmup_seconds": 2.9861438010011625,
+   "load_seconds": 23.708009660000243,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15938966254541,
+    "critical_wait_ns": 2754671744,
+    "realized_wait_ns": 153142770624,
+    "status": "AVAILABLE",
+    "wait_events": 2835625
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "zero3",
+   "mode": "zero_injected",
+   "read_latency_ns": 20000,
+   "commit": "20b383c",
+   "generation_seconds": 2.7787294020017725,
+   "warmup_seconds": 2.777902156001801,
+   "load_seconds": 24.79707505099941,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 14909913069292,
+    "critical_wait_ns": 2568174128,
+    "realized_wait_ns": 0,
+    "status": "AVAILABLE",
+    "wait_events": 2804437
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "nomL20u3",
+   "mode": "nominal",
+   "read_latency_ns": 20000,
+   "commit": "20b383c",
+   "generation_seconds": 2.7793624980004097,
+   "warmup_seconds": 2.7758637400002044,
+   "load_seconds": 23.259090231997106,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 14913375170186,
+    "critical_wait_ns": 2568627826,
+    "realized_wait_ns": 946585824,
+    "status": "AVAILABLE",
+    "wait_events": 2804139
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "fzero",
+   "mode": "zero_injected",
+   "read_latency_ns": 20000,
+   "commit": "b357310",
+   "generation_seconds": 2.9483180930001254,
+   "warmup_seconds": 2.9408462780011178,
+   "load_seconds": 23.549062866000895,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15900302051208,
+    "critical_wait_ns": 2735003965,
+    "realized_wait_ns": 0,
+    "status": "AVAILABLE",
+    "wait_events": 2802106
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "fnomL20u",
+   "mode": "nominal",
+   "read_latency_ns": 20000,
+   "commit": "b357310",
+   "generation_seconds": 2.9479631050016906,
+   "warmup_seconds": 2.949041539999598,
+   "load_seconds": 22.778732053000567,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 15878030678432,
+    "critical_wait_ns": 2732407115,
+    "realized_wait_ns": 892058464,
+    "status": "AVAILABLE",
+    "wait_events": 2802094
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "fnomL200u",
+   "mode": "nominal",
+   "read_latency_ns": 200000,
+   "commit": "b357310",
+   "generation_seconds": 2.980713682001806,
+   "warmup_seconds": 2.967480572999193,
+   "load_seconds": 23.199173369001073,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 16028159861478,
+    "critical_wait_ns": 2766411931,
+    "realized_wait_ns": 140067897344,
+    "status": "AVAILABLE",
+    "wait_events": 2835791
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "fnomL2m",
+   "mode": "nominal",
+   "read_latency_ns": 2000000,
+   "commit": "b357310",
+   "generation_seconds": 3.2326484189979965,
+   "warmup_seconds": 3.172148320998531,
+   "load_seconds": 24.201578735999647,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 18026382779434,
+    "critical_wait_ns": 2994242802,
+    "realized_wait_ns": 2687602600320,
+    "status": "AVAILABLE",
+    "wait_events": 2840270
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  },
+  {
+   "cell": "fnomL20m",
+   "mode": "nominal",
+   "read_latency_ns": 20000000,
+   "commit": "b357310",
+   "generation_seconds": 10.874409281997941,
+   "warmup_seconds": 10.5996541659988,
+   "load_seconds": 40.40312788200026,
+   "output_token_ids": [
+    [
+     106112,
+     99675
+    ]
+   ],
+   "tokens_equal_native": true,
+   "wait_stats": {
+    "charged_wait_ns": 56834668806752,
+    "critical_wait_ns": 8823006528,
+    "realized_wait_ns": 41810801459136,
+    "status": "AVAILABLE",
+    "wait_events": 2841881
+   },
+   "in_range_accesses": 654704640,
+   "in_range_intersection_bytes": 10475274240
+  }
+ ],
+ "note": "one process per cell; pairs were run back to back in the order listed; cells named f* ran after the poll fix (b357310)"
+}

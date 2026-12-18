@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 
@@ -24,6 +26,38 @@ def function_body(source: str, signature: str) -> str:
             if depth == 0:
                 return source[brace:index + 1]
     raise RuntimeError(f"unterminated function body: {signature}")
+
+
+def readelf_for(nm: pathlib.Path) -> str:
+    sibling = nm.with_name(nm.name.replace("nm", "readelf"))
+    for candidate in (str(sibling), shutil.which("readelf"),
+                      shutil.which("llvm-readelf")):
+        if candidate and pathlib.Path(candidate).is_file():
+            return candidate
+    raise RuntimeError("no readelf next to nm or on PATH")
+
+
+def process_global_expectation_symbols(readelf: str,
+                                       library: pathlib.Path) -> list[str]:
+    """Data objects with static storage whose name mentions an expectation.
+
+    Module expectations held process-wide (the removed
+    hbfsim_expect_module_identity registry) would be such an object.
+    Thread-local objects (TLS) and locals of a call are not process-global.
+    """
+    output = subprocess.run(
+        [readelf, "-W", "--syms", "--demangle", str(library)],
+        check=True, text=True, capture_output=True
+    ).stdout
+    require("'.symtab'" in output,
+            "launch gate has no static symbol table to check")
+    found = []
+    for line in output.splitlines():
+        fields = line.split(None, 7)
+        if (len(fields) == 8 and fields[3] == "OBJECT" and
+                "expect" in fields[7].lower()):
+            found.append(fields[7])
+    return found
 
 
 def main() -> int:
@@ -68,6 +102,13 @@ def main() -> int:
         raise RuntimeError(f"missing launch interceptors: {sorted(missing)}")
     require("hbfsim_coverage_add_range" not in exported,
             "launch gate exports a range-registration bypass")
+    require("hbfsim_expect_module_identity" not in exported,
+            "launch gate exports the process-global module expectation API")
+    expectation_objects = process_global_expectation_symbols(
+        readelf_for(pathlib.Path(sys.argv[2])), library)
+    require(not expectation_objects,
+            "launch gate retains process-global module expectations: "
+            f"{expectation_objects}")
 
     source = pathlib.Path(sys.argv[3]).read_text()
     require("hbfsim_coverage_add_range" not in source,
@@ -79,8 +120,7 @@ def main() -> int:
     require("register_range_with_policy != nullptr" in context_source,
             "context accepts v3 without policy-aware range registration")
     require("hbfsim_expect_module_identity" not in source and
-            "discard_expectations" not in source and
-            "expected_" not in source,
+            "discard_expectations" not in source,
             "launch gate retains process-global module expectations")
     require("interposed_wrapper_address" in source,
             "driver-entry APIs do not use an explicit local wrapper map")
@@ -88,8 +128,17 @@ def main() -> int:
     require('{"cudaLaunch' not in lookup_map and
             '{"__cudaLaunch' not in lookup_map,
             "driver-entry lookup map contains invalid runtime API names")
-    require("RTLD_DEFAULT" not in source,
+    substitution = function_body(source, "void substitute_gated_launch(")
+    require("RTLD_DEFAULT" not in lookup_map and
+            "RTLD_DEFAULT" not in substitution,
             "lookup substitution must not rediscover wrappers via RTLD_DEFAULT")
+    # The only global lookups allowed are of the bpftime agent's strict
+    # bridge entry points, which the gate cannot link against.
+    global_lookups = re.findall(r'dlsym\(\s*RTLD_DEFAULT\s*,\s*"([^"]+)"', source)
+    require(source.count("RTLD_DEFAULT") == len(global_lookups) and
+            all(name.startswith("bpftime_nv_") for name in global_lookups),
+            "launch gate resolves something other than a bpftime bridge "
+            f"symbol via RTLD_DEFAULT: {global_lookups}")
     driver_lifecycle = {
         "cuModuleLoadDataEx", "cuModuleUnload", "cuCtxDestroy",
         "cuCtxDestroy_v2", "cuCtxDetach", "cuDevicePrimaryCtxReset",

@@ -672,6 +672,10 @@ def target(args: argparse.Namespace) -> dict[str, Any]:
                    if counter_total(snapshot, name) != 0}
         require(not nonzero, f"{label} accounting errors are nonzero: {nonzero}")
 
+    # Allowed decisions may be buffered (HBFSIM_COVERAGE_SYNC defaults to
+    # buffered); this in-process reader flushes first.
+    process.hbfsim_coverage_flush_v1.restype = ctypes.c_int
+    require(process.hbfsim_coverage_flush_v1() == 0, "coverage flush failed")
     coverage = [json.loads(line) for line in pathlib.Path(
         os.environ["HBFSIM_COVERAGE_PATH"]).read_text().splitlines()
         if line.strip()]

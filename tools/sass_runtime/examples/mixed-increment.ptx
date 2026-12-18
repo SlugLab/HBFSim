@@ -1,0 +1,21 @@
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry increment(.param .u64 ptr)
+{
+    .reg .b64 %rdAddr;
+    .reg .b32 %word;
+    ld.param.u64 %rdAddr, [ptr];
+
+    .sass_begin in(R2:R3=%rdAddr) out(R4=%word)
+        LDG.E R4, [R2.64] ;
+    .sass_end
+
+    add.u32 %word, %word, 1;
+
+    .sass_begin in(R2:R3=%rdAddr, R4=%word)
+        STG.E [R2.64], R4 ;
+    .sass_end
+    ret;
+}

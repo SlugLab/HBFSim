@@ -45,6 +45,8 @@ int wait_for_completion_for_test(hbfsim_context* context,
                                  std::uint64_t request_id,
                                  HbfCompletion* completion);
 int control_fd_for_test(hbfsim_context* context) noexcept;
+int capacity_program_fd_for_test(hbfsim_context* context) noexcept;
+std::size_t capacity_program_context_count_for_test() noexcept;
 int register_device_with_gate_for_test(
     hbfsim_context* context, void* device_ptr, std::size_t length,
     const hbfsim_range_options* options, std::uintptr_t control_alias,

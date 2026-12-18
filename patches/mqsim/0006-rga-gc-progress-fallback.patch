@@ -1,0 +1,53 @@
+--- a/src/ssd/GC_and_WL_Unit_Page_Level.cpp
++++ b/src/ssd/GC_and_WL_Unit_Page_Level.cpp
+@@ -1,6 +1,9 @@
+ #include <math.h>
+ #include <vector>
+ #include <set>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include "GC_and_WL_Unit_Page_Level.h"
+ #include "Flash_Block_Manager.h"
+ #include "FTL.h"
+@@ -141,7 +144,39 @@
+ 
+ 			//No invalid page to erase
+ 			if (block->Current_page_write_index == 0 || block->Invalid_page_count == 0) {
+-				return;
++				// Isolated per-build progress fallback. Keep the original RGA
++				// draws and use the existing GC transaction/completion path.
++				if (block_selection_policy == GC_Block_Selection_Policy_Type::RGA
++					&& free_block_pool_size < max_ongoing_gc_reqs_per_plane
++					&& block->Invalid_page_count == 0) {
++					const flash_block_ID_type rejected_candidate = gc_candidate_block_id;
++					bool found = false;
++					for (flash_block_ID_type candidate = 0; candidate < block_no_per_plane; ++candidate) {
++						if (pbke->Blocks[candidate].Current_page_write_index == pages_no_per_block
++							&& pbke->Blocks[candidate].Invalid_page_count > 0
++							&& pbke->Ongoing_erase_operations.find(candidate) == pbke->Ongoing_erase_operations.end()
++							&& is_safe_gc_wl_candidate(pbke, candidate)) {
++							gc_candidate_block_id = candidate;
++							gc_candidate_address.BlockID = candidate;
++							block = &pbke->Blocks[candidate];
++							found = true;
++							break;
++						}
++					}
++					static unsigned diagnostic_lines = 0;
++					const char* diagnostic_flag = std::getenv("HBFSIM_TEST_GC_DIAGNOSTIC");
++					if (diagnostic_flag && std::strcmp(diagnostic_flag, "1") == 0 && diagnostic_lines < 16) {
++						++diagnostic_lines;
++						std::fprintf(stderr, "HBFSIM_RGA_PROGRESS pool=%u limit=%u rejected=%llu selected=%llu found=%u written=%llu invalid=%llu reason=%s\n",
++							free_block_pool_size, max_ongoing_gc_reqs_per_plane, (unsigned long long)rejected_candidate,
++							(unsigned long long)gc_candidate_block_id, (unsigned)found,
++							(unsigned long long)block->Current_page_write_index, (unsigned long long)block->Invalid_page_count,
++							found ? "reuse_original_gc_path" : "no_eligible_fallback_original_return");
++					}
++				}
++				if (block->Current_page_write_index == 0 || block->Invalid_page_count == 0) {
++					return;
++				}
+ 			}
+ 			
+ 			//Run the state machine to protect against race condition

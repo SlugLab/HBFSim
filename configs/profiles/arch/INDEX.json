@@ -1,0 +1,58 @@
+{
+  "generator": "scripts/eval/arch/gen_profiles.py",
+  "model": "qwen3-30b",
+  "params_source": {
+    "fallback": "scripts/eval/arch/fallback_architectures.json",
+    "fallback_sha256": "c3f2211567d66920ba2b80b257a44ea004385f38858555ba465dadf25f6586e0",
+    "params": "scripts/eval/arch/params/architectures.json",
+    "params_sha256": "9db0da7b846f0c75d344d2a138ad4b891a4e575d5fdf41be22308be7daad573b",
+    "schema": "params_table_v1"
+  },
+  "profiles": {
+    "a0": {
+      "file": "a0.json",
+      "sha256": "8c5a1310ec0597a1815899efcdf65abd2e2695267edef0718c03e753a49841a1",
+      "status": "assumed"
+    },
+    "a1": {
+      "file": "a1.json",
+      "sha256": "610b35d72ec68af3b3533505871aa1f0a04d89a1963b5379d810ffefed463bc7",
+      "status": "assumed"
+    },
+    "a2": {
+      "file": "a2.json",
+      "sha256": "4444b16c7cf5c7336a72173190cc77734927a095e4d28f166f1f62f51a97b3c7",
+      "status": "assumed"
+    },
+    "a3": {
+      "file": "a3.json",
+      "sha256": "f9c99e436743fc42bb07bfa2c8c6435eda4866dd25343841ff4270d00633297e",
+      "status": "assumed"
+    },
+    "a4-nvlink": {
+      "file": "a4-nvlink.json",
+      "sha256": "80760920aa5b78fe79553e476aece4a59d7f2b7c44303273810f500e5466f062",
+      "status": "assumed"
+    },
+    "a4-pcie": {
+      "file": "a4-pcie.json",
+      "sha256": "619f7ebd9b6385a68442c081ebfc0a8c3f020f36f462934abdafa3fd56a3ac3c",
+      "status": "assumed"
+    },
+    "nvme-1x100": {
+      "file": "nvme-1x100.json",
+      "sha256": "59d96e9c1cbd2cd7bfc5c665bd975235656beef4ef5661f80f103edffdb04f61",
+      "status": "assumed"
+    },
+    "nvme-1x20": {
+      "file": "nvme-1x20.json",
+      "sha256": "15af389a63b3f0190154b145bdcf3e8c06ae31f3731b11fb847111f600ef1463",
+      "status": "assumed"
+    },
+    "nvme-4x20": {
+      "file": "nvme-4x20.json",
+      "sha256": "d856825bea8a8b5460e9ab59f0296f51d38c48a36b1dd4acc330cd3d4d8af474",
+      "status": "assumed"
+    }
+  }
+}

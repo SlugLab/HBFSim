@@ -59,7 +59,7 @@ def coverage_summary(path: pathlib.Path) -> dict[str, int]:
 def run_case(binary: pathlib.Path, build: pathlib.Path, bpftime_build: pathlib.Path,
              profile: pathlib.Path, report_root: pathlib.Path, pattern: str,
              mode: str, logical_bytes: int, iterations: int,
-             backing_dir: pathlib.Path) -> dict:
+             backing_dir: pathlib.Path, extra_args: list[str] | tuple = ()) -> dict:
     case_dir = report_root / f"{pattern}-{mode}"
     case_dir.mkdir(parents=True)
     output = case_dir / "run.json"
@@ -67,7 +67,7 @@ def run_case(binary: pathlib.Path, build: pathlib.Path, bpftime_build: pathlib.P
                "--profile", str(profile), "--report-dir", str(case_dir),
                "--backing-dir", str(backing_dir), "--bytes", str(logical_bytes),
                "--iterations", str(iterations), "--seed", "0",
-               "--output", str(output)]
+               "--output", str(output), *extra_args]
     environment = os.environ.copy()
     environment["HBFSIM_DAEMON_PATH"] = str(build / "hbfsimd")
     coverage = case_dir / "coverage.jsonl"

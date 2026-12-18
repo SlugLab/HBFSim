@@ -2,6 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -199,15 +201,50 @@ class CoverageGate {
     std::vector<AddressRange> ranges_;
 };
 
+// Record: every decision is appended and fdatasync'ed before append()
+// returns. Buffered: every decision is written to the file (one write(2))
+// before append() returns, so it survives _exit, exec and signals; only the
+// fdatasync is batched. It happens after flush_records unsynchronized records,
+// when the oldest of them is older than flush_interval (on append or from a
+// background thread), before a denied decision returns, on flush(), on
+// destruction, before fork(), and before switching to a new file when the one
+// at the path was removed or replaced. A failed write or fdatasync is
+// permanent: every later append() fails, so the gate rejects.
+enum class CoverageSyncMode { Record, Buffered };
+
+struct CoverageWriterOptions {
+    CoverageSyncMode mode{CoverageSyncMode::Record};
+    std::size_t flush_records{1024};
+    std::chrono::milliseconds flush_interval{200};
+};
+
+// HBFSIM_COVERAGE_SYNC=buffered|record (unset or empty: buffered; any other
+// value: record, with a warning), HBFSIM_COVERAGE_FLUSH_RECORDS and
+// HBFSIM_COVERAGE_FLUSH_MS (positive integers).
+[[nodiscard]] CoverageWriterOptions coverage_writer_options_from_environment();
+
 class CoverageWriter {
   public:
     explicit CoverageWriter(std::filesystem::path path = "coverage.json");
+    CoverageWriter(std::filesystem::path path, CoverageWriterOptions options);
+    ~CoverageWriter();
+    CoverageWriter(const CoverageWriter&) = delete;
+    CoverageWriter& operator=(const CoverageWriter&) = delete;
     void append(const GateDecision& decision);
+    // Writes and synchronizes every pending record; throws on failure.
+    void flush();
+
+    struct Buffer;
 
   private:
     std::filesystem::path path_;
+    CoverageWriterOptions options_;
     mutable std::mutex mutex_;
+    std::unique_ptr<Buffer> buffer_;
 };
+
+// The coverage.jsonl record of one decision (JSON object and newline).
+[[nodiscard]] std::string coverage_record_line(const GateDecision& decision);
 
 [[nodiscard]] bool try_append_coverage(CoverageWriter& writer,
                                        const GateDecision& decision) noexcept;

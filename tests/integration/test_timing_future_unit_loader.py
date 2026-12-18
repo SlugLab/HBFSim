@@ -14,10 +14,24 @@ from test_timing_gate_binding import GateApi
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# The gate interposes the runtime launch entry points per runtime domain
+# (cudaLaunchKernel@libcudart.so.12 / @libcudart.so.13) and forwards to the
+# original it finds with dlvsym in the library whose soname is that domain;
+# the unversioned definitions are fail-closed stubs. A CUDA 13 application
+# binds the versioned names, so the fixture stands in for libcudart.so.13 and
+# the calls below use the versioned names.
+RUNTIME_VERSION = 'libcudart.so.13'
+
+
 def build_runtime_fixture(directory):
     """Payload-free TEST_ONLY runtime; each original only records forwarding."""
     source = Path(directory)/'fake-runtime.cpp'
-    library = Path(directory)/'fake-runtime.so'
+    library = Path(directory)/RUNTIME_VERSION
+    version_script = Path(directory)/'fake-runtime.map'
+    version_script.write_text(RUNTIME_VERSION+' { global: cudaGetFuncBySymbol; cudaLaunchKernel; '
+                              'cudaLaunchKernel_ptsz; cudaLaunchCooperativeKernel; '
+                              'cudaLaunchCooperativeKernel_ptsz; __cudaLaunchKernel; '
+                              '__cudaLaunchKernel_ptsz; fakeRuntimeLaunchCount; local: *; };\n')
     source.write_text('''#include <cstddef>
 struct D { unsigned x,y,z; };
 static int count=0;
@@ -34,7 +48,8 @@ RUNTIME(__cudaLaunchKernel)
 RUNTIME(__cudaLaunchKernel_ptsz)
 extern "C" int fakeRuntimeLaunchCount() { return count; }
 ''')
-    argv = ['c++', '-shared', '-fPIC', str(source), '-o', str(library)]
+    argv = ['c++', '-shared', '-fPIC', '-Wl,-soname,'+RUNTIME_VERSION,
+            '-Wl,--version-script='+str(version_script), str(source), '-o', str(library)]
     run = subprocess.run(argv, capture_output=True, text=True, timeout=30)
     source.with_suffix('.compile.json').write_text(json.dumps(dict(argv=argv, returncode=run.returncode,
                                                                  stdout=run.stdout, stderr=run.stderr), indent=2)+'\n')
@@ -52,9 +67,13 @@ def runtime_case(p, f, scenario):
     f.fakeCudaSetKernelFunction.argtypes = [c.c_void_p, c.c_void_p]
     f.fakeCudaSetKernelFunction(c.c_void_p(0x5678), c.c_void_p(0x1234))
     allowed = scenario in ('runtime-ordinary', 'runtime-sync-cooperative')
+    dlvsym = p.dlvsym
+    dlvsym.argtypes = [c.c_void_p, c.c_char_p, c.c_char_p]; dlvsym.restype = c.c_void_p
+    prototype = c.CFUNCTYPE(c.c_int, c.c_void_p, D, D, c.c_void_p, c.c_size_t, c.c_void_p)
     for symbol in symbols:
-        function = getattr(p, symbol)
-        function.argtypes = [c.c_void_p, D, D, c.c_void_p, c.c_size_t, c.c_void_p]
+        address = dlvsym(None, symbol.encode(), RUNTIME_VERSION.encode())
+        assert address, f'no {symbol}@{RUNTIME_VERSION} in the process'
+        function = prototype(address)
         before = p.fakeRuntimeLaunchCount()
         handle = 0x5678 if symbol.startswith('__') else 0xface
         code = function(c.c_void_p(handle), D(1,1,1), D(32,1,1), None, 0, None)

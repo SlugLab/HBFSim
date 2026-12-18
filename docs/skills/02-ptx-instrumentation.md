@@ -14,7 +14,7 @@ A rewritten operation uses the resolver's returned address. Its status check can
 
 ## Important files
 
-[Shared comment scanner](../../src/ptxpass_hbf/ptx_source.hpp), [optional IR](../../src/ptxpass_hbf/ptx_ir.cpp), [optional async parser](../../src/ptxpass_hbf/ptx_async_op.cpp), [Memory-op parser](../../src/ptxpass_hbf/ptx_memory_op.cpp), [parser types](../../src/ptxpass_hbf/ptx_memory_op.hpp), [transform](../../src/ptxpass_hbf/transform.cpp), [transform types](../../src/ptxpass_hbf/transform.hpp), [plugin](../../src/ptxpass_hbf/plugin.cpp), [CLI](../../src/ptxpass_hbf/main.cpp), [PTX embedding](../../cmake/EmbedDevicePtx.cmake), [coverage gate](../../src/cuda_runtime/coverage.cpp), and [bpftime patch](../../patches/bpftime/0001-exact-module-load-provenance.patch).
+[Shared comment scanner](../../src/ptxpass_hbf/ptx_source.hpp), [optional IR](../../src/ptxpass_hbf/ptx_ir.cpp), [optional async parser](../../src/ptxpass_hbf/ptx_async_op.cpp), [Memory-op parser](../../src/ptxpass_hbf/ptx_memory_op.cpp), [parser types](../../src/ptxpass_hbf/ptx_memory_op.hpp), [transform](../../src/ptxpass_hbf/transform.cpp), [transform types](../../src/ptxpass_hbf/transform.hpp), [plugin](../../src/ptxpass_hbf/plugin.cpp), [CLI](../../src/ptxpass_hbf/main.cpp), [PTX embedding](../../cmake/EmbedDevicePtx.cmake), [coverage gate](../../src/cuda_runtime/coverage.cpp), and [bpftime patch](../../patches/bpftime/0002-supported-weights-from-ec26.patch).
 
 ## Important structs/classes/functions
 

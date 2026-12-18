@@ -8,6 +8,15 @@ function(hbfsim_add_patched_mqsim target_name)
         "${CMAKE_CURRENT_SOURCE_DIR}/patches/mqsim/0004-next-event-peek.patch"
     )
 
+    # 0005 and 0006 only work together: 0006 lets garbage collection pick a
+    # victim when the random sample has none, and 0005 makes blocks filled
+    # by first reads eligible as victims at all.
+    if(HBFSIM_FIX_MQSIM_GC_PROGRESS)
+        list(APPEND mqsim_patches
+            "${CMAKE_CURRENT_SOURCE_DIR}/patches/mqsim/0005-lazy-read-materialization.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/patches/mqsim/0006-rga-gc-progress-fallback.patch")
+    endif()
+
     file(REMOVE_RECURSE "${mqsim_copy}")
     file(MAKE_DIRECTORY "${mqsim_copy}")
     file(

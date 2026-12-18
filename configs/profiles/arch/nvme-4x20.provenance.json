@@ -1,0 +1,138 @@
+{
+  "arch": "nvme-4x20",
+  "model": "qwen3-30b",
+  "params_source": {
+    "fallback": "scripts/eval/arch/fallback_architectures.json",
+    "fallback_sha256": "c3f2211567d66920ba2b80b257a44ea004385f38858555ba465dadf25f6586e0",
+    "params": "scripts/eval/arch/params/architectures.json",
+    "params_sha256": "9db0da7b846f0c75d344d2a138ad4b891a4e575d5fdf41be22308be7daad573b",
+    "schema": "params_table_v1"
+  },
+  "records": [
+    {
+      "field": "time_scale",
+      "note": "FAST runs use time_scale 1 so that wall-clock waits equal modeled waits",
+      "origin": "fallback",
+      "source_key": "assumed:modeling-choice",
+      "status": "assumed",
+      "unit": "1",
+      "value": 1
+    },
+    {
+      "field": "hbm_budget_fraction",
+      "note": "Default HBM budget = 0.5 of the model bytes; EQ4b sweeps 0.125..0.875.",
+      "origin": "params",
+      "source_key": "params:hbm_budget_default",
+      "status": "scenario",
+      "unit": "fraction of model bytes",
+      "value": 0.5
+    },
+    {
+      "field": "models.qwen3-30b.total_weight_bytes",
+      "note": "docs/50-integration/hf-inventory-adapter-plan.md: total tensor payload 61,064,245,248 bytes (BF16)",
+      "origin": "params",
+      "source_key": "params:models.Qwen3-30B.check",
+      "status": "measured",
+      "unit": "B",
+      "value": 61064245248
+    },
+    {
+      "field": "nvme.page_bytes",
+      "note": "4 KiB NVMe read unit (cd8p-vmem profile also uses 4 KiB)",
+      "origin": "fallback",
+      "source_key": "assumed:none",
+      "status": "assumed",
+      "unit": "B",
+      "value": 4096
+    },
+    {
+      "field": "nvme.read_latency_ns",
+      "note": "Sandisk SN861 (PCIe Gen5 enterprise U.2), footnote 5: 'Average random latency at 4KiB, QD=1'. Includes the drive's own PCIe traversal.",
+      "origin": "params",
+      "source_key": "params:nvme_read_latency (https://documents.sandisk.com/content/dam/asset-library/en_us/assets/public/sandisk/product/internal-drives/sn861-nvme-ssd/data-sheet-sandisk-sn861-nvme-ssd-u2.pdf)",
+      "status": "vendor",
+      "unit": "ns",
+      "value": 70000
+    },
+    {
+      "field": "nvme.nvme-4x20.per_drive_bandwidth",
+      "note": "Comparison scenario: NVMe at 20 GB/s and 100 GB/s per drive, as a single drive and as an array.",
+      "origin": "params",
+      "source_key": "params:nvme_drive_bw_20",
+      "status": "scenario",
+      "unit": "B/s per drive",
+      "value": 20000000000
+    },
+    {
+      "field": "nvme.drive_capacity_bytes",
+      "note": "4 TiB per drive; capacity does not affect timing",
+      "origin": "fallback",
+      "source_key": "assumed:none",
+      "status": "assumed",
+      "unit": "B",
+      "value": 4398046511104
+    },
+    {
+      "field": "nvme.nvme-4x20.link_bandwidth",
+      "note": "GB/s in each direction in a 16-lane configuration",
+      "origin": "params",
+      "source_key": "params:pcie6_x16_bw_dir (https://en.wikipedia.org/wiki/PCI_Express)",
+      "status": "spec",
+      "unit": "B/s per direction",
+      "value": 128000000000
+    },
+    {
+      "field": "nvme.link.rtt_ns",
+      "note": "drive read latency already includes the drive's PCIe traversal",
+      "origin": "generator",
+      "status": "assumed",
+      "value": 0
+    },
+    {
+      "field": "program_latency_ns",
+      "note": "nominal.json program_latency_ns; unused by read-only weight runs",
+      "origin": "fallback",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "status": "assumed",
+      "unit": "ns",
+      "value": 100000
+    },
+    {
+      "field": "queue_depth",
+      "note": "nominal.json queue_depth=128",
+      "origin": "fallback",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "status": "assumed",
+      "unit": "requests",
+      "value": 128
+    },
+    {
+      "field": "charge_filter",
+      "note": "charge_filter is none or per_launch_page; architecture runs use per_launch_page, which approximates the GPU L2 (a repeat touch of a page within one kernel launch is not charged)",
+      "origin": "fallback",
+      "source_key": "repo:docs/reference/arch-pools.md",
+      "status": "assumed",
+      "unit": "enum",
+      "value": "per_launch_page"
+    },
+    {
+      "field": "hbm_cache.ways",
+      "note": "set associativity of the modeled HBM cache; no source, modeling choice",
+      "origin": "fallback",
+      "source_key": "assumed:none",
+      "status": "assumed",
+      "unit": "ways",
+      "value": 16
+    },
+    {
+      "field": "hbm_cache.policy",
+      "note": "existing capacity-mode HBM frame cache uses second-chance CLOCK",
+      "origin": "fallback",
+      "source_key": "repo:src/cuda_runtime/hbm_cache.cpp",
+      "status": "assumed",
+      "unit": "enum",
+      "value": "clock"
+    }
+  ],
+  "status": "assumed"
+}

@@ -195,3 +195,61 @@ def test_real_triton_metadata_group_filename_key_is_supported(tmp_path):
     )
 
     assert calls == [(0x1234, PTX_A, "fused_moe_kernel")]
+
+
+
+# --- bindings the launch gate refused before the timing session existed ---
+
+def test_gate_rejected_bindings_are_bound_again_after_arming(tmp_path):
+    # With run.py --warmup-native the Triton kernels load before the timing
+    # session is active; the launch gate refuses the binding then (4) and
+    # accepts it once the session is armed.
+    ptx = tmp_path / "fused_moe_kernel.ptx"
+    ptx.write_bytes(PTX_A)
+    armed = {"value": False}
+    calls = []
+
+    def native(original, payload, name):
+        calls.append((original, payload, name))
+        return 0 if armed["value"] else 4
+
+    binder = binding.TritonVariantBinder(tmp_path / "report", native, required=False)
+    binder.on_kernel_load(None, SimpleNamespace(value=0x1234), "fused_moe_kernel",
+                          {"ptx": str(ptx)}, "hash-a")
+    assert binder.bound_count == 0
+    armed["value"] = True
+    assert binder.retry_gate_rejected() == (1, 0)
+    assert binder.bound_count == 1
+    assert calls[-1] == (0x1234, PTX_A, "fused_moe_kernel")
+    records = [json.loads(line) for line in
+               (tmp_path / "report" / "triton-bindings.jsonl").read_text().splitlines()]
+    assert [r["result"] for r in records] == ["launch_gate_rejected", "bound"]
+    assert records[-1]["retry_after_arming"] is True
+    # Nothing is left to retry.
+    assert binder.retry_gate_rejected() == (0, 0)
+
+
+def test_bindings_still_refused_after_arming_are_counted(tmp_path):
+    ptx = tmp_path / "fused_moe_kernel.ptx"
+    ptx.write_bytes(PTX_A)
+    binder = binding.TritonVariantBinder(tmp_path / "report", lambda o, p, n: 4,
+                                         required=False)
+    binder.on_kernel_load(None, SimpleNamespace(value=0x10), "fused_moe_kernel",
+                          {"ptx": str(ptx)}, "hash-a")
+    assert binder.retry_gate_rejected() == (0, 1)
+
+
+def test_other_binding_failures_are_not_retried(tmp_path):
+    ptx = tmp_path / "other.ptx"
+    ptx.write_bytes(PTX_A)
+    calls = []
+
+    def native(original, payload, name):
+        calls.append(name)
+        return 2
+
+    binder = binding.TritonVariantBinder(tmp_path / "report", native, required=False)
+    binder.on_kernel_load(None, SimpleNamespace(value=0x10), "other",
+                          {"ptx": str(ptx)}, "hash-b")
+    assert binder.retry_gate_rejected() == (0, 0)
+    assert calls == ["other"]

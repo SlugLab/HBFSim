@@ -1,0 +1,19 @@
+{
+ "schema": "hbfsim.eq1_stall.v1",
+ "arm": "hbf_future",
+ "latency_ns": 20000,
+ "latency_target_us": 20,
+ "t_ind_us": 0,
+ "work_steps": 0,
+ "loads_per_thread": 1,
+ "warps_per_block": 4,
+ "blocks": 188,
+ "grid": "full_grid",
+ "samples": [
+  {
+   "elapsed_ns_median": 23000,
+   "elapsed_ns_max": 0,
+   "work_ns_median": 0
+  }
+ ]
+}

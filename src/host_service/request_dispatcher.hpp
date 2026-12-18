@@ -1,6 +1,7 @@
 #pragma once
 
 #include "control_layout.hpp"
+#include "capacity_program_obligations.hpp"
 
 #include <array>
 #include <functional>
@@ -14,6 +15,7 @@ struct PreparedDispatch {
     std::array<HbfRequest, 2> media_actions{};
     std::uint32_t media_action_count{0};
     bool fail_all{false};
+    std::optional<ProgramObligationKey> obligation;
 };
 
 inline constexpr std::uint32_t kRequestFlagExplicitCapacityProgram = 1U << 0;
@@ -29,7 +31,8 @@ PreparedDispatch prepare_host_dispatch(ControlView control,
                                        const HbfRequest& request,
                                        const DispatchNow& now,
                                        const DispatchWait& wait,
-                                       bool capacity_media_enabled = true) noexcept;
+                                       bool capacity_media_enabled = true,
+                                       CapacityProgramObligationTable* obligations = nullptr) noexcept;
 
 class RequestDispatcher {
 public:
@@ -45,7 +48,8 @@ public:
         std::function<void(const HbfRequest&, HbfCompletion&)> finalize;
     };
 
-    RequestDispatcher(ControlView control, Engine engine);
+    RequestDispatcher(ControlView control, Engine engine,
+                      CapacityProgramObligationTable* obligations = nullptr);
 
     // Returns true when a request was consumed or a completion was published.
     bool poll_once();
@@ -64,6 +68,7 @@ private:
     bool submit_next(std::uint64_t ticket, DispatchGroup& group);
     bool publish(std::uint64_t ticket, DispatchGroup& group);
     void fail_all() noexcept;
+    bool poll_orphan_programs();
 
     ControlView control_;
     Engine engine_;
@@ -71,6 +76,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint64_t> ticket_by_engine_id_;
     std::uint64_t next_engine_id_{1};
     bool engine_ids_exhausted_{false};
+    CapacityProgramObligationTable* obligations_{nullptr};
 };
 
 }  // namespace hbfsim::host_service

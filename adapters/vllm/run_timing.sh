@@ -21,6 +21,26 @@ python3 "$HBFSIM_ROOT/adapters/vllm/prepare_triton_ptx.py" \
     --pass-manifest "$prestaged_manifest" \
     --quiet
 
+# Compiled-module cache of the bpftime agent (patches/bpftime/0005): a later
+# process loads the rewritten modules an earlier one compiled instead of
+# compiling them again.  Default <HBFSIM_VLLM_CACHE>/modules; an empty
+# HBFSIM_MODULE_CACHE_DIR turns it off.  The agent loads the entries as GPU
+# code, so the default directory is used only when it is absolute, owned by
+# this user and not writable by group or others.
+if [[ -z ${HBFSIM_MODULE_CACHE_DIR+x} ]]; then
+    module_cache="$HBFSIM_VLLM_CACHE/modules"
+    if [[ $module_cache == /* ]] &&
+        mkdir -p -m 700 -- "$module_cache" 2>/dev/null &&
+        [[ -O $module_cache ]] &&
+        (( (8#$(stat -c %a -- "$module_cache") & 8#022) == 0 )); then
+        export HBFSIM_MODULE_CACHE_DIR="$module_cache"
+    else
+        echo "run_timing.sh: module cache $module_cache not used (relative, not ours or writable by others)" >&2
+    fi
+elif [[ -z $HBFSIM_MODULE_CACHE_DIR ]]; then
+    unset HBFSIM_MODULE_CACHE_DIR
+fi
+
 export BPFTIME_CUDA_LATE_PTX_DIR="$HBFSIM_TRITON_PTX_STAGE"
 export BPFTIME_CUDA_LATE_PTX_PREPATCHED=1
 export HBFSIM_BPFTIME_PROBE="${HBFSIM_BPFTIME_PROBE:-${HBFSIM_BUILD_DIR:?HBFSIM_BUILD_DIR is required}/vllm_fused_moe_probe.bpf.o}"

@@ -35,19 +35,29 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-On a machine with no CUDA toolkit installed, the configure step succeeds, all 152 build
-targets build, and 31 of the 34 ctest tests pass. Three tests do not pass on such a
-machine, for three separate reasons:
+With `HBFSIM_ENABLE_CUDA=OFF`, the configure step succeeds, the build completes, and ctest
+registers 90 tests: 89 pass, and `tma_ptxpass` reports Skipped when the `ptxas` that CMake
+found is older than CUDA 13.0 (its fixtures declare PTX version 9.0; the test prints the
+reason, and `-DHBFSIM_TMA_PTXAS=<path>` selects another `ptxas`). These counts come from a
+Linux host that has CUDA toolkits installed, configured with CUDA disabled; a host with no
+CUDA toolkit at all was not tried. With CUDA disabled the runtime is built without its CUDA
+calls, so `fake_cuda_device_state`, `wait_stats_layout` and `prefetch_entry` check that context
+creation and `hbfsim_prefetch_async` refuse, instead of the CUDA-backed behaviour they check
+in a CUDA build.
+
+Three tests depend on the machine, and CI excludes them:
 
 - `vmem_tuning` reads a hard-coded absolute path,
   `${NVME_MEM_SOURCE}/docs/superpowers/results/2026-07-30-vmem-sw-performance.csv`,
-  which is one author's calibration CSV, so `vmem_tuning` passes only on the machine
-  holding that file.
+  which is one author's calibration CSV; without the file it skips the reproduction
+  subtest that needs it.
 - `run_with_bpftime` requires the directory `/usr/local/cuda-12.8` to exist.
-- `context_lifecycle` fails while building a context from the empirical profile
-  `cd8p-vmem-p50`, at line 286 of the test source. The failure reproduces on both the
-  `main` branch and the `docs/eval-mainline` branch, so `context_lifecycle` is an
-  unresolved defect in HBFSim rather than a property of the machine.
+- `context_lifecycle` builds a context from the empirical profile `cd8p-vmem-p50`, whose
+  MQSim engine needs about 15 GB of memory, more than a hosted CI runner has.
+
+[docs/build/cpu-build-and-tests.md](docs/build/cpu-build-and-tests.md) has the details and
+the two correctness options, `HBFSIM_FIX_MQSIM_GC_PROGRESS` and
+`HBFSIM_FIX_CAPACITY_PROGRAM_CARRY`, which are on by default.
 
 ## The rule that matters most in this repository
 

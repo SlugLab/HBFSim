@@ -1,0 +1,1147 @@
+{
+  "schema": "hbfsim.sass_lifter_oracles.v2",
+  "description": "Recovered-PTX oracles of real vendor kernels. ptx_sha256 is the PTX an earlier lifter wrote for the listing (the quarantine file when the strict CLI exits 1). status 'differs' marks an oracle this lifter does not reproduce; reason names every differing site class. Each entry is lifted twice. strict pins the --strict run: current_ptx_sha256, lifter_status and rejected_rows (rows the lifter reports as unsupported). best_effort pins the default run, in which a row without an exact lowering gets an approximate one: lifter_status (RECOVERED_EXACT, RECOVERED_APPROXIMATE or REJECTED), exact_rows, rejected_rows (rows without any lowering), approximate_rows ([address, kind, class] for every row lowered approximately; kind numerical or structural, class lowering or synchronization), kernel_level_approximations (domain restrictions of kernel-specific paths), the ptxas result for the emitted PTX, and current_ptx_sha256. These pins detect changes; they do not show that the PTX is correct, and an approximate row is listed, not measured. Correctness of the exact lowerings is checked by sass/lifter/tests/ptxas_roundtrip.rs; the error of the approximate rows is for the per-kernel output comparison on the GPU. The SASS listings are disassembled vendor kernels and are not part of the repository; each root comes from the environment variable named in roots, and the test skips an entry whose root is absent.",
+  "roots": {
+    "research": "HBFSIM_SASS_ORACLE_RESEARCH_ROOT",
+    "gemvx": "HBFSIM_SASS_ORACLE_GEMVX_ROOT"
+  },
+  "entries": [
+    {
+      "name": "cutlass_bf16_gemm_128x2",
+      "root": "research",
+      "input": "sass-cutlass-v1/sass.txt",
+      "input_sha256": "4727b6c5f501485c09a96483d69d8fdcc02e541aba00c2ec6d19935979b8887f",
+      "kernel": "_ZN7cutlass7Kernel2I68cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2_tn_align8EEvNT_6ParamsE",
+      "ptx_sha256": "8e442ab98fa75d49c94d9dd104ecef8818933c3caaebecafa949ee6d2f8ff034",
+      "produced_by": "hmma lifter line, candidates v17 and v19",
+      "status": "differs",
+      "reason": "One line differs: SEL.64 R18, R18, R30, !P0 at 0x2980. The oracle lowered it as a 32-bit selp, which leaves the high register of the pair unchanged; this lifter rejects the 64-bit select (norm line rule), so the instruction is reported unsupported. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: generic rows now carry explicit rounding (add.rn, mul.rn) and pass the exact form checks; the only lifter diagnostic is still SEL.64 at 0x2980. The kernel stays rejected (CUTLASS domain restriction, BAR/BSSY/BSYNC rows). Best-effort round: SEL.64 at 0x2980 gets the hmma v19 lowering, a 32-bit selp of the low registers as in the oracle (structural); the 12 BAR/BSSY/BSYNC rows and the CUTLASS domain restriction are listed as structural approximations; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [
+          "0x2980"
+        ],
+        "current_ptx_sha256": "712bdcfdf4173712d77dff5638059d22ccc72c23bec5e5bf94c1609081c4f677"
+      },
+      "best_effort": {
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 803,
+        "rejected_rows": [],
+        "approximate_rows": [
+          [
+            "0x820",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1090",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1fd0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2840",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x28f0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x29a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2a90",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2ba0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2ea0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2f90",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x3170",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x31d0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2980",
+            "structural",
+            "lowering"
+          ]
+        ],
+        "kernel_level_approximations": 1,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "a22142bcf8c9a4e773ec18d5314b50225d8766dfc5c33c088340b56a7e7b004e"
+      }
+    },
+    {
+      "name": "cutlass_bf16_gemm_128x1",
+      "root": "research",
+      "input": "sass-cutlass-v1/sass.txt",
+      "input_sha256": "4727b6c5f501485c09a96483d69d8fdcc02e541aba00c2ec6d19935979b8887f",
+      "kernel": "_ZN7cutlass7Kernel2I68cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x1_tn_align8EEvNT_6ParamsE",
+      "ptx_sha256": "06977cb1d5ea2369cf2e09b718b55633b1a9e5a24e89bea728537943f2821787",
+      "produced_by": "hmma lifter line, candidate v19",
+      "status": "differs",
+      "reason": "One line differs: SEL.64 R16, R16, R30, !P0 at 0x2360. The oracle lowered it as a 32-bit selp, which leaves the high register of the pair unchanged; this lifter rejects the 64-bit select (norm line rule), so the instruction is reported unsupported. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: generic rows now carry explicit rounding (add.rn, mul.rn) and pass the exact form checks; the only lifter diagnostic is still SEL.64 at 0x2360. The kernel stays rejected (CUTLASS domain restriction, BAR/BSSY/BSYNC rows). Best-effort round: SEL.64 at 0x2360 gets the hmma v19 lowering, a 32-bit selp of the low registers as in the oracle (structural); the 12 BAR/BSSY/BSYNC rows and the CUTLASS domain restriction are listed as structural approximations; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [
+          "0x2360"
+        ],
+        "current_ptx_sha256": "32f59ffb4c19de04925f382112420007512a04c283556e61572062f63de813f5"
+      },
+      "best_effort": {
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 699,
+        "rejected_rows": [],
+        "approximate_rows": [
+          [
+            "0x870",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1330",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1820",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2220",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x22d0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2380",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2480",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2560",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2850",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2910",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2b30",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2ba0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2360",
+            "structural",
+            "lowering"
+          ]
+        ],
+        "kernel_level_approximations": 1,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "97bd717823b6771875ce4ef19c9b1d6b9238c3c7df60415163dcf1ee9a2b3f97"
+      }
+    },
+    {
+      "name": "rms_norm_li2",
+      "root": "research",
+      "input": "norm-embedding-lift-v25/3/actual.sass",
+      "input_sha256": "35e91ddd4e43c1b363ced1a67d3f730e39a1def7e4d4835e445dcc5dcd3b511a",
+      "kernel": "_ZN4vllm15rms_norm_kernelIN3c108BFloat16ELi8ELi2EEEvPT_PKS3_lllllS6_fii",
+      "ptx_sha256": "7639f2875c3fdbea4cca3b5605a2d4d32f40fe862e182792e0b51f8a87c07f48",
+      "produced_by": "norm lifter line, candidates v16 to v22",
+      "status": "differs",
+      "reason": "The oracle lowers four IMAD.HI.U32 with a register-pair addend as mad.hi.u32, which drops the carry out of the low word; this lifter uses the 64-bit carry-correct form. Four LDG.E.U16 with a negative displacement (for example [R8.64+-0x8] at 0x1030): the oracle drops the displacement and loads from the base register; this lifter subtracts it. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: FADD/FFMA rows with negated operands (FADD.FTZ Rn, -Rm, -RZ; FFMA R0, -R4, R7, 1) in the division fast path are now lowered with their signs; no lifter diagnostics. The kernel stays rejected (domain restriction, BSSY/BSYNC/BAR rows). Best-effort round: no row needs an approximate lowering; the 27 synchronization rows and the 2 domain restrictions are listed as structural approximations; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [],
+        "current_ptx_sha256": "1ffc528d05942c7a9c6567551ddb4ababaf2c63b36922cd09e51ff940143df0f"
+      },
+      "best_effort": {
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 1165,
+        "rejected_rows": [],
+        "approximate_rows": [
+          [
+            "0x40",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x570",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x590",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xbc0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xbf0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xd70",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xd80",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xdf0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1200",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1900",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1970",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1bf0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1dc0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1de0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1f50",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x23e0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x28c0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2970",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2a20",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2a80",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2b00",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x31a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x4310",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x4540",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x48a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x4940",
+            "structural",
+            "synchronization"
+          ]
+        ],
+        "kernel_level_approximations": 2,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "1ffc528d05942c7a9c6567551ddb4ababaf2c63b36922cd09e51ff940143df0f"
+      }
+    },
+    {
+      "name": "rms_norm_li3",
+      "root": "research",
+      "input": "norm-embedding-lift-v25/2/actual.sass",
+      "input_sha256": "a6351bf0f6709886665f51bfa826c6afc2fc3facd3025d9ad4f333f19ce242b9",
+      "kernel": "_ZN4vllm15rms_norm_kernelIN3c108BFloat16ELi8ELi3EEEvPT_PKS3_lllllS6_fii",
+      "ptx_sha256": "6b665a608393a1dd8ae8dace7e26dd7ac6f0102ee14ca0c06f3ed8ca2d323041",
+      "produced_by": "norm lifter line, candidate v23; the runtime variant 2c65c7c5... is this file after a separate domain-restriction script",
+      "status": "differs",
+      "reason": "One line differs: UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT at 0x0030. The oracle writes the comparison operands swapped (0, %ur4) because UPT was not recognised as a static predicate; this lifter keeps the SASS order. The two are equal for NE. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: 31 rows are rejected by the lifter: 11 IADD3.X carry-in, 8 IADD3 with a carry-out predicate, 3 IMAD.HI.U32 pair forms, 2 SEL.64, 2 IMAD.WIDE, 2 ISETP.U64, 1 ISETP.S64, 1 I2F.U64.RP, 1 F2I.U64.TRUNC (before: 7). The kernel stays rejected. Best-effort round: 29 of the 31 rows get the pre-change or research-fork lowering (all structural: carries dropped, 64-bit select, comparisons and conversions as 32-bit); IMAD.WIDE.U32 with a carry-out predicate at 0x4790 and 0x4860 has no lowering in 98fa924 or the forks, so the kernel stays REJECTED.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [
+          "0x200",
+          "0x230",
+          "0x4660",
+          "0x4670",
+          "0x4690",
+          "0x46a0",
+          "0x4700",
+          "0x4730",
+          "0x4760",
+          "0x4790",
+          "0x47b0",
+          "0x47c0",
+          "0x47d0",
+          "0x47f0",
+          "0x4810",
+          "0x4840",
+          "0x4860",
+          "0x4880",
+          "0x48a0",
+          "0x48b0",
+          "0x48d0",
+          "0x48f0",
+          "0x4910",
+          "0x4920",
+          "0x4940",
+          "0x4990",
+          "0x49b0",
+          "0x4a00",
+          "0x4a10",
+          "0x4a20",
+          "0x4a50"
+        ],
+        "current_ptx_sha256": "73661ba3c0540c814ab3f4f3bd97ab6934339a6a5d5248a0768fa44e357eed06"
+      },
+      "best_effort": {
+        "lifter_status": "REJECTED",
+        "exact_rows": 1254,
+        "rejected_rows": [
+          "0x4790",
+          "0x4860"
+        ],
+        "approximate_rows": [
+          [
+            "0x2b0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x450",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x820",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x840",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xe70",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xea0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1020",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1030",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1090",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x14b0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1bb0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1c20",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1f20",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2100",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2120",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2290",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2720",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2c00",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2cb0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2d60",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2dc0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2e40",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x34e0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x4aa0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x4cd0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5030",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x50d0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x200",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x230",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4660",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4670",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4690",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x46a0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4700",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4730",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4760",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x47b0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x47c0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x47d0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x47f0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4810",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4840",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4880",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x48a0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x48b0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x48d0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x48f0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4910",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4920",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4940",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4990",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x49b0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4a00",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4a10",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4a20",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x4a50",
+            "structural",
+            "lowering"
+          ]
+        ],
+        "kernel_level_approximations": 3,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "a8ed9888a72073b079c597cc3950a370398da3ccca86ccf7eedaeec2596415a7"
+      }
+    },
+    {
+      "name": "fused_add_rms_norm",
+      "root": "research",
+      "input": "norm-embedding-lift-v25/1/actual.sass",
+      "input_sha256": "a95d183ee333c3137587abd9044c7b93659f1359b9c4ddf2986f464bf9755910",
+      "kernel": "_ZN4vllm25fused_add_rms_norm_kernelIN3c108BFloat16ELi8EEENSt9enable_ifIXaagtT0_Li0Esr4vllm12_typeConvertIT_EE6existsEvE4typeEPS4_lS7_PKS4_fii",
+      "ptx_sha256": "6b6b416fa2223bcf2df9532fac8980db8f4b724b49b5376005780e6790778854",
+      "produced_by": "norm lifter line, candidates v17 to v22",
+      "status": "differs",
+      "reason": "UIADD3 UR5, UPT, UPT, UR5, UR7, URZ at 0x1a80: the oracle computes UR5 + 0 and drops UR7 (UPT was read as a zero data operand); this lifter adds UR7. Four IMAD.HI.U32 pair-addend sites use the carry-correct form. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: FADD/FFMA rows with negated operands are now lowered with their signs; no lifter diagnostics. The kernel stays rejected (domain restriction, BSSY/BSYNC/BAR rows). Best-effort round: no row needs an approximate lowering; the 17 synchronization rows and the 2 domain restrictions are listed as structural approximations; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [],
+        "current_ptx_sha256": "cba245f15a440759034e0e482912a0b52907b1a70bda5986362550922b659b7f"
+      },
+      "best_effort": {
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 711,
+        "rejected_rows": [],
+        "approximate_rows": [
+          [
+            "0x30",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x150",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x690",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xcc0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xce0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0xe60",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x12f0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x17d0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1880",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1930",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1940",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x19c0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1f30",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2660",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2890",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2bf0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2c90",
+            "structural",
+            "synchronization"
+          ]
+        ],
+        "kernel_level_approximations": 2,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "cba245f15a440759034e0e482912a0b52907b1a70bda5986362550922b659b7f"
+      }
+    },
+    {
+      "name": "embedding_index_select_small",
+      "root": "research",
+      "input": "norm-embedding-lift-v25/0/actual.sass",
+      "input_sha256": "da626334e6ebe32a2c8ea65ea0fe92f4c120d2a90915b9d53594a83b11befea9",
+      "kernel": "_ZN2at6native44_GLOBAL__N__50c743a2_11_Indexing_cu_89862edb21indexSelectSmallIndexIN3c108BFloat16EljLi2ELi2ELin2EEEvNS_4cuda6detail10TensorInfoIT_T1_EENS7_IKS8_S9_EENS7_IKT0_S9_EEiiS9_l",
+      "ptx_sha256": "6819906256410e64b70f9b15c232fd3929e18ee3a0f8620901d5764ff8b04d22",
+      "produced_by": "norm lifter line, an early candidate; the runtime variant c71f5c0a... is this file after a separate domain-restriction script",
+      "status": "differs",
+      "reason": "The oracle comes from an early norm candidate: 64-bit uniform constant loads written as 32-bit moves of 0, IMAD.HI.U32 without the carry, inexact LEA. This lifter's output equals the norm line v23 output for this kernel. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: 7 rows are rejected by the lifter: three LDCU.64 and one LDC from constant bank 4 (formerly written as mov 0), ISETP.GE.S64 at 0x1d0, LEPC and CALL (before: LEPC and CALL). The kernel stays rejected. Best-effort round: ISETP.GE.S64 at 0x1d0 is lowered as a 32-bit comparison and the four c[0x4] constant-bank loads as 0 or as a 32-bit load (structural); LEPC at 0x2d0 and CALL.ABS.NOINC at 0x2e0 have no lowering anywhere, and ptxas rejects the 64-bit loads written into 32-bit registers, so the kernel stays REJECTED.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [
+          "0x1d0",
+          "0x1f0",
+          "0x230",
+          "0x250",
+          "0x260",
+          "0x2d0",
+          "0x2e0"
+        ],
+        "current_ptx_sha256": "8154ca563368bd8ccc7b69ca7191df8c5ffaf75c8994e429c21914b1630c105d"
+      },
+      "best_effort": {
+        "lifter_status": "REJECTED",
+        "exact_rows": 125,
+        "rejected_rows": [
+          "0x2d0",
+          "0x2e0"
+        ],
+        "approximate_rows": [
+          [
+            "0x1b0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x2f0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x310",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x740",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x1d0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x1f0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x230",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x250",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x260",
+            "structural",
+            "lowering"
+          ]
+        ],
+        "kernel_level_approximations": 1,
+        "ptxas": "FAILED",
+        "current_ptx_sha256": "623a04ccf4bbfadc75e1549b61a666c2a5e99071b90e0defc2a916a66904c183"
+      }
+    },
+    {
+      "name": "cublas_gemvx_li6",
+      "root": "gemvx",
+      "input": "qkv-real.sass",
+      "input_sha256": "8bf18f936d5b7dd2eac6b8bd9eaba6499ad3a0070ecb58561aa2b77da67eed53",
+      "kernel": "_ZN8internal5gemvx6kernelIii13__nv_bfloat16S2_S2_fLb0ELb1ELb1ELb0ELi6ELb0E18cublasGemvParamsExIi30cublasGemvTensorStridedBatchedIKS2_ES6_S4_IS2_EfEEENSt9enable_ifIXntT5_EvE4typeET11_",
+      "ptx_sha256": "6db074711d19c3e31cbcc98c6e170f0b4330259f220c2d518ce8aee42b9c9eab",
+      "produced_by": "crate under reproduction/sass-final147-20260926 (lifter.rs 0ec6653a...)",
+      "status": "differs",
+      "reason": "IADD3 goes through a scoped temporary (correct when the destination is also a source); IMAD.HI.U32 pair-addend sites use the carry-correct form (the oracle carried the known mad.hi.u32 defect at 0x4a0/0x4c0); ULEA/LEA are computed exactly instead of the old constant-0 ULEA and addend-dropping LEA, and the default shared scratch is 1536 bytes so the 0x400 CTA window offset stays inside it. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: ISETP.NE.OR P0, PT, R6, RZ, P0 at 0x7870 is now setp.ne.or.s32 with the incoming predicate (it was setp.ne.s32). Six rows are rejected by the lifter: S2UR SR_CgaCtaId at 0x7710 and five LDS/STS rows (shared layout of the original kernel not recovered). The kernel stays rejected (BSSY/BSYNC/BAR rows). Best-effort round: S2UR SR_CgaCtaId at 0x7710 is read as 0 and the five shared accesses at 0x7780-0x78c0 use the 1536-byte scratch array (structural); the 13 synchronization rows are listed; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [
+          "0x7710",
+          "0x7780",
+          "0x77e0",
+          "0x77f0",
+          "0x7810",
+          "0x78c0"
+        ],
+        "current_ptx_sha256": "8ddaf91d3338000f41eba1b00583582187fbfa1a23ea29efd4546589e52b5e03"
+      },
+      "best_effort": {
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 1965,
+        "rejected_rows": [],
+        "approximate_rows": [
+          [
+            "0xe0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x3ea0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x3ec0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5f20",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5f40",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x6e10",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x6e30",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x6e80",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x73a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x76d0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x7700",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x77b0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x7710",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x7780",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x77e0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x77f0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x7810",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x78c0",
+            "structural",
+            "lowering"
+          ]
+        ],
+        "kernel_level_approximations": 0,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "b15c9458441a3d80e54022b51d0a3b663e88b07af5753a313257679c9b6abeac"
+      }
+    },
+    {
+      "name": "cublas_gemvx_li7",
+      "root": "gemvx",
+      "input": "li7-single-image.sass",
+      "input_sha256": "b47041a156744059482761addf9241ea09c4ebdb759a0a0c8938bd47b158527a",
+      "kernel": "_ZN8internal5gemvx6kernelIii13__nv_bfloat16S2_S2_fLb0ELb1ELb1ELb0ELi7ELb0E18cublasGemvParamsExIi30cublasGemvTensorStridedBatchedIKS2_ES6_S4_IS2_EfEEENSt9enable_ifIXntT5_EvE4typeET11_",
+      "ptx_sha256": "e70c7c4bb6429dba28291f4c22d9897b96de3d82e6d87b73689b9beff4bec2d5",
+      "produced_by": "crate under reproduction/sass-final147-20260926 (lifter.rs 0ec6653a...)",
+      "status": "differs",
+      "reason": "IADD3 goes through a scoped temporary (correct when the destination is also a source); IMAD.HI.U32 pair-addend sites use the carry-correct form (the oracle carried the known mad.hi.u32 defect); ULEA/LEA are computed exactly instead of the old constant-0 ULEA and addend-dropping LEA, and the default shared scratch is 1536 bytes so the 0x400 CTA window offset stays inside it. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: ISETP.NE.OR P0, PT, R6, RZ, P0 at 0x7870 is now setp.ne.or.s32 with the incoming predicate (it was setp.ne.s32). Six rows are rejected by the lifter: S2UR SR_CgaCtaId at 0x7710 and five LDS/STS rows (shared layout of the original kernel not recovered). The kernel stays rejected (BSSY/BSYNC/BAR rows). Best-effort round: S2UR SR_CgaCtaId at 0x7710 is read as 0 and the five shared accesses at 0x7780-0x78c0 use the 1536-byte scratch array (structural); the 13 synchronization rows are listed; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "strict": {
+        "lifter_status": "REJECTED",
+        "rejected_rows": [
+          "0x7710",
+          "0x7780",
+          "0x77e0",
+          "0x77f0",
+          "0x7810",
+          "0x78c0"
+        ],
+        "current_ptx_sha256": "4a4af7583ed20cfde72b6f60eb8101cabb058e4ce082e33227a6261ef57716b4"
+      },
+      "best_effort": {
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 1965,
+        "rejected_rows": [],
+        "approximate_rows": [
+          [
+            "0xe0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x3ea0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x3ec0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5f20",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x5f40",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x6e10",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x6e30",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x6e80",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x73a0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x76d0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x7700",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x77b0",
+            "structural",
+            "synchronization"
+          ],
+          [
+            "0x7710",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x7780",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x77e0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x77f0",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x7810",
+            "structural",
+            "lowering"
+          ],
+          [
+            "0x78c0",
+            "structural",
+            "lowering"
+          ]
+        ],
+        "kernel_level_approximations": 0,
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "8b54c672a5522962cbcd3f1eca591f17a1cecc5b215178ca6bec96cc8b78823b"
+      }
+    }
+  ]
+}

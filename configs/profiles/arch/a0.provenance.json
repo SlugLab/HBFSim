@@ -1,0 +1,68 @@
+{
+  "arch": "a0",
+  "model": "qwen3-30b",
+  "params_source": {
+    "fallback": "scripts/eval/arch/fallback_architectures.json",
+    "fallback_sha256": "c3f2211567d66920ba2b80b257a44ea004385f38858555ba465dadf25f6586e0",
+    "params": "scripts/eval/arch/params/architectures.json",
+    "params_sha256": "9db0da7b846f0c75d344d2a138ad4b891a4e575d5fdf41be22308be7daad573b",
+    "schema": "params_table_v1"
+  },
+  "records": [
+    {
+      "field": "time_scale",
+      "note": "FAST runs use time_scale 1 so that wall-clock waits equal modeled waits",
+      "origin": "fallback",
+      "source_key": "assumed:modeling-choice",
+      "status": "assumed",
+      "unit": "1",
+      "value": 1
+    },
+    {
+      "field": "hbm_budget_fraction",
+      "note": "Default HBM budget = 0.5 of the model bytes; EQ4b sweeps 0.125..0.875.",
+      "origin": "params",
+      "source_key": "params:hbm_budget_default",
+      "status": "scenario",
+      "unit": "fraction of model bytes",
+      "value": 0.5
+    },
+    {
+      "field": "models.qwen3-30b.total_weight_bytes",
+      "note": "docs/50-integration/hf-inventory-adapter-plan.md: total tensor payload 61,064,245,248 bytes (BF16)",
+      "origin": "params",
+      "source_key": "params:models.Qwen3-30B.check",
+      "status": "measured",
+      "unit": "B",
+      "value": 61064245248
+    },
+    {
+      "field": "page_bytes",
+      "note": "4 KiB page as the interleaving unit; the spec stripes 4KiB*N*16 across channels.",
+      "origin": "params",
+      "source_key": "params:hbf_page_bytes (docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt)",
+      "status": "spec",
+      "unit": "B",
+      "value": 4096
+    },
+    {
+      "field": "program_latency_ns",
+      "note": "nominal.json program_latency_ns; unused by read-only weight runs",
+      "origin": "fallback",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "status": "assumed",
+      "unit": "ns",
+      "value": 100000
+    },
+    {
+      "field": "queue_depth",
+      "note": "nominal.json queue_depth=128",
+      "origin": "fallback",
+      "source_key": "repo:configs/profiles/nominal.json",
+      "status": "assumed",
+      "unit": "requests",
+      "value": 128
+    }
+  ],
+  "status": "assumed"
+}

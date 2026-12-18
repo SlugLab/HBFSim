@@ -410,3 +410,146 @@ def test_plugin_registration_is_idempotent(tmp_path):
         },
     ))
     assert isinstance(instance, loader_module.HbfSimModelLoader)
+
+
+class _OpenSession:
+    def __init__(self, stats):
+        self._stats = stats
+
+    def is_open(self):
+        return True
+
+    def wait_stats(self):
+        return self._stats
+
+
+def _wait(critical, events=1):
+    return {"status": "AVAILABLE", "wait_events": events, "charged_wait_ns": 2 * critical,
+            "realized_wait_ns": 2 * critical, "critical_wait_ns": critical}
+
+
+def test_wait_stats_snapshot_sums_open_sessions(monkeypatch):
+    sessions = loader_module.weakref.WeakSet()
+    monkeypatch.setattr(loader_module, "_OPEN_SESSIONS", sessions)
+    assert loader_module.wait_stats_snapshot()["status"] == "UNAVAILABLE"
+    first, second = _OpenSession(_wait(10)), _OpenSession(_wait(5, events=2))
+    sessions.add(first)
+    sessions.add(second)
+    assert loader_module.wait_stats_snapshot() == _wait(15, events=3)
+    broken = _OpenSession({"status": "UNAVAILABLE", "reason": "unsupported (5)"})
+    sessions.add(broken)
+    assert loader_module.wait_stats_snapshot()["reason"] == "unsupported (5)"
+
+
+def test_native_session_reads_the_extension_wait_counters():
+    class Library:
+        def hbfsim_vllm_session_wait_stats(self, handle, out):
+            assert handle.value == 0x1234
+            out._obj.wait_events = 3
+            out._obj.critical_wait_ns = 700
+            return loader_module.HBFSIM_OK
+
+    session = object.__new__(loader_module.NativeTimingSession)
+    session._library = Library()
+    session._handle = loader_module.ctypes.c_void_p(0x1234)
+    stats = session.wait_stats()
+    assert stats["status"] == "AVAILABLE"
+    assert stats["wait_events"] == 3 and stats["critical_wait_ns"] == 700
+    session._library = object()
+    assert session.wait_stats()["status"] == "UNAVAILABLE"
+    session._handle = loader_module.ctypes.c_void_p()
+
+
+
+# --- registration deferred until after the warm-up (run.py --warmup-native) ---
+
+def _deferred_loader(tmp_path, **extra):
+    from vllm.config.load import LoadConfig
+
+    config = {
+        "profile_path": "/profiles/nominal.json",
+        "report_dir": str(tmp_path),
+        "underlying_load_format": "safetensors",
+        "instrumentation_policy": "partial",
+        **extra,
+    }
+    return loader_module.HbfSimModelLoader(
+        LoadConfig(load_format="hbfsim", model_loader_extra_config=config))
+
+
+class _RecordingDelegate:
+    def __init__(self, model, events):
+        self.model, self.events = model, events
+
+    def load_model(self, **kwargs):
+        self.events.append("delegate")
+        return self.model
+
+    def download_model(self, model_config):
+        return None
+
+    def load_weights(self, model, model_config):
+        return None
+
+
+class _RecordingArch:
+    def __init__(self, events):
+        self.events = events
+
+    def before_model_load(self):
+        self.events.append("arch-before")
+
+    def after_model_load(self, model, report_dir):
+        self.events.append("arch-after")
+
+
+def test_deferred_loader_registers_only_when_armed(monkeypatch, tmp_path):
+    loader = _deferred_loader(tmp_path, defer_registration=True)
+    model = FakeModel([])
+    events = []
+    loader._delegate = _RecordingDelegate(model, events)
+    monkeypatch.setattr(loader_module, "_arch_placement", _RecordingArch(events))
+    monkeypatch.setattr(loader_module, "_DEFERRED_REGISTRATIONS", [])
+
+    def register(finalized, timing_config):
+        assert finalized is model
+        assert timing_config.defer_registration
+        events.append("register")
+        return {"unique_storage_count": 1}
+
+    monkeypatch.setattr(loader_module, "register_model_storages", register)
+    assert loader.load_model(vllm_config=object(), model_config=object()) is model
+    # Loading leaves the model unregistered: its launches run the original kernels.
+    assert events == ["arch-before", "delegate"]
+    assert loader_module.arm_deferred_registration() == 1
+    assert events == ["arch-before", "delegate", "register", "arch-after"]
+    # Arming twice registers nothing again.
+    assert loader_module.arm_deferred_registration() == 0
+    assert events.count("register") == 1
+
+
+def test_loader_without_deferral_registers_while_loading(monkeypatch, tmp_path):
+    loader = _deferred_loader(tmp_path)
+    model = FakeModel([])
+    events = []
+    loader._delegate = _RecordingDelegate(model, events)
+    monkeypatch.setattr(loader_module, "_arch_placement", _RecordingArch(events))
+    monkeypatch.setattr(loader_module, "_DEFERRED_REGISTRATIONS", [])
+    monkeypatch.setattr(loader_module, "register_model_storages",
+                        lambda model, config: events.append("register"))
+    loader.load_model(vllm_config=object(), model_config=object())
+    assert events == ["arch-before", "delegate", "register", "arch-after"]
+    assert loader_module.arm_deferred_registration() == 0
+
+
+def test_deferred_registration_must_be_boolean(tmp_path):
+    with pytest.raises(ValueError, match="defer_registration must be boolean"):
+        _deferred_loader(tmp_path, defer_registration="yes")
+
+
+def test_deferred_registration_refuses_the_strict_policy(tmp_path):
+    # Strict policy runs every launch of a rewritten kernel instrumented,
+    # including those before registration, so there is nothing to defer.
+    with pytest.raises(ValueError, match="defer_registration requires"):
+        _deferred_loader(tmp_path, defer_registration=True,
+                         instrumentation_policy="strict")

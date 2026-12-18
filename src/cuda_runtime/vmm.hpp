@@ -97,12 +97,18 @@ class VmmFramePool {
     {
         return reserved_bytes_;
     }
+    // Allocation granularity the pool was created with; 0 after a move.
+    [[nodiscard]] std::size_t granularity() const noexcept
+    {
+        return granularity_;
+    }
     [[nodiscard]] bool release() noexcept;
 
   private:
     VmmDriver* driver_{nullptr};
     std::uintptr_t base_{0};
     std::size_t reserved_bytes_{0};
+    std::size_t granularity_{0};
     std::uint64_t handle_{0};
     bool mapped_{false};
     std::vector<std::uint64_t> frame_addresses_;

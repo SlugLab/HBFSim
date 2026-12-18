@@ -95,14 +95,17 @@ bool CapacityRuntime::PinnedPage::release() noexcept
 
 std::unique_ptr<CapacityRuntime> CapacityRuntime::create(
     const Profile& profile, host_service::ControlView control,
-    std::uintptr_t cuda_context, int device_ordinal)
+    std::uintptr_t cuda_context, int device_ordinal,
+    host_service::CapacityProgramObligationTable* obligations)
 {
     if (!control.valid() || cuda_context == 0 || device_ordinal < 0) {
         return nullptr;
     }
+    if(obligations && (!obligations->valid() ||
+        !obligations->header()->peer_ready.load(std::memory_order_acquire)))return nullptr;
     try {
         return std::unique_ptr<CapacityRuntime>(new CapacityRuntime(
-            profile, control, cuda_context, device_ordinal));
+            profile, control, cuda_context, device_ordinal, obligations));
     } catch (...) {
         return nullptr;
     }
@@ -111,11 +114,11 @@ std::unique_ptr<CapacityRuntime> CapacityRuntime::create(
 CapacityRuntime::CapacityRuntime(const Profile& profile,
                                  host_service::ControlView control,
                                  std::uintptr_t cuda_context,
-                                 int device_ordinal)
+                                 int device_ordinal,
+                                 host_service::CapacityProgramObligationTable* obligations)
     : page_bytes_(profile.page_bytes), cuda_context_(cuda_context),
       device_ordinal_(device_ordinal), driver_(),
       stats_enabled_(capacity_stats_enabled()),
-      vmm_granularity_(driver_.granularity(device_ordinal)),
       vmm_(VmmFramePool::create(driver_, frame_count(profile),
                                 profile.page_bytes, device_ordinal)),
       cache_(vmm_.frame_addresses()), router_(),
@@ -142,7 +145,7 @@ CapacityRuntime::CapacityRuntime(const Profile& profile,
                   [this](std::uint64_t frame, std::span<std::byte> bytes) {
                       return frame_to_host(frame, bytes);
                   },
-          }, stats_enabled_),
+          }, stats_enabled_, obligations),
       worker_(control, service_, std::chrono::microseconds(50),
               &CapacityRuntime::start_worker, this,
               &CapacityRuntime::stop_worker, this)
@@ -248,12 +251,23 @@ void CapacityRuntime::stop()
     worker_.stop();
 }
 
+RequestStatus CapacityRuntime::stop_until(std::chrono::steady_clock::time_point deadline)
+{
+    return worker_.stop_until(deadline);
+}
+RequestStatus CapacityRuntime::flush_until(
+    host_service::CapacityPageService::ModelProgram model,
+    std::optional<std::uint32_t> range, std::chrono::steady_clock::time_point deadline)
+{
+    return worker_.flush_until(model, range, deadline);
+}
+
 CapacityRuntimeStats CapacityRuntime::stats()
 {
     return {
         .enabled = stats_enabled_,
         .page_bytes = page_bytes_,
-        .vmm_granularity = vmm_granularity_,
+        .vmm_granularity = vmm_.granularity(),
         .pool_allocated_bytes = vmm_.reserved_bytes(),
         .logical_frame_count = vmm_.frame_addresses().size(),
         .service = service_.stats(),

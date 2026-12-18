@@ -150,8 +150,40 @@ struct alignas(64) DeviceTimingState {
     std::uint64_t completion_consumer;
     std::uint64_t admission_count;
     std::uint64_t poisoned;
+    // FAST-path wait counters (hbfsim_get_wait_stats). wait_events counts page
+    // groups whose modeled target lay after their arrival; charged_wait_ns sums
+    // max(0, target - arrival) over them; realized_wait_ns sums the GPU-clock
+    // time spent in the wait (0 under zero-injected wait); critical_wait_ns
+    // sums, over launches, the largest cumulative charged wait of one warp.
+    std::uint64_t wait_events;
+    std::uint64_t charged_wait_ns;
+    std::uint64_t realized_wait_ns;
+    std::uint64_t critical_wait_ns;
 };
 static_assert(sizeof(DeviceTimingState) == 128);
+
+// Device-only bookkeeping for critical_wait_ns, allocated right after the
+// DeviceTimingState. A warp's cumulative wait is kept in the slot of the
+// hardware warp slot it occupies (%smid x %warpid), tagged with the launch
+// (%gridid) and the warp's index in its grid; launch_max holds, per
+// launch (gridid modulo kWaitTrackLaunchSlots), the largest cumulative wait
+// seen so far, packed as (gridid tag << 40 | nanoseconds).
+inline constexpr std::uint32_t kWaitTrackWarpsPerSm = 64;
+inline constexpr std::uint32_t kWaitTrackSms = 256;
+inline constexpr std::uint32_t kWaitTrackWarpSlots =
+    kWaitTrackWarpsPerSm * kWaitTrackSms;
+inline constexpr std::uint32_t kWaitTrackLaunchSlots = 64;
+inline constexpr std::uint32_t kWaitTrackValueBits = 40;
+struct WaitTrackWarpSlot {
+    std::uint64_t grid;
+    std::uint64_t warp;
+    std::uint64_t cumulative_ns;
+    std::uint64_t reserved;
+};
+struct alignas(64) DeviceWaitTrack {
+    std::uint64_t launch_max[kWaitTrackLaunchSlots];
+    WaitTrackWarpSlot warps[kWaitTrackWarpSlots];
+};
 
 struct alignas(64) SharedRangeRecord {
     std::uint64_t base;
@@ -166,6 +198,29 @@ struct alignas(64) SharedRangeRecord {
     std::uint64_t page_bytes;
     std::uint64_t reserved1;
 };
+
+// Mirror of hbfsim::device::ControlSnapshot (device range-table copy after the
+// wait track; see src/cuda_runtime/device/hbf_device.cuh).
+inline constexpr std::uint64_t kControlSnapshotMagic = 0x48424653534e4150ULL;
+struct alignas(64) ControlSnapshotHead {
+    std::uint64_t magic;
+    std::uint64_t sequence;
+    std::uint64_t control_address;
+    std::uint64_t generation;
+    std::uint32_t range_count;
+    std::uint32_t reserved0;
+    std::uint64_t envelope_begin;
+    std::uint64_t envelope_end;
+    std::uint64_t fast_area_address;  // FAST settle area or pre-filter, 0 = none
+};
+static_assert(sizeof(ControlSnapshotHead) == 64);
+struct alignas(64) ControlSnapshot {
+    ControlSnapshotHead head;
+    SharedControlHeader header;
+    SharedRangeRecord ranges[kRangeCapacity];
+};
+inline constexpr std::uint32_t kDeviceStateBytes =
+    sizeof(DeviceTimingState) + sizeof(DeviceWaitTrack) + sizeof(ControlSnapshot);
 
 template <typename T>
 struct alignas(64) SharedRingSlot {
@@ -189,6 +244,12 @@ static_assert(std::is_trivially_copyable_v<SharedCompletionSlot>);
 static_assert(sizeof(SharedControlHeader) == 384);
 static_assert(offsetof(SharedControlHeader, device_state_address) == 344);
 static_assert(offsetof(SharedControlHeader, producer_mode) == 356);
+// Architecture pools (docs/reference/arch-pools.md): reserved_device_state[0]
+// holds the ArchPoolTable device address and [1] its size (both zero = no
+// pools); SharedRangeRecord::reserved1 bits [7:0] select the range's pool
+// (0 = the profile's default pool, k = pool id k-1; bits [63:8] zero).
+static_assert(offsetof(SharedControlHeader, reserved_device_state) == 368);
+static_assert(offsetof(SharedRangeRecord, reserved1) == 56);
 static_assert(sizeof(SharedRangeRecord) == 64);
 static_assert(sizeof(SharedRequestSlot) == 128);
 static_assert(sizeof(SharedCompletionSlot) == 128);

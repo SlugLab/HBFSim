@@ -1,0 +1,38 @@
+// Legacy (non-bulk) 16-byte asynchronous copy from global to shared memory,
+// written the way Triton emits it for its pipelined loads: the source size is
+// a register that is 16 for in-bounds lanes and 0 for lanes the copy must
+// zero-fill. The second copy is predicated, as Triton emits under a mask.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry cp_async_probe(
+    .param .u64 cp_async_probe_param_0,
+    .param .u32 cp_async_probe_param_1
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<8>;
+    .shared .align 16 .b8 tile[1024];
+
+    ld.param.u64 %rd1, [cp_async_probe_param_0];
+    ld.param.u32 %r1, [cp_async_probe_param_1];
+    mov.u32 %r2, %tid.x;
+    shl.b32 %r3, %r2, 4;
+    mov.u32 %r4, tile;
+    add.s32 %r5, %r4, %r3;
+    cvt.u64.u32 %rd2, %r3;
+    add.s64 %rd3, %rd1, %rd2;
+    setp.lt.u32 %p1, %r2, %r1;
+    selp.b32 %r6, 16, 0, %p1;
+    cp.async.cg.shared.global [ %r5 + 0 ], [ %rd3 + 0 ], 0x10, %r6;
+    add.s32 %r8, %r5, 512;
+    add.s64 %rd4, %rd3, 512;
+    setp.lt.u32 %p2, %r2, 32;
+    @%p2 cp.async.cg.shared.global [ %r8 + 0 ], [ %rd4 + 0 ], 0x10, %r6;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    bar.sync 0;
+    ret;
+}

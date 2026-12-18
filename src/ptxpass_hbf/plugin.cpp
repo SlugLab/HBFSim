@@ -1,5 +1,6 @@
 #include "hbfsim/durable_append.hpp"
 #include "transform.hpp"
+#include <hbfsim/fast_impl.hpp>
 #include <hbfsim/timing_future_abi.hpp>
 #include <hbfsim/coverage.hpp>
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES)
@@ -432,7 +433,44 @@ extern "C" int process_input(const char* input, int length, char* output)
             .ebpf_communication_data_symbol = request_json.value(
                 "ebpf_communication_data_symbol", "constData"),
             .transform_mode=mode,
+            // FAST-path pre-filter (include/hbfsim/fast_prefilter.hpp): the
+            // same switch the runtime reads to build the pre-filter cells.
+            // HBFSIM_FAST_PREFILTER=1: per-access check; =2: launch
+            // constants hoisted to function entry.
+            .fast_prefilter=mode=="synchronous" &&
+                (request_json.value("fast_prefilter",false) ||
+                 [] { const char* v=std::getenv("HBFSIM_FAST_PREFILTER");
+                      return v!=nullptr && (std::string_view{v}=="1" ||
+                                            std::string_view{v}=="2"); }()),
+            .fast_prefilter_hoist=request_json.value("fast_prefilter_hoist",false) ||
+                [] { const char* v=std::getenv("HBFSIM_FAST_PREFILTER");
+                     return v!=nullptr && std::string_view{v}=="2"; }(),
         };
+        // FAST implementation (include/hbfsim/fast_impl.hpp): settle by default,
+        // the helper when HBFSIM_FAST_IMPL=helper or when HBFSIM_FAST_PROFILE names
+        // a profile settle mode cannot model (the manifest records the reason).
+        const char* fast_impl_reason="";
+        if (mode=="synchronous") {
+            const auto choice=hbfsim::fast_impl::choose_from_environment();
+            request.fast_settle=choice.settle;
+            fast_impl_reason=choice.reason;
+            if (request.fast_settle) {
+                // The settle area and the pre-filter share one snapshot slot
+                // (ControlSnapshotHead::fast_area_address); settle owns it.
+                request.fast_prefilter=false;
+                request.fast_prefilter_hoist=false;
+                // Native register counts for the settle waves: HBFSIM_PTXAS
+                // ("off" disables), else the toolkit ptxas found at build time.
+                const char* ptxas=std::getenv("HBFSIM_PTXAS");
+                if (ptxas!=nullptr && *ptxas!='\0') {
+                    if (std::string_view{ptxas}!="off") request.ptxas=ptxas;
+                } else {
+#if defined(HBFSIM_DEFAULT_PTXAS)
+                    request.ptxas=HBFSIM_DEFAULT_PTXAS;
+#endif
+                }
+            }
+        }
         if(mode==hbfsim::timing_future::kMode &&
             (request_json.contains("maximum_thread_futures") || request_json.contains("maximum_block_threads")))
             throw std::invalid_argument("fixed_future_resource_contract: thread=16 block=1024");
@@ -500,6 +538,19 @@ extern "C" int process_input(const char* input, int length, char* output)
             }
         }
 
+        // A bulk tensor copy reaches global memory through a TensorMap
+        // descriptor, not through a pointer the parameter analysis can see, so
+        // its parameters are classified scalar. While such a copy is reported
+        // unsupported, every pointer-wide parameter is listed with it: the
+        // gate then refuses a launch whose argument lies in an HBF range with
+        // the TMA operation and its reason, instead of a generic one.
+        const auto tma_unsupported = std::find_if(
+            relevant_unsupported.begin(), relevant_unsupported.end(),
+            [](const std::string& opcode) {
+                return opcode.starts_with("cp.async.bulk.tensor.") ||
+                       opcode.starts_with("cp.reduce.async.bulk.tensor.") ||
+                       opcode.starts_with("cp.async.bulk.prefetch.tensor.");
+            });
         nlohmann::json unsupported = nlohmann::json::array();
         if (!relevant_unsupported.empty()) {
             for (const auto& parameter : parameters) {
@@ -507,6 +558,11 @@ extern "C" int process_input(const char* input, int length, char* output)
                     unsupported.push_back(
                         {{"index", parameter.index},
                          {"operation", relevant_unsupported.front()}});
+                } else if (tma_unsupported != relevant_unsupported.end() &&
+                           parameter.width == 8) {
+                    unsupported.push_back(
+                        {{"index", parameter.index},
+                         {"operation", *tma_unsupported}});
                 }
             }
         }
@@ -533,6 +589,11 @@ extern "C" int process_input(const char* input, int length, char* output)
             {"unsupported_instructions", relevant_unsupported.size()},
             {"unsupported_opcodes", relevant_unsupported},
         };
+        if (request.fast_settle) manifest["fast_impl"]="settle";
+        else if (mode=="synchronous") {
+            manifest["fast_impl"]="helper";
+            manifest["fast_impl_reason"]=fast_impl_reason;
+        }
         manifest.update(future_fields);
         if(mode==hbfsim::timing_future::kMode) {
             manifest["ptx_target"]="sm_120";

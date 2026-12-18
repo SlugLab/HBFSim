@@ -1,5 +1,6 @@
 #include "hbfsim/durable_append.hpp"
 #include "transform.hpp"
+#include <hbfsim/fast_impl.hpp>
 #include <hbfsim/timing_future_abi.hpp>
 #include <hbfsim/coverage.hpp>
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES)
@@ -740,6 +741,27 @@ extern "C" int process_input(const char* input, int length, char* output)
                 "ebpf_communication_data_symbol", "constData"),
             .transform_mode=mode,
         };
+        // FAST implementation (include/hbfsim/fast_impl.hpp): settle by default,
+        // the helper when HBFSIM_FAST_IMPL=helper or when HBFSIM_FAST_PROFILE names
+        // a profile settle mode cannot model (the manifest records the reason).
+        const char* fast_impl_reason="";
+        if (mode=="synchronous") {
+            const auto choice=hbfsim::fast_impl::choose_from_environment();
+            request.fast_settle=choice.settle;
+            fast_impl_reason=choice.reason;
+            if (request.fast_settle) {
+                // Native register counts for the settle waves: HBFSIM_PTXAS
+                // ("off" disables), else the toolkit ptxas found at build time.
+                const char* ptxas=std::getenv("HBFSIM_PTXAS");
+                if (ptxas!=nullptr && *ptxas!='\0') {
+                    if (std::string_view{ptxas}!="off") request.ptxas=ptxas;
+                } else {
+#if defined(HBFSIM_DEFAULT_PTXAS)
+                    request.ptxas=HBFSIM_DEFAULT_PTXAS;
+#endif
+                }
+            }
+        }
         if(mode==hbfsim::timing_future::kMode &&
             (request_json.contains("maximum_thread_futures") || request_json.contains("maximum_block_threads")))
             throw std::invalid_argument("fixed_future_resource_contract: thread=16 block=1024");
@@ -861,6 +883,11 @@ extern "C" int process_input(const char* input, int length, char* output)
             {"unsupported_instructions", relevant_unsupported.size()},
             {"unsupported_opcodes", relevant_unsupported},
         };
+        if (request.fast_settle) manifest["fast_impl"]="settle";
+        else if (mode=="synchronous") {
+            manifest["fast_impl"]="helper";
+            manifest["fast_impl_reason"]=fast_impl_reason;
+        }
         manifest.update(future_fields);
         if(mode==hbfsim::timing_future::kMode) {
             manifest["ptx_target"]="sm_120";

@@ -1,0 +1,2131 @@
+{
+ "schema": "hbfsim.fastpath.v1",
+ "tier": "micro",
+ "package": "h0",
+ "commit": "b357310",
+ "dirty": false,
+ "build": {
+  "dir": "<scratch>/build/h0/fast",
+  "cmake_flags": "-DHBFSIM_ENABLE_CUDA=ON -DHBFSIM_ENABLE_MQSIM=OFF -DHBFSIM_ENABLE_TIMING_FUTURES=OFF -DHBFSIM_ENABLE_THERMAL=OFF -DHBFSIM_ENABLE_SASS_LIFTER=OFF -DHBFSIM_ENABLE_UCIE=OFF -DCMAKE_CUDA_ARCHITECTURES=120",
+  "build_type": ""
+ },
+ "bpftime_build": "<scratch>/build/int-w2/bpftime",
+ "env": {
+  "gpu": "RTX PRO 6000 Blackwell Server Edition",
+  "gpu_before": {
+   "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+   "compute_apps": "",
+   "time_utc": "2026-12-18T12:39:03.509527+00:00"
+  },
+  "gpu_after": {
+   "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+   "compute_apps": "",
+   "time_utc": "2026-12-18T12:39:38.527319+00:00"
+  }
+ },
+ "profile": {
+  "base": "configs/profiles/arch/a3.json",
+  "read_latency_ns": 200000
+ },
+ "cases": [
+  {
+   "name": "K1",
+   "mode": "zero_injected",
+   "launches": 10,
+   "native_ms": 0.016847999750000002,
+   "median_ms": 10.638479700000001,
+   "p10_ms": 10.4396477,
+   "p90_ms": 10.7470398,
+   "dilation": 631.438738002118,
+   "ns_per_in_range_lane": 0.6330985844284297,
+   "ns_per_out_of_range_lane": null,
+   "requests": 16384.0,
+   "charged_pages": 16384.0,
+   "critical_wait_ms_per_launch": 6.2165905,
+   "realized_wait_ms_per_launch": 0.0,
+   "expected_added_ns": 0,
+   "measured_added_ns": null,
+   "outputs_equal": true,
+   "contended": false
+  },
+  {
+   "name": "K2",
+   "mode": "zero_injected",
+   "launches": 10,
+   "native_ms": 0.0489119999,
+   "median_ms": 40.269823099999996,
+   "p10_ms": 38.1366386,
+   "p90_ms": 42.0302086,
+   "dilation": 823.3117268222761,
+   "ns_per_in_range_lane": 2.397353118664026,
+   "ns_per_out_of_range_lane": null,
+   "requests": 16384.0,
+   "charged_pages": 16384.0,
+   "critical_wait_ms_per_launch": 32.545322,
+   "realized_wait_ms_per_launch": 0.0,
+   "expected_added_ns": 0,
+   "measured_added_ns": null,
+   "outputs_equal": true,
+   "contended": false
+  },
+  {
+   "name": "K4",
+   "mode": "zero_injected",
+   "launches": 10,
+   "native_ms": 0.016815999499999998,
+   "median_ms": 7.907360075,
+   "p10_ms": 7.82611179,
+   "p90_ms": 8.04796791,
+   "dilation": 470.2283723902347,
+   "ns_per_in_range_lane": 0.4703130767047405,
+   "ns_per_out_of_range_lane": null,
+   "requests": 16384.0,
+   "charged_pages": 16384.0,
+   "critical_wait_ms_per_launch": 13.581807,
+   "realized_wait_ms_per_launch": 0.0,
+   "expected_added_ns": 0,
+   "measured_added_ns": null,
+   "outputs_equal": true,
+   "contended": false
+  },
+  {
+   "name": "K1",
+   "mode": "nominal",
+   "launches": 10,
+   "native_ms": 0.016847999750000002,
+   "median_ms": 10.317135799999999,
+   "p10_ms": 10.1723843,
+   "p90_ms": 10.482976,
+   "dilation": 612.3656192480652,
+   "ns_per_in_range_lane": 0.6139449954181909,
+   "ns_per_out_of_range_lane": null,
+   "requests": 16384.0,
+   "charged_pages": 16384.0,
+   "critical_wait_ms_per_launch": 3.750898,
+   "realized_wait_ms_per_launch": 2529.061504,
+   "expected_added_ns": 800000,
+   "measured_added_ns": -321343.90000000224,
+   "outputs_equal": true,
+   "contended": false
+  },
+  {
+   "name": "K2",
+   "mode": "nominal",
+   "launches": 10,
+   "native_ms": 0.0489119999,
+   "median_ms": 41.5624008,
+   "p10_ms": 37.9897614,
+   "p90_ms": 44.862175,
+   "dilation": 849.7383236214799,
+   "ns_per_in_range_lane": 2.4743967533171176,
+   "ns_per_out_of_range_lane": null,
+   "requests": 16384.0,
+   "charged_pages": 16384.0,
+   "critical_wait_ms_per_launch": 32.866239,
+   "realized_wait_ms_per_launch": 62.915888,
+   "expected_added_ns": 200000,
+   "measured_added_ns": 1292577.7000000025,
+   "outputs_equal": true,
+   "contended": false
+  },
+  {
+   "name": "K4",
+   "mode": "nominal",
+   "launches": 10,
+   "native_ms": 0.016815999499999998,
+   "median_ms": 7.65495992,
+   "p10_ms": 7.50675201,
+   "p90_ms": 7.72918415,
+   "dilation": 455.21884797867654,
+   "ns_per_in_range_lane": 0.45526885512471194,
+   "ns_per_out_of_range_lane": null,
+   "requests": 16384.0,
+   "charged_pages": 16384.0,
+   "critical_wait_ms_per_launch": 6.4515025,
+   "realized_wait_ms_per_launch": 2326.92512,
+   "expected_added_ns": 800000,
+   "measured_added_ns": -252400.15500000012,
+   "outputs_equal": true,
+   "contended": false
+  }
+ ],
+ "verdict": {
+  "correctness_a": true,
+  "correctness_b": null,
+  "correctness_c": {
+   "K1": {
+    "measured_added_ms": -0.32134390000000224,
+    "expected_added_ms": 0.8
+   },
+   "K2": {
+    "measured_added_ms": 1.2925777000000025,
+    "expected_added_ms": 0.2
+   },
+   "K4": {
+    "measured_added_ms": -0.2524001550000001,
+    "expected_added_ms": 0.8
+   }
+  }
+ },
+ "raw": {
+  "schema_version": 1,
+  "argv": [
+   "scripts/perf/run_access_cost.py",
+   "--gpu-lock",
+   "<scratch>/.gpu.lock",
+   "--process-per-case",
+   "--build-dir",
+   "<scratch>/build/h0/fast",
+   "--bpftime-build-dir",
+   "<scratch>/build/int-w2/bpftime",
+   "--modes",
+   "zero_injected,nominal",
+   "--cases",
+   "K1,K2,K4",
+   "--warmup",
+   "3",
+   "--launches",
+   "10",
+   "--min-launches",
+   "5",
+   "--case-seconds",
+   "60",
+   "--profile",
+   "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+   "--out",
+   "<scratch>/build/h0/e1f/a3-L200000.json"
+  ],
+  "git": {
+   "commit": "b3573101c1e3aefa5982216a675b42881a6eb731",
+   "dirty": false
+  },
+  "gpu_before": {
+   "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+   "compute_apps": "",
+   "time_utc": "2026-12-18T12:39:03.509527+00:00"
+  },
+  "profiles": {
+   "nominal": {
+    "path": "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+    "sha256": "40ff3e4a9e878d0f458e402360625442fbf16cf559a4a53d4bf116c83e2b73d0"
+   },
+   "floor": {
+    "path": "<scratch>/build/h0/e1f/a3-L200000-artifacts/floor-profile.json",
+    "sha256": "a2a972624d6abf5dc4541774198b8b405aac095568b02068ea3dcb7ca7180351"
+   }
+  },
+  "gpu_after": {
+   "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+   "compute_apps": "",
+   "time_utc": "2026-12-18T12:39:38.527319+00:00"
+  },
+  "raw": {
+   "native": {
+    "schema_version": 1,
+    "mode": "native",
+    "warps": 4096,
+    "threads_per_block": 256,
+    "iterations_per_lane": 128,
+    "bytes_per_launch": 67108864,
+    "page_bytes": 16384,
+    "lane_accesses_per_launch": 16777216,
+    "warmup_launches": 3,
+    "max_timed_launches": 10,
+    "min_timed_launches": 5,
+    "case_seconds": 60,
+    "cases": [
+     {
+      "name": "K1",
+      "layout": 0,
+      "registered": true,
+      "accounting": false,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       0.0178880002,
+       0.0155840004,
+       0.0170239992,
+       0.0153599996,
+       0.0167999994,
+       0.0175039992,
+       0.0179200005,
+       0.0167999994,
+       0.0161600001,
+       0.0168960001
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "wait_per_launch": [],
+      "access_accounting": null
+     },
+     {
+      "name": "K2",
+      "layout": 1,
+      "registered": true,
+      "accounting": false,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       0.0510400012,
+       0.0502719991,
+       0.0495040007,
+       0.0493119992,
+       0.049279999,
+       0.0482879989,
+       0.0485440008,
+       0.0472000018,
+       0.0477119982,
+       0.0484159999
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "wait_per_launch": [],
+      "access_accounting": null
+     },
+     {
+      "name": "K4",
+      "layout": 0,
+      "registered": true,
+      "accounting": false,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       0.0183359999,
+       0.0172799993,
+       0.0164160002,
+       0.0153280003,
+       0.01712,
+       0.0170879997,
+       0.0176320001,
+       0.0165439993,
+       0.0153280003,
+       0.0153280003
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "wait_per_launch": [],
+      "access_accounting": null
+     }
+    ],
+    "command": [
+     "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+     "--mode",
+     "native",
+     "--output",
+     "<scratch>/build/h0/e1f/a3-L200000-artifacts/native/K1/bench.json",
+     "--cases",
+     "K1",
+     "--warmup",
+     "3",
+     "--launches",
+     "10",
+     "--min-launches",
+     "5",
+     "--case-seconds",
+     "60"
+    ],
+    "gpu_before": {
+     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+     "compute_apps": "",
+     "time_utc": "2026-12-18T12:39:03.547172+00:00"
+    },
+    "gpu_after": {
+     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+     "compute_apps": "",
+     "time_utc": "2026-12-18T12:39:04.203897+00:00"
+    },
+    "commands": [
+     [
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "native",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/native/K1/bench.json",
+      "--cases",
+      "K1",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60"
+     ],
+     [
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "native",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/native/K2/bench.json",
+      "--cases",
+      "K2",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60"
+     ],
+     [
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "native",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/native/K4/bench.json",
+      "--cases",
+      "K4",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60"
+     ]
+    ],
+    "gpu_before_per_process": [
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:03.547172+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:04.242137+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 2 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:04.892131+00:00"
+     }
+    ],
+    "gpu_after_per_process": [
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:04.203897+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 2 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:04.850862+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:05.549030+00:00"
+     }
+    ]
+   },
+   "zero_injected": {
+    "schema_version": 1,
+    "mode": "instrumented",
+    "warps": 4096,
+    "threads_per_block": 256,
+    "iterations_per_lane": 128,
+    "bytes_per_launch": 67108864,
+    "page_bytes": 16384,
+    "lane_accesses_per_launch": 16777216,
+    "warmup_launches": 3,
+    "max_timed_launches": 10,
+    "min_timed_launches": 5,
+    "case_seconds": 60,
+    "cases": [
+     {
+      "name": "K1",
+      "layout": 0,
+      "registered": true,
+      "accounting": true,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       10.9555521,
+       10.7441597,
+       10.4396477,
+       10.5860796,
+       10.6799364,
+       10.4926395,
+       10.6078396,
+       10.6691198,
+       10.5996799,
+       10.7470398
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 212992,
+       "reference_requests": 0,
+       "fast_modeled_ns": 42598400000
+      },
+      "wait_per_launch": [
+       {
+        "events": 89485,
+        "charged_ns": 16316081908,
+        "realized_ns": 0,
+        "critical_ns": 6035292
+       },
+       {
+        "events": 90415,
+        "charged_ns": 16367276386,
+        "realized_ns": 0,
+        "critical_ns": 6320364
+       },
+       {
+        "events": 87987,
+        "charged_ns": 15852640818,
+        "realized_ns": 0,
+        "critical_ns": 6598249
+       },
+       {
+        "events": 89653,
+        "charged_ns": 16028062344,
+        "realized_ns": 0,
+        "critical_ns": 6134054
+       },
+       {
+        "events": 90689,
+        "charged_ns": 16386606233,
+        "realized_ns": 0,
+        "critical_ns": 6532917
+       },
+       {
+        "events": 90656,
+        "charged_ns": 16412292168,
+        "realized_ns": 0,
+        "critical_ns": 6299127
+       },
+       {
+        "events": 89251,
+        "charged_ns": 15772527419,
+        "realized_ns": 0,
+        "critical_ns": 6046113
+       },
+       {
+        "events": 88153,
+        "charged_ns": 15888528660,
+        "realized_ns": 0,
+        "critical_ns": 6429417
+       },
+       {
+        "events": 88830,
+        "charged_ns": 15975661206,
+        "realized_ns": 0,
+        "critical_ns": 6120079
+       },
+       {
+        "events": 88461,
+        "charged_ns": 15761542530,
+        "realized_ns": 0,
+        "critical_ns": 5947182
+       }
+      ],
+      "access_accounting": {
+       "status": "COMPLETE",
+       "epoch": 1,
+       "module_count": 1,
+       "per_module": [
+        {
+         "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+         "status": "COMPLETE",
+         "counters": {
+          "supported_accesses": 218157056,
+          "supported_bytes": 872628224,
+          "in_range_accesses": 218103808,
+          "in_range_intersection_bytes": 872415232,
+          "native_out_of_range_accesses": 53248,
+          "native_out_of_range_bytes": 212992,
+          "modeled_admitted_accesses": 218103808,
+          "modeled_admitted_bytes": 872415232,
+          "service_completed_accesses": 218103808,
+          "service_completed_bytes": 872415232,
+          "failed_after_issue_accesses": 0,
+          "failed_after_issue_bytes": 0,
+          "unsupported_preissue_accesses": 0,
+          "unsupported_preissue_bytes": 0,
+          "failed_preissue_accesses": 0,
+          "failed_preissue_bytes": 0,
+          "translation_failed_accesses": 0,
+          "translation_failed_bytes": 0,
+          "service_requests": 6815744,
+          "unclassified_accesses": 0,
+          "unclassified_bytes": 0,
+          "counter_overflow": 0
+         }
+        }
+       ],
+       "aggregate": {
+        "supported_accesses": 218157056,
+        "supported_bytes": 872628224,
+        "in_range_accesses": 218103808,
+        "in_range_intersection_bytes": 872415232,
+        "native_out_of_range_accesses": 53248,
+        "native_out_of_range_bytes": 212992,
+        "modeled_admitted_accesses": 218103808,
+        "modeled_admitted_bytes": 872415232,
+        "service_completed_accesses": 218103808,
+        "service_completed_bytes": 872415232,
+        "failed_after_issue_accesses": 0,
+        "failed_after_issue_bytes": 0,
+        "unsupported_preissue_accesses": 0,
+        "unsupported_preissue_bytes": 0,
+        "failed_preissue_accesses": 0,
+        "failed_preissue_bytes": 0,
+        "translation_failed_accesses": 0,
+        "translation_failed_bytes": 0,
+        "service_requests": 6815744,
+        "unclassified_accesses": 0,
+        "unclassified_bytes": 0,
+        "counter_overflow": 0
+       },
+       "synchronization": {
+        "before_snapshot": true,
+        "after_disable": true
+       },
+       "disable_complete": true
+      }
+     },
+     {
+      "name": "K2",
+      "layout": 1,
+      "registered": true,
+      "accounting": true,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       42.8296318,
+       42.0302086,
+       41.3441277,
+       40.1293755,
+       40.4102707,
+       39.1679039,
+       38.1373444,
+       38.7267838,
+       38.1366386,
+       41.2910728
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 212992,
+       "reference_requests": 0,
+       "fast_modeled_ns": 42598400000
+      },
+      "wait_per_launch": [
+       {
+        "events": 101115,
+        "charged_ns": 606012433268,
+        "realized_ns": 0,
+        "critical_ns": 34587949
+       },
+       {
+        "events": 102110,
+        "charged_ns": 682659024875,
+        "realized_ns": 0,
+        "critical_ns": 34742603
+       },
+       {
+        "events": 101666,
+        "charged_ns": 863230577334,
+        "realized_ns": 0,
+        "critical_ns": 32366756
+       },
+       {
+        "events": 103982,
+        "charged_ns": 326930323586,
+        "realized_ns": 0,
+        "critical_ns": 32723888
+       },
+       {
+        "events": 100934,
+        "charged_ns": 579034176672,
+        "realized_ns": 0,
+        "critical_ns": 32970542
+       },
+       {
+        "events": 103130,
+        "charged_ns": 475178074244,
+        "realized_ns": 0,
+        "critical_ns": 30501577
+       },
+       {
+        "events": 102194,
+        "charged_ns": 18571857620,
+        "realized_ns": 0,
+        "critical_ns": 826560
+       },
+       {
+        "events": 101551,
+        "charged_ns": 614931460152,
+        "realized_ns": 0,
+        "critical_ns": 31968599
+       },
+       {
+        "events": 103511,
+        "charged_ns": 66489954669,
+        "realized_ns": 0,
+        "critical_ns": 30053204
+       },
+       {
+        "events": 105257,
+        "charged_ns": 365496276566,
+        "realized_ns": 0,
+        "critical_ns": 34822264
+       }
+      ],
+      "access_accounting": {
+       "status": "COMPLETE",
+       "epoch": 1,
+       "module_count": 1,
+       "per_module": [
+        {
+         "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+         "status": "COMPLETE",
+         "counters": {
+          "supported_accesses": 218157056,
+          "supported_bytes": 872628224,
+          "in_range_accesses": 218103808,
+          "in_range_intersection_bytes": 872415232,
+          "native_out_of_range_accesses": 53248,
+          "native_out_of_range_bytes": 212992,
+          "modeled_admitted_accesses": 218103808,
+          "modeled_admitted_bytes": 872415232,
+          "service_completed_accesses": 218103808,
+          "service_completed_bytes": 872415232,
+          "failed_after_issue_accesses": 0,
+          "failed_after_issue_bytes": 0,
+          "unsupported_preissue_accesses": 0,
+          "unsupported_preissue_bytes": 0,
+          "failed_preissue_accesses": 0,
+          "failed_preissue_bytes": 0,
+          "translation_failed_accesses": 0,
+          "translation_failed_bytes": 0,
+          "service_requests": 218103808,
+          "unclassified_accesses": 0,
+          "unclassified_bytes": 0,
+          "counter_overflow": 0
+         }
+        }
+       ],
+       "aggregate": {
+        "supported_accesses": 218157056,
+        "supported_bytes": 872628224,
+        "in_range_accesses": 218103808,
+        "in_range_intersection_bytes": 872415232,
+        "native_out_of_range_accesses": 53248,
+        "native_out_of_range_bytes": 212992,
+        "modeled_admitted_accesses": 218103808,
+        "modeled_admitted_bytes": 872415232,
+        "service_completed_accesses": 218103808,
+        "service_completed_bytes": 872415232,
+        "failed_after_issue_accesses": 0,
+        "failed_after_issue_bytes": 0,
+        "unsupported_preissue_accesses": 0,
+        "unsupported_preissue_bytes": 0,
+        "failed_preissue_accesses": 0,
+        "failed_preissue_bytes": 0,
+        "translation_failed_accesses": 0,
+        "translation_failed_bytes": 0,
+        "service_requests": 218103808,
+        "unclassified_accesses": 0,
+        "unclassified_bytes": 0,
+        "counter_overflow": 0
+       },
+       "synchronization": {
+        "before_snapshot": true,
+        "after_disable": true
+       },
+       "disable_complete": true
+      }
+     },
+     {
+      "name": "K4",
+      "layout": 0,
+      "registered": true,
+      "accounting": false,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       8.17878437,
+       7.87721586,
+       7.82611179,
+       7.90768003,
+       8.04796791,
+       7.91075182,
+       8.03913593,
+       7.90704012,
+       7.85644817,
+       7.84025621
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 212992,
+       "reference_requests": 0,
+       "fast_modeled_ns": 42598400000
+      },
+      "wait_per_launch": [
+       {
+        "events": 223191,
+        "charged_ns": 33368255519,
+        "realized_ns": 0,
+        "critical_ns": 12742907
+       },
+       {
+        "events": 266332,
+        "charged_ns": 37298603243,
+        "realized_ns": 0,
+        "critical_ns": 13460454
+       },
+       {
+        "events": 264217,
+        "charged_ns": 37221040491,
+        "realized_ns": 0,
+        "critical_ns": 13790354
+       },
+       {
+        "events": 266290,
+        "charged_ns": 37524697830,
+        "realized_ns": 0,
+        "critical_ns": 14046322
+       },
+       {
+        "events": 261912,
+        "charged_ns": 37094894818,
+        "realized_ns": 0,
+        "critical_ns": 13664821
+       },
+       {
+        "events": 265322,
+        "charged_ns": 37409274388,
+        "realized_ns": 0,
+        "critical_ns": 13706863
+       },
+       {
+        "events": 263619,
+        "charged_ns": 37154871715,
+        "realized_ns": 0,
+        "critical_ns": 13502747
+       },
+       {
+        "events": 267840,
+        "charged_ns": 37490563558,
+        "realized_ns": 0,
+        "critical_ns": 13459375
+       },
+       {
+        "events": 264193,
+        "charged_ns": 37215402769,
+        "realized_ns": 0,
+        "critical_ns": 13555049
+       },
+       {
+        "events": 266826,
+        "charged_ns": 37311211098,
+        "realized_ns": 0,
+        "critical_ns": 13608565
+       }
+      ],
+      "access_accounting": null
+     }
+    ],
+    "command": [
+     "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+     "--",
+     "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+     "--mode",
+     "instrumented",
+     "--output",
+     "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K1/bench.json",
+     "--cases",
+     "K1",
+     "--warmup",
+     "3",
+     "--launches",
+     "10",
+     "--min-launches",
+     "5",
+     "--case-seconds",
+     "60",
+     "--profile",
+     "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+     "--report-dir",
+     "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K1/report"
+    ],
+    "gpu_before": {
+     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+     "compute_apps": "",
+     "time_utc": "2026-12-18T12:39:05.587852+00:00"
+    },
+    "gpu_after": {
+     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+     "compute_apps": "",
+     "time_utc": "2026-12-18T12:39:11.003907+00:00"
+    },
+    "pass_manifests": [
+     {
+      "cubin_only": false,
+      "instrumented": true,
+      "kernel": "hbf_access_cost_kernel",
+      "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "parameters": [
+       {
+        "index": 0,
+        "kind": "pointer",
+        "offset": 0,
+        "width": 8
+       },
+       {
+        "index": 1,
+        "kind": "scalar",
+        "offset": 8,
+        "width": 4
+       },
+       {
+        "index": 2,
+        "kind": "pointer",
+        "offset": 16,
+        "width": 8
+       }
+      ],
+      "ptx_target": "sm_120",
+      "rewritten_instructions": 33,
+      "unsupported_instructions": 0,
+      "unsupported_opcodes": [],
+      "unsupported_parameters": []
+     }
+    ],
+    "commands": [
+     [
+      "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+      "--",
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "instrumented",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K1/bench.json",
+      "--cases",
+      "K1",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60",
+      "--profile",
+      "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+      "--report-dir",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K1/report"
+     ],
+     [
+      "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+      "--",
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "instrumented",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K2/bench.json",
+      "--cases",
+      "K2",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60",
+      "--profile",
+      "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+      "--report-dir",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K2/report"
+     ],
+     [
+      "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+      "--",
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "instrumented",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K4/bench.json",
+      "--cases",
+      "K4",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60",
+      "--profile",
+      "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+      "--report-dir",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/zero_injected/K4/report"
+     ]
+    ],
+    "gpu_before_per_process": [
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:05.587852+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:11.043748+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:16.700680+00:00"
+     }
+    ],
+    "gpu_after_per_process": [
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:11.003907+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:16.663011+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:21.968418+00:00"
+     }
+    ],
+    "pass_manifests_per_process": [
+     [
+      {
+       "cubin_only": false,
+       "instrumented": true,
+       "kernel": "hbf_access_cost_kernel",
+       "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "parameters": [
+        {
+         "index": 0,
+         "kind": "pointer",
+         "offset": 0,
+         "width": 8
+        },
+        {
+         "index": 1,
+         "kind": "scalar",
+         "offset": 8,
+         "width": 4
+        },
+        {
+         "index": 2,
+         "kind": "pointer",
+         "offset": 16,
+         "width": 8
+        }
+       ],
+       "ptx_target": "sm_120",
+       "rewritten_instructions": 33,
+       "unsupported_instructions": 0,
+       "unsupported_opcodes": [],
+       "unsupported_parameters": []
+      }
+     ],
+     [
+      {
+       "cubin_only": false,
+       "instrumented": true,
+       "kernel": "hbf_access_cost_kernel",
+       "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "parameters": [
+        {
+         "index": 0,
+         "kind": "pointer",
+         "offset": 0,
+         "width": 8
+        },
+        {
+         "index": 1,
+         "kind": "scalar",
+         "offset": 8,
+         "width": 4
+        },
+        {
+         "index": 2,
+         "kind": "pointer",
+         "offset": 16,
+         "width": 8
+        }
+       ],
+       "ptx_target": "sm_120",
+       "rewritten_instructions": 33,
+       "unsupported_instructions": 0,
+       "unsupported_opcodes": [],
+       "unsupported_parameters": []
+      }
+     ],
+     [
+      {
+       "cubin_only": false,
+       "instrumented": true,
+       "kernel": "hbf_access_cost_kernel",
+       "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "parameters": [
+        {
+         "index": 0,
+         "kind": "pointer",
+         "offset": 0,
+         "width": 8
+        },
+        {
+         "index": 1,
+         "kind": "scalar",
+         "offset": 8,
+         "width": 4
+        },
+        {
+         "index": 2,
+         "kind": "pointer",
+         "offset": 16,
+         "width": 8
+        }
+       ],
+       "ptx_target": "sm_120",
+       "rewritten_instructions": 33,
+       "unsupported_instructions": 0,
+       "unsupported_opcodes": [],
+       "unsupported_parameters": []
+      }
+     ]
+    ],
+    "wait_mode_environment": {
+     "HBFSIM_HBF_WAIT_MODE": "zero_injected"
+    }
+   },
+   "nominal": {
+    "schema_version": 1,
+    "mode": "instrumented",
+    "warps": 4096,
+    "threads_per_block": 256,
+    "iterations_per_lane": 128,
+    "bytes_per_launch": 67108864,
+    "page_bytes": 16384,
+    "lane_accesses_per_launch": 16777216,
+    "warmup_launches": 3,
+    "max_timed_launches": 10,
+    "min_timed_launches": 5,
+    "case_seconds": 60,
+    "cases": [
+     {
+      "name": "K1",
+      "layout": 0,
+      "registered": true,
+      "accounting": true,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       10.482976,
+       10.270112,
+       10.4410238,
+       10.2652483,
+       10.182272,
+       10.5067196,
+       10.3641596,
+       10.427392,
+       10.2575359,
+       10.1723843
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 212992,
+       "reference_requests": 0,
+       "fast_modeled_ns": 42598400000
+      },
+      "wait_per_launch": [
+       {
+        "events": 16384,
+        "charged_ns": 7643116262,
+        "realized_ns": 2549091488,
+        "critical_ns": 3517985
+       },
+       {
+        "events": 16384,
+        "charged_ns": 8004402246,
+        "realized_ns": 2524880864,
+        "critical_ns": 3743509
+       },
+       {
+        "events": 16384,
+        "charged_ns": 8089340186,
+        "realized_ns": 2526929952,
+        "critical_ns": 3758287
+       },
+       {
+        "events": 16384,
+        "charged_ns": 7903752351,
+        "realized_ns": 2534029728,
+        "critical_ns": 3683721
+       },
+       {
+        "events": 16384,
+        "charged_ns": 8116031419,
+        "realized_ns": 2534760192,
+        "critical_ns": 3794950
+       },
+       {
+        "events": 16384,
+        "charged_ns": 8063916621,
+        "realized_ns": 2531193056,
+        "critical_ns": 3761839
+       },
+       {
+        "events": 16384,
+        "charged_ns": 7950529852,
+        "realized_ns": 2523645696,
+        "critical_ns": 3707116
+       },
+       {
+        "events": 16384,
+        "charged_ns": 8111273454,
+        "realized_ns": 2536533472,
+        "critical_ns": 3773094
+       },
+       {
+        "events": 16384,
+        "charged_ns": 8099973034,
+        "realized_ns": 2526392800,
+        "critical_ns": 3793397
+       },
+       {
+        "events": 16384,
+        "charged_ns": 7987724533,
+        "realized_ns": 2526668800,
+        "critical_ns": 3690697
+       }
+      ],
+      "access_accounting": {
+       "status": "COMPLETE",
+       "epoch": 1,
+       "module_count": 1,
+       "per_module": [
+        {
+         "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+         "status": "COMPLETE",
+         "counters": {
+          "supported_accesses": 218157056,
+          "supported_bytes": 872628224,
+          "in_range_accesses": 218103808,
+          "in_range_intersection_bytes": 872415232,
+          "native_out_of_range_accesses": 53248,
+          "native_out_of_range_bytes": 212992,
+          "modeled_admitted_accesses": 218103808,
+          "modeled_admitted_bytes": 872415232,
+          "service_completed_accesses": 218103808,
+          "service_completed_bytes": 872415232,
+          "failed_after_issue_accesses": 0,
+          "failed_after_issue_bytes": 0,
+          "unsupported_preissue_accesses": 0,
+          "unsupported_preissue_bytes": 0,
+          "failed_preissue_accesses": 0,
+          "failed_preissue_bytes": 0,
+          "translation_failed_accesses": 0,
+          "translation_failed_bytes": 0,
+          "service_requests": 6815744,
+          "unclassified_accesses": 0,
+          "unclassified_bytes": 0,
+          "counter_overflow": 0
+         }
+        }
+       ],
+       "aggregate": {
+        "supported_accesses": 218157056,
+        "supported_bytes": 872628224,
+        "in_range_accesses": 218103808,
+        "in_range_intersection_bytes": 872415232,
+        "native_out_of_range_accesses": 53248,
+        "native_out_of_range_bytes": 212992,
+        "modeled_admitted_accesses": 218103808,
+        "modeled_admitted_bytes": 872415232,
+        "service_completed_accesses": 218103808,
+        "service_completed_bytes": 872415232,
+        "failed_after_issue_accesses": 0,
+        "failed_after_issue_bytes": 0,
+        "unsupported_preissue_accesses": 0,
+        "unsupported_preissue_bytes": 0,
+        "failed_preissue_accesses": 0,
+        "failed_preissue_bytes": 0,
+        "translation_failed_accesses": 0,
+        "translation_failed_bytes": 0,
+        "service_requests": 6815744,
+        "unclassified_accesses": 0,
+        "unclassified_bytes": 0,
+        "counter_overflow": 0
+       },
+       "synchronization": {
+        "before_snapshot": true,
+        "after_disable": true
+       },
+       "disable_complete": true
+      }
+     },
+     {
+      "name": "K2",
+      "layout": 1,
+      "registered": true,
+      "accounting": true,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       44.862175,
+       41.1738243,
+       41.9700165,
+       41.9509773,
+       39.8895035,
+       38.0844154,
+       39.6115189,
+       46.0118408,
+       42.0890541,
+       37.9897614
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 212992,
+       "reference_requests": 0,
+       "fast_modeled_ns": 42598400000
+      },
+      "wait_per_launch": [
+       {
+        "events": 101904,
+        "charged_ns": 388826453223,
+        "realized_ns": 64003104,
+        "critical_ns": 37474179
+       },
+       {
+        "events": 101065,
+        "charged_ns": 719214112007,
+        "realized_ns": 52045376,
+        "critical_ns": 33422910
+       },
+       {
+        "events": 103436,
+        "charged_ns": 885115767009,
+        "realized_ns": 43866688,
+        "critical_ns": 33347962
+       },
+       {
+        "events": 101246,
+        "charged_ns": 840171334893,
+        "realized_ns": 61828672,
+        "critical_ns": 33954541
+       },
+       {
+        "events": 100721,
+        "charged_ns": 527432726664,
+        "realized_ns": 72523200,
+        "critical_ns": 32384516
+       },
+       {
+        "events": 101350,
+        "charged_ns": 844269280368,
+        "realized_ns": 90823584,
+        "critical_ns": 30179958
+       },
+       {
+        "events": 100927,
+        "charged_ns": 586332487243,
+        "realized_ns": 101217248,
+        "critical_ns": 31602681
+       },
+       {
+        "events": 101529,
+        "charged_ns": 561548239483,
+        "realized_ns": 56271648,
+        "critical_ns": 32328499
+       },
+       {
+        "events": 101685,
+        "charged_ns": 876234798076,
+        "realized_ns": 44138272,
+        "critical_ns": 34284735
+       },
+       {
+        "events": 100773,
+        "charged_ns": 498314926037,
+        "realized_ns": 101973408,
+        "critical_ns": 28666799
+       }
+      ],
+      "access_accounting": {
+       "status": "COMPLETE",
+       "epoch": 1,
+       "module_count": 1,
+       "per_module": [
+        {
+         "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+         "status": "COMPLETE",
+         "counters": {
+          "supported_accesses": 218157056,
+          "supported_bytes": 872628224,
+          "in_range_accesses": 218103808,
+          "in_range_intersection_bytes": 872415232,
+          "native_out_of_range_accesses": 53248,
+          "native_out_of_range_bytes": 212992,
+          "modeled_admitted_accesses": 218103808,
+          "modeled_admitted_bytes": 872415232,
+          "service_completed_accesses": 218103808,
+          "service_completed_bytes": 872415232,
+          "failed_after_issue_accesses": 0,
+          "failed_after_issue_bytes": 0,
+          "unsupported_preissue_accesses": 0,
+          "unsupported_preissue_bytes": 0,
+          "failed_preissue_accesses": 0,
+          "failed_preissue_bytes": 0,
+          "translation_failed_accesses": 0,
+          "translation_failed_bytes": 0,
+          "service_requests": 218103808,
+          "unclassified_accesses": 0,
+          "unclassified_bytes": 0,
+          "counter_overflow": 0
+         }
+        }
+       ],
+       "aggregate": {
+        "supported_accesses": 218157056,
+        "supported_bytes": 872628224,
+        "in_range_accesses": 218103808,
+        "in_range_intersection_bytes": 872415232,
+        "native_out_of_range_accesses": 53248,
+        "native_out_of_range_bytes": 212992,
+        "modeled_admitted_accesses": 218103808,
+        "modeled_admitted_bytes": 872415232,
+        "service_completed_accesses": 218103808,
+        "service_completed_bytes": 872415232,
+        "failed_after_issue_accesses": 0,
+        "failed_after_issue_bytes": 0,
+        "unsupported_preissue_accesses": 0,
+        "unsupported_preissue_bytes": 0,
+        "failed_preissue_accesses": 0,
+        "failed_preissue_bytes": 0,
+        "translation_failed_accesses": 0,
+        "translation_failed_bytes": 0,
+        "service_requests": 218103808,
+        "unclassified_accesses": 0,
+        "unclassified_bytes": 0,
+        "counter_overflow": 0
+       },
+       "synchronization": {
+        "before_snapshot": true,
+        "after_disable": true
+       },
+       "disable_complete": true
+      }
+     },
+     {
+      "name": "K4",
+      "layout": 0,
+      "registered": true,
+      "accounting": false,
+      "warmup_launches": 3,
+      "timed_launches": 10,
+      "checksum_mismatches": 0,
+      "kernel_ms": [
+       8.0309124,
+       7.50915194,
+       7.50675201,
+       7.66582394,
+       7.68147182,
+       7.6188798,
+       7.69167995,
+       7.72918415,
+       7.56486416,
+       7.6440959
+      ],
+      "stats_before": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 0,
+       "reference_requests": 0,
+       "fast_modeled_ns": 0
+      },
+      "stats_after": {
+       "requests_submitted": 0,
+       "requests_completed": 0,
+       "fast_requests": 212992,
+       "reference_requests": 0,
+       "fast_modeled_ns": 42598400000
+      },
+      "wait_per_launch": [
+       {
+        "events": 16384,
+        "charged_ns": 12238945544,
+        "realized_ns": 2437689024,
+        "critical_ns": 6611721
+       },
+       {
+        "events": 16384,
+        "charged_ns": 11896306300,
+        "realized_ns": 2335825088,
+        "critical_ns": 6372617
+       },
+       {
+        "events": 16384,
+        "charged_ns": 11980749216,
+        "realized_ns": 2365104000,
+        "critical_ns": 6360696
+       },
+       {
+        "events": 16384,
+        "charged_ns": 11933800439,
+        "realized_ns": 2272659424,
+        "critical_ns": 6485417
+       },
+       {
+        "events": 16384,
+        "charged_ns": 12099426131,
+        "realized_ns": 2309823616,
+        "critical_ns": 6497272
+       },
+       {
+        "events": 16384,
+        "charged_ns": 11860530567,
+        "realized_ns": 2313636832,
+        "critical_ns": 6452274
+       },
+       {
+        "events": 16384,
+        "charged_ns": 12032939287,
+        "realized_ns": 2323955072,
+        "critical_ns": 6499029
+       },
+       {
+        "events": 16384,
+        "charged_ns": 12180849818,
+        "realized_ns": 2329739936,
+        "critical_ns": 6433729
+       },
+       {
+        "events": 16384,
+        "charged_ns": 11963920919,
+        "realized_ns": 2332602240,
+        "critical_ns": 6366860
+       },
+       {
+        "events": 16384,
+        "charged_ns": 12084424445,
+        "realized_ns": 2324110304,
+        "critical_ns": 6450731
+       }
+      ],
+      "access_accounting": null
+     }
+    ],
+    "command": [
+     "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+     "--",
+     "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+     "--mode",
+     "instrumented",
+     "--output",
+     "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K1/bench.json",
+     "--cases",
+     "K1",
+     "--warmup",
+     "3",
+     "--launches",
+     "10",
+     "--min-launches",
+     "5",
+     "--case-seconds",
+     "60",
+     "--profile",
+     "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+     "--report-dir",
+     "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K1/report"
+    ],
+    "gpu_before": {
+     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+     "compute_apps": "",
+     "time_utc": "2026-12-18T12:39:22.006470+00:00"
+    },
+    "gpu_after": {
+     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+     "compute_apps": "",
+     "time_utc": "2026-12-18T12:39:27.424997+00:00"
+    },
+    "pass_manifests": [
+     {
+      "cubin_only": false,
+      "instrumented": true,
+      "kernel": "hbf_access_cost_kernel",
+      "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "parameters": [
+       {
+        "index": 0,
+        "kind": "pointer",
+        "offset": 0,
+        "width": 8
+       },
+       {
+        "index": 1,
+        "kind": "scalar",
+        "offset": 8,
+        "width": 4
+       },
+       {
+        "index": 2,
+        "kind": "pointer",
+        "offset": 16,
+        "width": 8
+       }
+      ],
+      "ptx_target": "sm_120",
+      "rewritten_instructions": 33,
+      "unsupported_instructions": 0,
+      "unsupported_opcodes": [],
+      "unsupported_parameters": []
+     }
+    ],
+    "commands": [
+     [
+      "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+      "--",
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "instrumented",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K1/bench.json",
+      "--cases",
+      "K1",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60",
+      "--profile",
+      "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+      "--report-dir",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K1/report"
+     ],
+     [
+      "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+      "--",
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "instrumented",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K2/bench.json",
+      "--cases",
+      "K2",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60",
+      "--profile",
+      "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+      "--report-dir",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K2/report"
+     ],
+     [
+      "<scratch>/wt-h0/scripts/run_with_bpftime.sh",
+      "--",
+      "<scratch>/build/h0/fast/benchmarks/cuda/access_cost_bench",
+      "--mode",
+      "instrumented",
+      "--output",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K4/bench.json",
+      "--cases",
+      "K4",
+      "--warmup",
+      "3",
+      "--launches",
+      "10",
+      "--min-launches",
+      "5",
+      "--case-seconds",
+      "60",
+      "--profile",
+      "<scratch>/build/h0/e1/profiles/a3-L200000.json",
+      "--report-dir",
+      "<scratch>/build/h0/e1f/a3-L200000-artifacts/nominal/K4/report"
+     ]
+    ],
+    "gpu_before_per_process": [
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:22.006470+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:27.463133+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:33.223171+00:00"
+     }
+    ],
+    "gpu_after_per_process": [
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:27.424997+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:33.182695+00:00"
+     },
+     {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-<uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T12:39:38.489821+00:00"
+     }
+    ],
+    "pass_manifests_per_process": [
+     [
+      {
+       "cubin_only": false,
+       "instrumented": true,
+       "kernel": "hbf_access_cost_kernel",
+       "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "parameters": [
+        {
+         "index": 0,
+         "kind": "pointer",
+         "offset": 0,
+         "width": 8
+        },
+        {
+         "index": 1,
+         "kind": "scalar",
+         "offset": 8,
+         "width": 4
+        },
+        {
+         "index": 2,
+         "kind": "pointer",
+         "offset": 16,
+         "width": 8
+        }
+       ],
+       "ptx_target": "sm_120",
+       "rewritten_instructions": 33,
+       "unsupported_instructions": 0,
+       "unsupported_opcodes": [],
+       "unsupported_parameters": []
+      }
+     ],
+     [
+      {
+       "cubin_only": false,
+       "instrumented": true,
+       "kernel": "hbf_access_cost_kernel",
+       "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "parameters": [
+        {
+         "index": 0,
+         "kind": "pointer",
+         "offset": 0,
+         "width": 8
+        },
+        {
+         "index": 1,
+         "kind": "scalar",
+         "offset": 8,
+         "width": 4
+        },
+        {
+         "index": 2,
+         "kind": "pointer",
+         "offset": 16,
+         "width": 8
+        }
+       ],
+       "ptx_target": "sm_120",
+       "rewritten_instructions": 33,
+       "unsupported_instructions": 0,
+       "unsupported_opcodes": [],
+       "unsupported_parameters": []
+      }
+     ],
+     [
+      {
+       "cubin_only": false,
+       "instrumented": true,
+       "kernel": "hbf_access_cost_kernel",
+       "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "parameters": [
+        {
+         "index": 0,
+         "kind": "pointer",
+         "offset": 0,
+         "width": 8
+        },
+        {
+         "index": 1,
+         "kind": "scalar",
+         "offset": 8,
+         "width": 4
+        },
+        {
+         "index": 2,
+         "kind": "pointer",
+         "offset": 16,
+         "width": 8
+        }
+       ],
+       "ptx_target": "sm_120",
+       "rewritten_instructions": 33,
+       "unsupported_instructions": 0,
+       "unsupported_opcodes": [],
+       "unsupported_parameters": []
+      }
+     ]
+    ],
+    "wait_mode_environment": {
+     "HBFSIM_HBF_WAIT_MODE": "nominal"
+    }
+   }
+  },
+  "summary": {
+   "lane_accesses_per_launch": 16777216,
+   "modes": {
+    "zero_injected": {
+     "cases": {
+      "K1": {
+       "launches": 13,
+       "timed_launches": 10,
+       "median_ms": 10.638479700000001,
+       "p10_ms": 10.4396477,
+       "p90_ms": 10.7470398,
+       "native_median_ms": 0.016847999750000002,
+       "native_p10_ms": 0.0153599996,
+       "native_p90_ms": 0.0178880002,
+       "slowdown": 631.438738002118,
+       "ns_per_lane_access": 0.6330985844284297,
+       "ns_per_warp_call": 20.25915470170975,
+       "fast_requests_per_launch": 16384.0,
+       "fast_requests_per_lane_access": 0.0009765625,
+       "fast_modeled_ns_per_launch": 3276800000.0,
+       "service_requests_per_in_range_access": 0.03125,
+       "accounting_per_launch": {
+        "supported_accesses": 16781312.0,
+        "supported_bytes": 67125248.0,
+        "in_range_accesses": 16777216.0,
+        "in_range_intersection_bytes": 67108864.0,
+        "native_out_of_range_accesses": 4096.0,
+        "native_out_of_range_bytes": 16384.0,
+        "modeled_admitted_accesses": 16777216.0,
+        "modeled_admitted_bytes": 67108864.0,
+        "service_completed_accesses": 16777216.0,
+        "service_completed_bytes": 67108864.0,
+        "failed_after_issue_accesses": 0.0,
+        "failed_after_issue_bytes": 0.0,
+        "unsupported_preissue_accesses": 0.0,
+        "unsupported_preissue_bytes": 0.0,
+        "failed_preissue_accesses": 0.0,
+        "failed_preissue_bytes": 0.0,
+        "translation_failed_accesses": 0.0,
+        "translation_failed_bytes": 0.0,
+        "service_requests": 524288.0,
+        "unclassified_accesses": 0.0,
+        "unclassified_bytes": 0.0,
+        "counter_overflow": 0.0
+       },
+       "critical_wait_ms_per_launch": 6.2165905,
+       "realized_wait_ms_per_launch": 0.0
+      },
+      "K2": {
+       "launches": 13,
+       "timed_launches": 10,
+       "median_ms": 40.269823099999996,
+       "p10_ms": 38.1366386,
+       "p90_ms": 42.0302086,
+       "native_median_ms": 0.0489119999,
+       "native_p10_ms": 0.0472000018,
+       "native_p90_ms": 0.0502719991,
+       "slowdown": 823.3117268222761,
+       "ns_per_lane_access": 2.397353118664026,
+       "ns_per_warp_call": 76.71529979724883,
+       "fast_requests_per_launch": 16384.0,
+       "fast_requests_per_lane_access": 0.0009765625,
+       "fast_modeled_ns_per_launch": 3276800000.0,
+       "service_requests_per_in_range_access": 1.0,
+       "accounting_per_launch": {
+        "supported_accesses": 16781312.0,
+        "supported_bytes": 67125248.0,
+        "in_range_accesses": 16777216.0,
+        "in_range_intersection_bytes": 67108864.0,
+        "native_out_of_range_accesses": 4096.0,
+        "native_out_of_range_bytes": 16384.0,
+        "modeled_admitted_accesses": 16777216.0,
+        "modeled_admitted_bytes": 67108864.0,
+        "service_completed_accesses": 16777216.0,
+        "service_completed_bytes": 67108864.0,
+        "failed_after_issue_accesses": 0.0,
+        "failed_after_issue_bytes": 0.0,
+        "unsupported_preissue_accesses": 0.0,
+        "unsupported_preissue_bytes": 0.0,
+        "failed_preissue_accesses": 0.0,
+        "failed_preissue_bytes": 0.0,
+        "translation_failed_accesses": 0.0,
+        "translation_failed_bytes": 0.0,
+        "service_requests": 16777216.0,
+        "unclassified_accesses": 0.0,
+        "unclassified_bytes": 0.0,
+        "counter_overflow": 0.0
+       },
+       "critical_wait_ms_per_launch": 32.545322,
+       "realized_wait_ms_per_launch": 0.0
+      },
+      "K4": {
+       "launches": 13,
+       "timed_launches": 10,
+       "median_ms": 7.907360075,
+       "p10_ms": 7.82611179,
+       "p90_ms": 8.04796791,
+       "native_median_ms": 0.016815999499999998,
+       "native_p10_ms": 0.0153280003,
+       "native_p90_ms": 0.0176320001,
+       "slowdown": 470.2283723902347,
+       "ns_per_lane_access": 0.4703130767047405,
+       "ns_per_warp_call": 15.050018454551696,
+       "fast_requests_per_launch": 16384.0,
+       "fast_requests_per_lane_access": 0.0009765625,
+       "fast_modeled_ns_per_launch": 3276800000.0,
+       "service_requests_per_in_range_access": null,
+       "accounting_per_launch": null,
+       "critical_wait_ms_per_launch": 13.581807,
+       "realized_wait_ms_per_launch": 0.0
+      }
+     }
+    },
+    "nominal": {
+     "cases": {
+      "K1": {
+       "launches": 13,
+       "timed_launches": 10,
+       "median_ms": 10.317135799999999,
+       "p10_ms": 10.1723843,
+       "p90_ms": 10.482976,
+       "native_median_ms": 0.016847999750000002,
+       "native_p10_ms": 0.0153599996,
+       "native_p90_ms": 0.0178880002,
+       "slowdown": 612.3656192480652,
+       "ns_per_lane_access": 0.6139449954181909,
+       "ns_per_warp_call": 19.64623985338211,
+       "fast_requests_per_launch": 16384.0,
+       "fast_requests_per_lane_access": 0.0009765625,
+       "fast_modeled_ns_per_launch": 3276800000.0,
+       "service_requests_per_in_range_access": 0.03125,
+       "accounting_per_launch": {
+        "supported_accesses": 16781312.0,
+        "supported_bytes": 67125248.0,
+        "in_range_accesses": 16777216.0,
+        "in_range_intersection_bytes": 67108864.0,
+        "native_out_of_range_accesses": 4096.0,
+        "native_out_of_range_bytes": 16384.0,
+        "modeled_admitted_accesses": 16777216.0,
+        "modeled_admitted_bytes": 67108864.0,
+        "service_completed_accesses": 16777216.0,
+        "service_completed_bytes": 67108864.0,
+        "failed_after_issue_accesses": 0.0,
+        "failed_after_issue_bytes": 0.0,
+        "unsupported_preissue_accesses": 0.0,
+        "unsupported_preissue_bytes": 0.0,
+        "failed_preissue_accesses": 0.0,
+        "failed_preissue_bytes": 0.0,
+        "translation_failed_accesses": 0.0,
+        "translation_failed_bytes": 0.0,
+        "service_requests": 524288.0,
+        "unclassified_accesses": 0.0,
+        "unclassified_bytes": 0.0,
+        "counter_overflow": 0.0
+       },
+       "critical_wait_ms_per_launch": 3.750898,
+       "realized_wait_ms_per_launch": 2529.061504
+      },
+      "K2": {
+       "launches": 13,
+       "timed_launches": 10,
+       "median_ms": 41.5624008,
+       "p10_ms": 37.9897614,
+       "p90_ms": 44.862175,
+       "native_median_ms": 0.0489119999,
+       "native_p10_ms": 0.0472000018,
+       "native_p90_ms": 0.0502719991,
+       "slowdown": 849.7383236214799,
+       "ns_per_lane_access": 2.4743967533171176,
+       "ns_per_warp_call": 79.18069610614776,
+       "fast_requests_per_launch": 16384.0,
+       "fast_requests_per_lane_access": 0.0009765625,
+       "fast_modeled_ns_per_launch": 3276800000.0,
+       "service_requests_per_in_range_access": 1.0,
+       "accounting_per_launch": {
+        "supported_accesses": 16781312.0,
+        "supported_bytes": 67125248.0,
+        "in_range_accesses": 16777216.0,
+        "in_range_intersection_bytes": 67108864.0,
+        "native_out_of_range_accesses": 4096.0,
+        "native_out_of_range_bytes": 16384.0,
+        "modeled_admitted_accesses": 16777216.0,
+        "modeled_admitted_bytes": 67108864.0,
+        "service_completed_accesses": 16777216.0,
+        "service_completed_bytes": 67108864.0,
+        "failed_after_issue_accesses": 0.0,
+        "failed_after_issue_bytes": 0.0,
+        "unsupported_preissue_accesses": 0.0,
+        "unsupported_preissue_bytes": 0.0,
+        "failed_preissue_accesses": 0.0,
+        "failed_preissue_bytes": 0.0,
+        "translation_failed_accesses": 0.0,
+        "translation_failed_bytes": 0.0,
+        "service_requests": 16777216.0,
+        "unclassified_accesses": 0.0,
+        "unclassified_bytes": 0.0,
+        "counter_overflow": 0.0
+       },
+       "critical_wait_ms_per_launch": 32.866239,
+       "realized_wait_ms_per_launch": 62.915888
+      },
+      "K4": {
+       "launches": 13,
+       "timed_launches": 10,
+       "median_ms": 7.65495992,
+       "p10_ms": 7.50675201,
+       "p90_ms": 7.72918415,
+       "native_median_ms": 0.016815999499999998,
+       "native_p10_ms": 0.0153280003,
+       "native_p90_ms": 0.0176320001,
+       "slowdown": 455.21884797867654,
+       "ns_per_lane_access": 0.45526885512471194,
+       "ns_per_warp_call": 14.568603363990782,
+       "fast_requests_per_launch": 16384.0,
+       "fast_requests_per_lane_access": 0.0009765625,
+       "fast_modeled_ns_per_launch": 3276800000.0,
+       "service_requests_per_in_range_access": null,
+       "accounting_per_launch": null,
+       "critical_wait_ms_per_launch": 6.4515025,
+       "realized_wait_ms_per_launch": 2326.92512
+      }
+     }
+    }
+   },
+   "wait_delivery": {
+    "K1": {
+     "nominal_added_ms": -0.32134390000000224,
+     "nominal_critical_wait_ms": 3.750898,
+     "added_over_critical": -0.08567119127206398
+    },
+    "K2": {
+     "nominal_added_ms": 1.2925777000000025,
+     "nominal_critical_wait_ms": 32.866239,
+     "added_over_critical": 0.039328433654973495
+    },
+    "K4": {
+     "nominal_added_ms": -0.2524001550000001,
+     "nominal_critical_wait_ms": 6.4515025,
+     "added_over_critical": -0.03912269351209274
+    }
+   }
+  },
+  "m1_violations": []
+ }
+}

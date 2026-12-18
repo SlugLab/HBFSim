@@ -1,9 +1,13 @@
 #include "scoped_accounting_policy.hpp"
 #include "scoped_aux_range.hpp"
+#include "manifest_tail.hpp"
+#include "launch_hooks.hpp"
+#include "prefetch_entry.hpp"
 #include <algorithm>
 #include "hbfsim/coverage.hpp"
 #include "hbfsim/launch_gate_abi.hpp"
 #include "hbfsim/module_identity.hpp"
+#include "hbfsim/prefetch.h"
 #include "hbfsim/timing_binding.hpp"
 #include "hbfsim/strict_direct_policy.hpp"
 #include "../ptxpass_hbf/transform.hpp"
@@ -11,6 +15,7 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <openssl/evp.h>
 
 #include <atomic>
@@ -29,6 +34,7 @@
 #include <string>
 #include <sstream>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <fcntl.h>
@@ -71,7 +77,8 @@ const char* environment_or(const char* name, const char* fallback)
 class RuntimeGate {
   public:
     RuntimeGate()
-        : writer_(environment_or("HBFSIM_COVERAGE_PATH", "coverage.json"))
+        : writer_(environment_or("HBFSIM_COVERAGE_PATH", "coverage.json"),
+                  hbfsim::coverage_writer_options_from_environment())
     {
     }
 
@@ -189,29 +196,43 @@ class RuntimeGate {
         range_launch_sync_.mark_launch_seen();
     }
 
+    // The pass manifest is append-only: only lines added since the previous
+    // launch are parsed. A replaced, truncated or rewritten file is read again
+    // from the start.
     void refresh_manifests()
     {
         std::scoped_lock lock(manifest_mutex_);
-        std::set<std::string> present;
         const char* path = std::getenv("HBFSIM_PASS_MANIFEST_PATH");
         if (path == nullptr || path[0] == '\0') {
             present_future_manifests_.clear();
+            manifest_tail_.clear();
             return;
         }
-        std::ifstream input(path);
-        std::string line;
-        while (std::getline(input, line)) {
-            try {
-                auto manifest=hbfsim::module_manifest_from_json(line);
-                if(manifest.future_requirements)present.insert(manifest.future_manifest_sha256);
-                gate_.add_module(std::move(manifest));
-            } catch (const std::exception&) {
-                // A concurrent pass may still be appending its last line.
-                if(!input.eof() && line.find("timing_load_future_v1")!=std::string::npos)
-                    future_manifest_error_.store(true,std::memory_order_release);
+        auto batch = manifest_tail_.poll(path);
+        if (batch.reset) present_future_manifests_.clear();
+        for (const auto& line : batch.lines) {
+            if (!add_manifest_line(line)) {
+                // A complete line that does not parse is an error for the
+                // future contract; a partial one may still be being written.
+                if (line.find("timing_load_future_v1") != std::string::npos)
+                    future_manifest_error_.store(true, std::memory_order_release);
             }
         }
-        present_future_manifests_=std::move(present);
+        if (batch.partial.has_value()) (void)add_manifest_line(*batch.partial);
+    }
+    std::uint64_t manifest_lines_parsed() const noexcept
+    {
+        return manifest_lines_parsed_.load(std::memory_order_relaxed);
+    }
+    bool flush_coverage() noexcept
+    {
+        try {
+            writer_.flush();
+            return true;
+        } catch (const std::exception& error) {
+            std::cerr << "hbfsim coverage flush: " << error.what() << '\n';
+            return false;
+        }
     }
     bool future_manifests_valid() const noexcept { return !future_manifest_error_.load(std::memory_order_acquire); }
     bool future_manifest_present(const hbfsim::ModuleManifest& manifest) {
@@ -230,9 +251,25 @@ class RuntimeGate {
     }
 
   private:
+    bool add_manifest_line(const std::string& line)
+    {
+        manifest_lines_parsed_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            auto manifest = hbfsim::module_manifest_from_json(line);
+            if (manifest.future_requirements)
+                present_future_manifests_.insert(manifest.future_manifest_sha256);
+            gate_.add_module(std::move(manifest));
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
     hbfsim::CoverageGate gate_;
     hbfsim::CoverageWriter writer_;
     std::mutex manifest_mutex_;
+    hbfsim::ManifestTail manifest_tail_;
+    std::atomic<std::uint64_t> manifest_lines_parsed_{0};
     std::mutex ranges_mutex_;
     std::vector<hbfsim::scoped_aux::RegisteredSpan> registered_ranges_;
     hbfsim::LaunchRangeSynchronizer range_launch_sync_;
@@ -1659,10 +1696,24 @@ hbfsim::FutureInitialization initialize_future_control(hbfsim::ModuleHandle raw_
     return hbfsim::FutureInitialization::Ready;
 }
 
+hbfsim::prefetch::ModuleCache& prefetch_modules()
+{
+    static hbfsim::prefetch::ModuleCache cache;
+    return cache;
+}
+
+// The registry forgets modules whose context is gone; the prefetch module of
+// that context goes with them.
+void erase_module_state(hbfsim::ModuleHandle module, void* state) noexcept
+{
+    erase_module_identity(module, state);
+    prefetch_modules().erase_module(module);
+}
+
 void erase_context_state(std::uintptr_t cuda_context) noexcept
 {
     access_erase_context(cuda_context);
-    timing_bindings().erase_context(cuda_context, erase_module_identity,
+    timing_bindings().erase_context(cuda_context, erase_module_state,
                                     nullptr);
 }
 
@@ -1670,7 +1721,122 @@ void erase_unbound_device_state(int device_ordinal) noexcept
 {
     access_erase_device(device_ordinal);
     timing_bindings().erase_unbound_device(
-        device_ordinal, erase_module_identity, nullptr);
+        device_ordinal, erase_module_state, nullptr);
+}
+
+// Loads the prefetch kernel module into the current context once and binds it
+// through the timing-binding registry, so activation and retirement of the
+// timing owner write and clear its control alias like any instrumented module.
+// Uses the driver's own entry points, not the gate's wrappers: the module is
+// the simulator's, not the application's.
+std::optional<hbfsim::prefetch::LoadedModule>
+load_prefetch_module(const CudaDomain& domain) noexcept
+{
+    using load_type = CUresult (*)(CUmodule*, const void*, unsigned int,
+                                   CUjit_option*, void**);
+    using function_type = CUresult (*)(CUfunction*, CUmodule, const char*);
+    using unload_type = CUresult (*)(CUmodule);
+    static auto load =
+        reinterpret_cast<load_type>(driver_symbol("cuModuleLoadDataEx"));
+    static auto get_function =
+        reinterpret_cast<function_type>(driver_symbol("cuModuleGetFunction"));
+    static auto unload =
+        reinterpret_cast<unload_type>(driver_symbol("cuModuleUnload"));
+    const auto ptx = hbfsim::prefetch::kernel_ptx();
+    if (ptx.empty() || load == nullptr || get_function == nullptr ||
+        unload == nullptr) {
+        return std::nullopt;
+    }
+    try {
+        std::lock_guard transition(lifecycle_transition_mutex());
+        if (auto loaded = prefetch_modules().find(domain.context)) {
+            return loaded;
+        }
+        CUmodule module = nullptr;
+        if (load(&module, ptx.data(), 0, nullptr, nullptr) != CUDA_SUCCESS ||
+            module == nullptr) {
+            return std::nullopt;
+        }
+        CUfunction function = nullptr;
+        if (get_function(&function, module, hbfsim::prefetch::kKernelName) !=
+                CUDA_SUCCESS ||
+            function == nullptr) {
+            (void)unload(module);
+            return std::nullopt;
+        }
+        if (!timing_bindings().add_module(module_handle(module), domain.context,
+                                          domain.device,
+                                          initialize_module_control, nullptr)) {
+            timing_bindings().erase(module_handle(module));
+            (void)unload(module);
+            return std::nullopt;
+        }
+        const hbfsim::prefetch::LoadedModule loaded{
+            .module = reinterpret_cast<std::uintptr_t>(module),
+            .function = reinterpret_cast<std::uintptr_t>(function)};
+        prefetch_modules().insert(domain.context, loaded);
+        return loaded;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+int prefetch_async(void* pointer, std::size_t bytes, CUstream stream) noexcept
+{
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (!hbfsim::prefetch::valid_span(address, bytes)) {
+        return HBFSIM_PREFETCH_INVALID_ARGUMENT;
+    }
+    try {
+        const auto domain = current_cuda_domain();
+        if (!domain.has_value()) {
+            return HBFSIM_PREFETCH_NO_CONTEXT;
+        }
+        if (!timing_bindings().active_domain(domain->context, domain->device)) {
+            return HBFSIM_PREFETCH_NOT_BOUND;
+        }
+        // Checked before loading so that a refused call loads nothing, and
+        // again under the launch guard, which keeps unregistration and owner
+        // retirement out until the kernel is enqueued.
+        if (!hbfsim::prefetch::inside_one(runtime_gate().registered_snapshot(),
+                                          address, bytes)) {
+            return HBFSIM_PREFETCH_OUTSIDE_RANGE;
+        }
+        const auto loaded = load_prefetch_module(*domain);
+        if (!loaded.has_value()) {
+            return HBFSIM_PREFETCH_UNAVAILABLE;
+        }
+        using launch_type = CUresult (*)(CUfunction, unsigned int, unsigned int,
+                                         unsigned int, unsigned int, unsigned int,
+                                         unsigned int, unsigned int, CUstream,
+                                         void**, void**);
+        static auto launch =
+            reinterpret_cast<launch_type>(driver_symbol("cuLaunchKernel"));
+        if (launch == nullptr) {
+            return HBFSIM_PREFETCH_UNAVAILABLE;
+        }
+        auto guard = runtime_gate().launch_guard();
+        if (!timing_bindings().active_domain(domain->context, domain->device)) {
+            return HBFSIM_PREFETCH_NOT_BOUND;
+        }
+        if (!timing_bindings().ready_for_active(loaded->module, domain->context,
+                                                domain->device)) {
+            return HBFSIM_PREFETCH_UNAVAILABLE;
+        }
+        if (!hbfsim::prefetch::inside_one(runtime_gate().registered_snapshot(),
+                                          address, bytes)) {
+            return HBFSIM_PREFETCH_OUTSIDE_RANGE;
+        }
+        std::uint64_t device_address = address;
+        std::uint64_t device_bytes = bytes;
+        void* arguments[] = {&device_address, &device_bytes};
+        return launch(reinterpret_cast<CUfunction>(loaded->function), 1, 1, 1,
+                      1, 1, 1, 0, stream, arguments, nullptr) == CUDA_SUCCESS
+                   ? HBFSIM_PREFETCH_OK
+                   : HBFSIM_PREFETCH_LAUNCH_FAILED;
+    } catch (...) {
+        return HBFSIM_PREFETCH_LAUNCH_FAILED;
+    }
 }
 
 bool timing_binding_ready(CUfunction function) noexcept
@@ -2007,10 +2173,19 @@ hbfsim::GateDecision unavailable(std::string module_id, std::string kernel)
             .range_policy = hbfsim::RangePolicy::LegacyStrict};
 }
 
+// Parameter layout of one kernel as cuFuncGetParamInfo reports it: offset and
+// width of each parameter, and the status that ended the query
+// (CUDA_ERROR_INVALID_VALUE past the last parameter, or another error).
+struct ParameterLayout {
+    std::vector<std::pair<std::size_t, std::size_t>> parameters;
+    CUresult end{CUDA_ERROR_INVALID_VALUE};
+};
+
 template <typename Handle, typename GetInfo, typename ReadBytes>
 hbfsim::GateDecision
 inspect_bounded(Handle handle, std::string runtime_module_id,
-                std::string kernel, GetInfo get_info, ReadBytes read_bytes)
+                std::string kernel, GetInfo get_info, ReadBytes read_bytes,
+                const ParameterLayout* layout = nullptr)
 {
     auto& runtime = runtime_gate();
     runtime.refresh_manifests();
@@ -2042,7 +2217,15 @@ inspect_bounded(Handle handle, std::string runtime_module_id,
     for (std::size_t index = 0;; ++index) {
         std::size_t offset = 0;
         std::size_t width = 0;
-        const auto status = get_info(handle, index, &offset, &width);
+        CUresult status = CUDA_SUCCESS;
+        if (layout == nullptr) {
+            status = get_info(handle, index, &offset, &width);
+        } else if (index < layout->parameters.size()) {
+            offset = layout->parameters[index].first;
+            width = layout->parameters[index].second;
+        } else {
+            status = layout->end;
+        }
         if (status == CUDA_ERROR_INVALID_VALUE) {
             break;
         }
@@ -2156,15 +2339,70 @@ bool read_argument_bytes(void** arguments, std::size_t index,
     return true;
 }
 
+using param_info_type =
+    CUresult (*)(CUfunction, std::size_t, std::size_t*, std::size_t*);
+
+// The parameter layout of a CUfunction is fixed while its module is loaded;
+// asking the driver for it costs one call per parameter on every launch.  It
+// is kept per CUfunction together with the function's module handle and name
+// pointer, and queried again when either differs (the handle reused after an
+// unload).  Returns nullptr when the function's module or name is unknown; the
+// caller then queries the driver as before.
+std::shared_ptr<const ParameterLayout>
+cached_parameter_layout(CUfunction function, param_info_type get_info)
+{
+    using get_module_type = CUresult (*)(CUmodule*, CUfunction);
+    using get_name_type = CUresult (*)(const char**, CUfunction);
+    static auto get_module =
+        reinterpret_cast<get_module_type>(driver_symbol("cuFuncGetModule"));
+    static auto get_name =
+        reinterpret_cast<get_name_type>(driver_symbol("cuFuncGetName"));
+    CUmodule module = nullptr;
+    const char* name = nullptr;
+    if (function == nullptr || get_info == nullptr || get_module == nullptr ||
+        get_name == nullptr || get_module(&module, function) != CUDA_SUCCESS ||
+        module == nullptr || get_name(&name, function) != CUDA_SUCCESS ||
+        name == nullptr)
+        return nullptr;
+    struct Entry {
+        CUmodule module;
+        const char* name;
+        std::shared_ptr<const ParameterLayout> layout;
+    };
+    static std::mutex mutex;
+    static std::unordered_map<CUfunction, Entry> entries;
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(function);
+        if (found != entries.end() && found->second.module == module &&
+            found->second.name == name)
+            return found->second.layout;
+    }
+    auto layout = std::make_shared<ParameterLayout>();
+    for (std::size_t index = 0;; ++index) {
+        std::size_t offset = 0;
+        std::size_t width = 0;
+        const auto status = get_info(function, index, &offset, &width);
+        if (status != CUDA_SUCCESS) {
+            layout->end = status;
+            break;
+        }
+        layout->parameters.emplace_back(offset, width);
+    }
+    std::lock_guard lock(mutex);
+    entries.insert_or_assign(function, Entry{module, name, layout});
+    return layout;
+}
+
 hbfsim::GateDecision inspect_function_launch(CUfunction function,
                                              void** arguments, void** extra)
 {
     const auto module_id = handle_id(function);
     const auto kernel = function_name(function);
-    using get_info_type =
-        CUresult (*)(CUfunction, std::size_t, std::size_t*, std::size_t*);
+    using get_info_type = param_info_type;
     static auto get_info =
         reinterpret_cast<get_info_type>(driver_symbol("cuFuncGetParamInfo"));
+    const auto layout = cached_parameter_layout(function, get_info);
     if (extra != nullptr) {
         const std::byte* buffer = nullptr;
         std::size_t buffer_bytes = 0;
@@ -2190,7 +2428,8 @@ hbfsim::GateDecision inspect_function_launch(CUfunction function,
                                          destination, bytes);
             };
         return require_timing_binding(
-            inspect_bounded(function, module_id, kernel, get_info, read_packed),
+            inspect_bounded(function, module_id, kernel, get_info, read_packed,
+                            layout.get()),
             function);
     }
     if (arguments == nullptr) {
@@ -2209,7 +2448,8 @@ hbfsim::GateDecision inspect_function_launch(CUfunction function,
                                        destination, bytes);
         };
     return require_timing_binding(
-        inspect_bounded(function, module_id, kernel, get_info, read_arguments),
+        inspect_bounded(function, module_id, kernel, get_info, read_arguments,
+                        layout.get()),
         function);
 }
 
@@ -2425,8 +2665,42 @@ extern "C" int hbfsim_strict_original_consume_v1(
     return 1;
 }
 
+// Runs the registered launch hooks for a launch the gate is about to allow,
+// after the pass manifest has been refreshed. Returns the hook that failed.
+std::optional<std::string> run_launch_hooks(const hbfsim::GateDecision& decision)
+{
+    auto& hooks = hbfsim::launch_hooks::process_registry();
+    if (!decision.allowed || hooks.empty()) return std::nullopt;
+    runtime_gate().refresh_manifests();
+    hbfsim_launch_hook_info_v1 info{};
+    info.struct_bytes = sizeof(info);
+    info.module_id = decision.module_id.c_str();
+    info.kernel = decision.kernel.c_str();
+    info.modeled = decision.modeled ? 1 : 0;
+    info.requires_instrumented_execution =
+        decision.requires_instrumented_execution ? 1 : 0;
+    if (future_geometry.has_value()) {
+        info.has_geometry = 1;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            info.grid[axis] = future_geometry->grid[axis];
+            info.block[axis] = future_geometry->block[axis];
+        }
+    }
+    std::string failed;
+    if (hooks.run(info, &failed)) return std::nullopt;
+    return failed;
+}
+
 bool approve(const hbfsim::GateDecision& decision)
 {
+    if (const auto failed = run_launch_hooks(decision)) {
+        auto denied = decision;
+        denied.allowed = false;
+        denied.reason = "launch_hook_failed";
+        denied.operation = *failed;
+        (void)runtime_gate().approve(denied);  // records the denial
+        return false;
+    }
     if (!runtime_gate().approve(decision)) {
         return false;
     }
@@ -2766,6 +3040,27 @@ extern "C" const char* hbfsim_test_align_proof_json_v1(
 }
 #endif
 
+// File name of the loaded object that contains address, as dladdr reports it
+// in dli_fname.  The launch wrapper needs only the file name, so it asks the
+// loader for the object (_dl_find_object, a lookup in the sorted list of loaded
+// objects) instead of calling dladdr, which also searches that object's whole
+// symbol table for the nearest symbol.  On a Qwen3-30B request that search
+// took about half of the host time of every runtime launch.  The main program
+// (empty l_name) and older C libraries fall back to dladdr.
+const char* object_path_containing(const void* address) noexcept
+{
+    if (address == nullptr) return nullptr;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
+    dl_find_object found{};
+    if (_dl_find_object(const_cast<void*>(address), &found) == 0 &&
+        found.dlfo_link_map != nullptr && found.dlfo_link_map->l_name != nullptr &&
+        found.dlfo_link_map->l_name[0] != '\0')
+        return found.dlfo_link_map->l_name;
+#endif
+    Dl_info info{};
+    return ::dladdr(address, &info) != 0 ? info.dli_fname : nullptr;
+}
+
 // This is a sufficient, deliberately narrow proof for the exact M1 align
 // entry. Unknown layouts and failed allocator queries use the ordinary strict
 // path; they never become native approvals by absence of a range hit.
@@ -2778,11 +3073,10 @@ std::optional<ScopedAlignProof> prove_m1_align_unbound(
         "_ZN4vllm3moe46moe_align_block_size_small_batch_expert_kernelIiLi256EEEvPKT_PiS5_S5_S5_iimiib";
     static constexpr char kDso[] =
         "/root/hbfsim-exp/rebuttal_20260921/env-restore-v1/runtime-v2/lib/python3.13/site-packages/vllm/_moe_C.abi3.so";
-    Dl_info dso{};
-    const bool has_dso = symbol != nullptr && ::dladdr(symbol, &dso) != 0 &&
-                         dso.dli_fname != nullptr;
+    const char* const dso_path = object_path_containing(symbol);
+    const bool has_dso = dso_path != nullptr;
     const bool trace = has_dso &&
-        std::strstr(dso.dli_fname, "/vllm/_moe_C.abi3.so") != nullptr;
+        std::strstr(dso_path, "/vllm/_moe_C.abi3.so") != nullptr;
     const auto fail = [&](const char* reason, const std::string& detail = "")
         -> std::optional<ScopedAlignProof> {
         if (trace) {
@@ -2792,23 +3086,24 @@ std::optional<ScopedAlignProof> prove_m1_align_unbound(
         }
         return std::nullopt;
     };
-    {
+    if (domain != RuntimeDomain::Cudart12 || api == nullptr ||
+        std::strcmp(api, "cudaLaunchKernel") != 0 || symbol == nullptr ||
+        arguments == nullptr || grid.x != 1 || grid.y != 1 || grid.z != 1 ||
+        block.x != 320 || block.y != 1 || block.z != 1 ||
+        shared_memory != 16900) {
+        // The detail string is only printed for _moe_C launches; build it
+        // only then (it used to be formatted on every launch).
+        if (!trace) return std::nullopt;
         std::ostringstream info;
         info << "domain=" << static_cast<int>(domain) << " api="
-             << (api ? api : "null") << " dso="
-             << (has_dso ? dso.dli_fname : "null") << " grid="
+             << (api ? api : "null") << " dso=" << dso_path << " grid="
              << grid.x << ',' << grid.y << ',' << grid.z << " block="
              << block.x << ',' << block.y << ',' << block.z << " shared="
              << shared_memory << " args=" << (arguments != nullptr);
-        if (domain != RuntimeDomain::Cudart12 || api == nullptr ||
-            std::strcmp(api, "cudaLaunchKernel") != 0 || symbol == nullptr ||
-            arguments == nullptr || grid.x != 1 || grid.y != 1 || grid.z != 1 ||
-            block.x != 320 || block.y != 1 || block.z != 1 ||
-            shared_memory != 16900)
-            return fail("domain_api_geometry", info.str());
+        return fail("domain_api_geometry", info.str());
     }
-    if (!has_dso || std::strcmp(dso.dli_fname, kDso) != 0)
-        return fail("dso_path", has_dso ? dso.dli_fname : "dladdr_failed");
+    if (!has_dso || std::strcmp(dso_path, kDso) != 0)
+        return fail("dso_path", has_dso ? dso_path : "dladdr_failed");
     struct stat dso_stat{};
     if (::stat(kDso, &dso_stat) != 0)
         return fail("dso_stat", std::to_string(errno));
@@ -3479,7 +3774,26 @@ extern "C" int hbfsim_first_fault_abort_v1() noexcept
     return first_fault_abort();
 }
 
+// Writes and synchronizes the coverage records buffered so far (see
+// HBFSIM_COVERAGE_SYNC). Returns 0 on success, -1 when the writer has failed.
+extern "C" int hbfsim_coverage_flush_v1() noexcept
+{
+    return runtime_gate().flush_coverage() ? 0 : -1;
+}
+
+// Host entry of an architecture-pool prefetch (include/hbfsim/prefetch.h).
+extern "C" int hbfsim_prefetch_async(void* ptr, std::size_t bytes,
+                                     CUstream stream)
+{
+    return prefetch_async(ptr, bytes, stream);
+}
+
 #if defined(HBFSIM_ENABLE_TEST_HOOKS)
+extern "C" unsigned long long hbfsim_test_manifest_lines_parsed_v1() noexcept
+{
+    return runtime_gate().manifest_lines_parsed();
+}
+
 extern "C" void hbfsim_test_accounting_track_module(
     CUmodule module, const char* identity, std::uintptr_t context,
     int device) noexcept

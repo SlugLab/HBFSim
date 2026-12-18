@@ -33,8 +33,10 @@ hbfsim_require_pinned_submodule(
     third_party/bpftime
     ec26daecc8e787fb80fd95dd596a576404a5e36e
 )
-hbfsim_require_pinned_submodule(
-    MQSim
-    third_party/mqsim
-    51f0f2d3fed92d88ef4a0fa61a38024b07bf9d16
-)
+if(HBFSIM_ENABLE_MQSIM)
+    hbfsim_require_pinned_submodule(
+        MQSim
+        third_party/mqsim
+        51f0f2d3fed92d88ef4a0fa61a38024b07bf9d16
+    )
+endif()

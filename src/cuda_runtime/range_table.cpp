@@ -14,6 +14,36 @@ RangeTable::RangeTable(host_service::ControlView control,
 {
 }
 
+bool RangeTable::set_snapshot_writer(SnapshotWriter writer, void* state) noexcept
+{
+    std::scoped_lock lock(mutex_);
+    snapshot_writer_ = writer;
+    snapshot_state_ = state;
+    if (writer == nullptr) {
+        return true;
+    }
+    if (!snapshot_begin_change()) {
+        return false;
+    }
+    return writer(state, records_.data(), static_cast<std::uint32_t>(count_), true);
+}
+
+bool RangeTable::snapshot_begin_change() noexcept
+{
+    return snapshot_writer_ == nullptr ||
+           snapshot_writer_(snapshot_state_, nullptr, 0, false);
+}
+
+void RangeTable::snapshot_publish() noexcept
+{
+    // A failed write leaves the copy marked as being rewritten: the helper
+    // keeps using the host-mapped table, which is correct, only slower.
+    if (snapshot_writer_ != nullptr) {
+        (void)snapshot_writer_(snapshot_state_, records_.data(),
+                               static_cast<std::uint32_t>(count_), true);
+    }
+}
+
 int RangeTable::add(std::uintptr_t base, std::size_t length,
                     const hbfsim_range_options& options,
                     RangePublishTransaction transaction,
@@ -105,8 +135,12 @@ int RangeTable::add(std::uintptr_t base, std::size_t length,
             std::memory_order_release);
         item.published = true;
     };
+    if (!snapshot_begin_change()) {
+        return HBFSIM_CUDA_ERROR;
+    }
     const auto status =
         transaction(record, publish, &pending, transaction_state);
+    snapshot_publish();
     if (pending.published) {
         // Publication is the transaction's no-fail point. A gate-owned
         // callback must stage its range before invoking publish and perform no
@@ -162,8 +196,12 @@ int RangeTable::remove(std::uintptr_t base,
             std::memory_order_release);
         item.published = true;
     };
+    if (!snapshot_begin_change()) {
+        return HBFSIM_CUDA_ERROR;
+    }
     const auto status =
         transaction(pending.record, publish, &pending, transaction_state);
+    snapshot_publish();
     if (pending.published) {
         return HBFSIM_OK;
     }

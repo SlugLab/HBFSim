@@ -315,6 +315,11 @@ def main() -> int:
         status = launch_kernel()
         require((status == 0) == timing,
                 "opaque v3 launch did not follow timing/capacity policy")
+        # Allowed decisions may be buffered (HBFSIM_COVERAGE_SYNC defaults to
+        # buffered); an in-process reader flushes first.
+        process.hbfsim_coverage_flush_v1.restype = ctypes.c_int
+        require(process.hbfsim_coverage_flush_v1() == 0,
+                "coverage flush failed")
         decisions = [
             json.loads(line) for line in pathlib.Path(
                 os.environ["HBFSIM_COVERAGE_PATH"]).read_text().splitlines()

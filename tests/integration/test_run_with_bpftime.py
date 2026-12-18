@@ -22,7 +22,8 @@ def executable(path: pathlib.Path, text: str) -> None:
 
 def main() -> int:
     wrapper = pathlib.Path(sys.argv[1]).resolve()
-    patch = pathlib.Path(sys.argv[2]).resolve()
+    patch_dir = pathlib.Path(sys.argv[2]).resolve()
+    require(patch_dir.is_dir(), f"patch series directory is missing: {patch_dir}")
     with tempfile.TemporaryDirectory(prefix="hbfsim-wrapper-") as directory:
         root = pathlib.Path(directory)
         hbfsim_build = root / "hbfsim-build"
@@ -111,17 +112,24 @@ def main() -> int:
                 "wrapper started loader before checking missing provenance")
 
         commit = "ec26daecc8e787fb80fd95dd596a576404a5e36e"
-        digest = hashlib.sha256(patch.read_bytes()).hexdigest()
-        compatibility = patch.with_name("0002-ptx-target-compatibility-and-diagnostics.patch")
-        compatibility_digest = hashlib.sha256(compatibility.read_bytes()).hexdigest()
+        # The stamp names every patches/bpftime/*.patch in name order and the
+        # SHA-256 of their sha256sum listing (scripts/build_patched_bpftime.sh).
+        names = sorted(path.name for path in patch_dir.glob("*.patch")
+                       if path.is_file())
+        require(bool(names), f"no patches in {patch_dir}")
+        listing = "".join(
+            f"{hashlib.sha256((patch_dir / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in names)
+        digest = hashlib.sha256(listing.encode()).hexdigest()
+        series = " ".join(names)
         stamp = bpftime_build / "hbfsim-bpftime.provenance"
 
         def write_stamp(stamp_commit: str, stamp_digest: str,
-                        version: str, compatibility_sha: str = compatibility_digest) -> None:
+                        version: str, stamp_series: str = series) -> None:
             stamp.write_text(
                 f"bpftime_commit={stamp_commit}\n"
-                f"patch_sha256={stamp_digest}\n"
-                f"compatibility_patch_sha256={compatibility_sha}\n"
+                f"patch_series={stamp_series}\n"
+                f"patch_series_sha256={stamp_digest}\n"
                 f"bridge_version={version}\n"
             )
 
@@ -143,12 +151,25 @@ def main() -> int:
             require(not loader_started.exists(),
                     f"wrapper started loader before rejecting wrong {label}")
 
-        write_stamp(commit, digest, "3", "0" * 64)
-        stale_compatibility = subprocess.run(
+        # A build of a shorter series (for example before a patch was added)
+        # must be rejected even when its digest line is copied unchanged.
+        write_stamp(commit, digest, "3", " ".join(names[:-1]))
+        stale_series = subprocess.run(
             [str(wrapper), "--", str(command), str(output)],
             env=env, text=True, capture_output=True)
-        require(stale_compatibility.returncode == 66 and not loader_started.exists(),
-                "wrapper accepted stale compatibility patch provenance")
+        require(stale_series.returncode == 66 and not loader_started.exists(),
+                "wrapper accepted a stamp for a different patch series")
+        # The provenance format of the two-patch builder is not accepted.
+        stamp.write_text(
+            f"bpftime_commit={commit}\n"
+            f"patch_sha256={'0' * 64}\n"
+            f"compatibility_patch_sha256={'0' * 64}\n"
+            "bridge_version=3\n")
+        old_format = subprocess.run(
+            [str(wrapper), "--", str(command), str(output)],
+            env=env, text=True, capture_output=True)
+        require(old_format.returncode == 66 and not loader_started.exists(),
+                "wrapper accepted the superseded two-patch provenance format")
         write_stamp(commit, digest, "3")
         invalid_sass = env.copy()
         invalid_sass["HBFSIM_ENABLE_SASS_LIFTER"] = "invalid"
@@ -159,6 +180,62 @@ def main() -> int:
                 and "HBFSIM_ENABLE_SASS_LIFTER must be 0 or 1" in invalid_switch.stderr
                 and not loader_started.exists(),
                 "wrapper started loader with an invalid SASS switch")
+        # Public SASS binding: the agent must read the switch itself
+        # (exports hbfsim_sass_recovered_binding_abi_v1) and the recovered
+        # manifest must exist; checked before the loader starts.
+        agent = bpftime_build / "runtime/agent/libbpftime-agent.so"
+        sass_on = env.copy()
+        sass_on["HBFSIM_ENABLE_SASS_LIFTER"] = "1"
+        old_agent = subprocess.run(
+            [str(wrapper), "--", str(command), str(output)],
+            env=sass_on, text=True, capture_output=True)
+        require(old_agent.returncode == 66
+                and "does not read HBFSIM_ENABLE_SASS_LIFTER" in old_agent.stderr
+                and not loader_started.exists(),
+                f"wrapper accepted the SASS switch with an agent that ignores it: {old_agent.stderr}")
+        discovery_env = env.copy()
+        discovery_env["HBFSIM_SASS_DISCOVERY_DIR"] = str(root / "discovery")
+        old_discovery = subprocess.run(
+            [str(wrapper), "--", str(command), str(output)],
+            env=discovery_env, text=True, capture_output=True)
+        require(old_discovery.returncode == 66 and not loader_started.exists(),
+                f"wrapper accepted SASS discovery with an agent that ignores it: {old_discovery.stderr}")
+        switch_source = root / "switch-agent.c"
+        switch_source.write_text("int hbfsim_sass_recovered_binding_abi_v1(void) { return 1; }\n")
+        switch_agent = root / "switch-agent.so"
+        # The real agent exports it with a version (BPFTIME_AGENT_1.0).
+        version_script = root / "switch-agent.version"
+        version_script.write_text("BPFTIME_AGENT_1.0 { global: hbfsim_sass_recovered_binding_abi_v1; local: *; };\n")
+        subprocess.run(["cc", "-shared", "-fPIC", str(switch_source), f"-Wl,--version-script={version_script}",
+                        "-o", str(switch_agent)], check=True)
+        agent.unlink()
+        agent.symlink_to(switch_agent)
+        no_manifest = subprocess.run(
+            [str(wrapper), "--", str(command), str(output)],
+            env=sass_on, text=True, capture_output=True)
+        require(no_manifest.returncode == 64
+                and "HBFSIM_SASS_RECOVERED_MANIFEST" in no_manifest.stderr
+                and not loader_started.exists(),
+                f"wrapper accepted the SASS switch without a recovered manifest: {no_manifest.stderr}")
+        relative_discovery = env.copy()
+        relative_discovery["HBFSIM_SASS_DISCOVERY_DIR"] = "discovery"
+        relative = subprocess.run(
+            [str(wrapper), "--", str(command), str(output)],
+            env=relative_discovery, text=True, capture_output=True)
+        require(relative.returncode == 64 and not loader_started.exists(),
+                f"wrapper accepted a relative SASS discovery directory: {relative.stderr}")
+        recovered_manifest = root / "recovered-variants.json"
+        recovered_manifest.write_text('{"schema": "hbfsim.sass_recovered_variants.v1", "variants": []}\n')
+        sass_on["HBFSIM_SASS_RECOVERED_MANIFEST"] = str(recovered_manifest)
+        sass_on["HBFSIM_SASS_DISCOVERY_DIR"] = str(root / "discovery")
+        sass_run = subprocess.run(
+            [str(wrapper), "--", str(command), str(output)],
+            env=sass_on, text=True, capture_output=True)
+        require(sass_run.returncode == 0 and (root / "discovery").is_dir(),
+                f"wrapper refused public SASS binding with a switch-aware agent: {sass_run.stderr}")
+        agent.unlink()
+        agent.symlink_to(preload)
+        loader_started.unlink()
         completed = subprocess.run(
             [str(wrapper), "--", str(command), str(output)],
             env=env,

@@ -1,0 +1,270 @@
+{
+ "schema": "hbfsim.fastpath.v1",
+ "tier": "model",
+ "package": "kx",
+ "round": "r1",
+ "commit": "915b51d3c3a393dbf62635ccfa53b76e88ef0c2d",
+ "dirty": false,
+ "note": "Qwen3-30B, vLLM, 1 prompt, 2 input + 2 output tokens, experts of all 48 layers registered, a3, partial policy, request accounting off, warm-up 1 request; cell driver of the sel round (cell.sh) with this build; compute apps empty at every lock",
+ "build": {
+  "dir": "<scratch>/build/kx/fast",
+  "build_type": "(default: Release)"
+ },
+ "bpftime_build": "<scratch>/build/int-w2/bpftime",
+ "profile": "configs/profiles/arch/a3.json (copied into each cell)",
+ "b0_reference": {
+  "native_s": 0.0905,
+  "zero_injected_s": 2.9459,
+  "source": "b0-i0 record"
+ },
+ "cases": [
+  {
+   "name": "native",
+   "mode": "native",
+   "config": "-",
+   "repeats": 2,
+   "generation_s": [
+    0.08863661200302886,
+    0.08927446299639996
+   ],
+   "median_s": 0.08895553749971441,
+   "dilation": 1.0,
+   "cell_wall_after_lock_s": [
+    26.21,
+    26.7
+   ],
+   "tokens": [
+    [
+     [
+      106112,
+      99675
+     ]
+    ],
+    [
+     [
+      106112,
+      99675
+     ]
+    ]
+   ],
+   "tokens_equal": true,
+   "critical_wait_ns": [
+    null,
+    null
+   ],
+   "realized_wait_ns": [
+    null,
+    null
+   ],
+   "phases": [
+    {
+     "imports": 5.64,
+     "init_engine": 6.44,
+     "process_start": 0.06,
+     "registration": 0.0,
+     "request": 0.09,
+     "teardown": 0.0,
+     "warmup": 0.12,
+     "weight_load": 11.45
+    },
+    {
+     "imports": 5.7,
+     "init_engine": 6.69,
+     "process_start": 0.07,
+     "registration": 0.0,
+     "request": 0.09,
+     "teardown": 0.0,
+     "warmup": 0.12,
+     "weight_load": 11.54
+    }
+   ],
+   "contended": false
+  },
+  {
+   "name": "pf2-zero",
+   "mode": "zero_injected",
+   "config": "HBFSIM_FAST_PREFILTER=2",
+   "repeats": 2,
+   "generation_s": [
+    0.44820882999920286,
+    0.46020557599695167
+   ],
+   "median_s": 0.45420720299807726,
+   "dilation": 5.106002568974815,
+   "cell_wall_after_lock_s": [
+    36.22,
+    33.3
+   ],
+   "tokens": [
+    [
+     [
+      106112,
+      99675
+     ]
+    ],
+    [
+     [
+      106112,
+      99675
+     ]
+    ]
+   ],
+   "tokens_equal": true,
+   "critical_wait_ns": [
+    12174020,
+    12043625
+   ],
+   "realized_wait_ns": [
+    0,
+    0
+   ],
+   "phases": [
+    {
+     "imports": 7.43,
+     "init_engine": 8.96,
+     "process_start": 5.76,
+     "registration": 0.27,
+     "request": 0.45,
+     "teardown": 0.0,
+     "warmup": 0.49,
+     "weight_load": 11.67
+    },
+    {
+     "imports": 7.59,
+     "init_engine": 9.38,
+     "process_start": 2.31,
+     "registration": 0.17,
+     "request": 0.46,
+     "teardown": 0.0,
+     "warmup": 0.49,
+     "weight_load": 11.65
+    }
+   ],
+   "contended": false
+  },
+  {
+   "name": "pf2-nom",
+   "mode": "nominal",
+   "config": "HBFSIM_FAST_PREFILTER=2",
+   "repeats": 2,
+   "generation_s": [
+    0.4566758669971023,
+    0.46176979900337756
+   ],
+   "median_s": 0.4592228330002399,
+   "dilation": 5.162386130281257,
+   "cell_wall_after_lock_s": [
+    32.9,
+    33.31
+   ],
+   "tokens": [
+    [
+     [
+      106112,
+      99675
+     ]
+    ],
+    [
+     [
+      106112,
+      99675
+     ]
+    ]
+   ],
+   "tokens_equal": true,
+   "critical_wait_ns": [
+    12185196,
+    12213286
+   ],
+   "realized_wait_ns": [
+    15015001824,
+    15273601952
+   ],
+   "phases": [
+    {
+     "imports": 7.44,
+     "init_engine": 9.15,
+     "process_start": 2.32,
+     "registration": 0.17,
+     "request": 0.46,
+     "teardown": 0.0,
+     "warmup": 0.49,
+     "weight_load": 11.7
+    },
+    {
+     "imports": 7.57,
+     "init_engine": 9.46,
+     "process_start": 2.27,
+     "registration": 0.16,
+     "request": 0.46,
+     "teardown": 0.0,
+     "warmup": 0.49,
+     "weight_load": 11.74
+    }
+   ],
+   "contended": false
+  },
+  {
+   "name": "helper-zero",
+   "mode": "zero_injected",
+   "config": "helper path (no pre-filter)",
+   "repeats": 2,
+   "generation_s": [
+    0.45424788699892815,
+    0.45628360100090504
+   ],
+   "median_s": 0.4552657439999166,
+   "dilation": 5.11790223291471,
+   "cell_wall_after_lock_s": [
+    35.95,
+    33.2
+   ],
+   "tokens": [
+    [
+     [
+      106112,
+      99675
+     ]
+    ],
+    [
+     [
+      106112,
+      99675
+     ]
+    ]
+   ],
+   "tokens_equal": true,
+   "critical_wait_ns": [
+    12640651,
+    12828506
+   ],
+   "realized_wait_ns": [
+    0,
+    0
+   ],
+   "phases": [
+    {
+     "imports": 7.38,
+     "init_engine": 9.32,
+     "process_start": 5.25,
+     "registration": 0.17,
+     "request": 0.45,
+     "teardown": 0.0,
+     "warmup": 0.49,
+     "weight_load": 11.63
+    },
+    {
+     "imports": 7.38,
+     "init_engine": 9.64,
+     "process_start": 2.24,
+     "registration": 0.16,
+     "request": 0.46,
+     "teardown": 0.0,
+     "warmup": 0.49,
+     "weight_load": 11.67
+    }
+   ],
+   "contended": false
+  }
+ ]
+}

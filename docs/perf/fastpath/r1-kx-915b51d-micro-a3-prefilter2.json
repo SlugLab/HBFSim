@@ -1,0 +1,5312 @@
+{
+  "schema": "hbfsim.fastpath.v1",
+  "tier": "micro",
+  "round": "r1",
+  "package": "kx",
+  "commit": "915b51d3c3a393dbf62635ccfa53b76e88ef0c2d",
+  "base_commit": "cbce320675d1c3ffc5e60134cc3988942df0e898",
+  "dirty": false,
+  "build": {
+    "dir": "<scratch>/build/kx/fast",
+    "cmake_flags": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "120",
+      "CMAKE_CUDA_FLAGS": "",
+      "CMAKE_CUDA_FLAGS_DEBUG": "-g",
+      "CMAKE_CUDA_FLAGS_MINSIZEREL": "-O1 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "CMAKE_CXX_FLAGS": "",
+      "CMAKE_CXX_FLAGS_DEBUG": "-g",
+      "CMAKE_CXX_FLAGS_MINSIZEREL": "-Os -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "HBFSIM_ENABLE_CUDA": "ON",
+      "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+      "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+      "HBFSIM_ENABLE_MQSIM": "OFF",
+      "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+      "HBFSIM_ENABLE_THERMAL": "OFF",
+      "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+      "HBFSIM_ENABLE_UCIE": "OFF"
+    },
+    "build_type": "Release"
+  },
+  "bpftime_build": "<scratch>/build/int-w2/bpftime",
+  "env": {
+    "captured": "wrap",
+    "time_utc": "2026-12-18T16:21:22.062031+00:00",
+    "host": "<host>",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 2400 MHz, 12481 MHz, 44, 118.71 W, 0 %",
+    "compute_apps_at_start": "1836319, <scratch>/build/setdef/fast/benchmarks/cuda/access_cost_bench, 550 MiB\n1836327, sh, 550 MiB\n1836351, /usr/local/cuda-13.0/bin/ptxas, 550 MiB",
+    "kernel": "7.0.0-38-generic",
+    "python": "3.13.9",
+    "cmake_flags": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "120",
+      "CMAKE_CUDA_FLAGS": "",
+      "CMAKE_CUDA_FLAGS_DEBUG": "-g",
+      "CMAKE_CUDA_FLAGS_MINSIZEREL": "-O1 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "CMAKE_CXX_FLAGS": "",
+      "CMAKE_CXX_FLAGS_DEBUG": "-g",
+      "CMAKE_CXX_FLAGS_MINSIZEREL": "-Os -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG",
+      "HBFSIM_ENABLE_CUDA": "ON",
+      "HBFSIM_ENABLE_EVAL_TOOLS": "OFF",
+      "HBFSIM_ENABLE_LLM_TESTS": "OFF",
+      "HBFSIM_ENABLE_MQSIM": "OFF",
+      "HBFSIM_ENABLE_SASS_LIFTER": "OFF",
+      "HBFSIM_ENABLE_THERMAL": "OFF",
+      "HBFSIM_ENABLE_TIMING_FUTURES": "OFF",
+      "HBFSIM_ENABLE_UCIE": "OFF"
+    }
+  },
+  "profile": {
+    "path": "<scratch>/build/kx/profiles/a3.json",
+    "label": "a3-prefilter2",
+    "timing": {
+      "read_latency_ns": 20000.0,
+      "bandwidth_bytes_per_s": 1536000000000.0,
+      "page_bytes": 4096,
+      "charge_filter": "per_launch_page"
+    }
+  },
+  "cases": [
+    {
+      "name": "K1",
+      "mode": "zero_injected",
+      "launches": 35,
+      "native_ms": 0.01665599925,
+      "median_ms": 9.835039615,
+      "p10_ms": 9.73238373,
+      "p90_ms": 9.90783978,
+      "dilation": 590.4803108705711,
+      "ns_per_in_range_lane": 0.5852212676852941,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": 0.03125,
+      "charged_pages": 16384.0,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true
+    },
+    {
+      "name": "K3",
+      "mode": "zero_injected",
+      "launches": 35,
+      "native_ms": 0.0163519997,
+      "median_ms": 4.414960145,
+      "p10_ms": 4.40195179,
+      "p90_ms": 4.44598389,
+      "dilation": 269.99512145294375,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": 0.2621774760067463,
+      "requests": 0.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 0.0,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 0,
+      "charged_pages_match": true
+    },
+    {
+      "name": "K2",
+      "mode": "zero_injected",
+      "launches": 35,
+      "native_ms": 0.0469760001,
+      "median_ms": 15.00515175,
+      "p10_ms": 14.9050884,
+      "p90_ms": 15.0692158,
+      "dilation": 319.42165612350635,
+      "ns_per_in_range_lane": 0.8915767520606517,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": 1.0,
+      "charged_pages": 16384.0,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true
+    },
+    {
+      "name": "K4",
+      "mode": "zero_injected",
+      "launches": 35,
+      "native_ms": 0.0164959999,
+      "median_ms": 0.306704,
+      "p10_ms": 0.305119991,
+      "p90_ms": 0.310176015,
+      "dilation": 18.5926286287138,
+      "ns_per_in_range_lane": 0.017297744756937024,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 16384.0,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true
+    },
+    {
+      "name": "K6",
+      "mode": "zero_injected",
+      "launches": 35,
+      "native_ms": 0.0153280003,
+      "median_ms": 0.13976000249999998,
+      "p10_ms": 0.137600005,
+      "p90_ms": 0.142783999,
+      "dilation": 9.117954055624592,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": 0.007416725289821623,
+      "requests": 0.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 0.0,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 0,
+      "charged_pages_match": true
+    },
+    {
+      "name": "K5",
+      "mode": "zero_injected",
+      "launches": 35,
+      "native_ms": 0.0463360008,
+      "median_ms": 0.357248008,
+      "p10_ms": 0.346464008,
+      "p90_ms": 0.370815992,
+      "dilation": 7.709944790919462,
+      "ns_per_in_range_lane": 0.018531799745559692,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 16384.0,
+      "expected_added_ns": null,
+      "measured_added_ns": null,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true
+    },
+    {
+      "name": "K1",
+      "mode": "nominal",
+      "launches": 35,
+      "native_ms": 0.01665599925,
+      "median_ms": 9.851039885,
+      "p10_ms": 9.75724792,
+      "p90_ms": 9.96912003,
+      "dilation": 591.4409419176696,
+      "ns_per_in_range_lane": 0.5861749580949545,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": 0.03125,
+      "charged_pages": 16384.0,
+      "expected_added_ns": 80000.0,
+      "measured_added_ns": 16000.270000001037,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true,
+      "expected_upper_ns": 80000.0,
+      "expected_inputs": {
+        "distinct_pages": 16384,
+        "max_chain": 4,
+        "transfer_ns": 2.6666666666666665,
+        "latency_ns": 20000.0
+      },
+      "delay_within_tolerance": true,
+      "tolerance_ns": 9818383.61575
+    },
+    {
+      "name": "K3",
+      "mode": "nominal",
+      "launches": 35,
+      "native_ms": 0.0163519997,
+      "median_ms": 4.42140794,
+      "p10_ms": 4.3952961,
+      "p90_ms": 4.44918394,
+      "dilation": 270.38943377671416,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": 0.2625617945373058,
+      "requests": 0.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 0.0,
+      "expected_added_ns": 0.0,
+      "measured_added_ns": 6447.794999999701,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 0,
+      "charged_pages_match": true,
+      "expected_upper_ns": 0.0,
+      "expected_inputs": {
+        "reason": "buffer not registered"
+      },
+      "delay_within_tolerance": true,
+      "tolerance_ns": 4398608.1453
+    },
+    {
+      "name": "K2",
+      "mode": "nominal",
+      "launches": 35,
+      "native_ms": 0.0469760001,
+      "median_ms": 15.0225921,
+      "p10_ms": 14.9006081,
+      "p90_ms": 16.0701752,
+      "dilation": 319.7929169793237,
+      "ns_per_in_range_lane": 0.8926162779271603,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": 1.0,
+      "charged_pages": 16384.0,
+      "expected_added_ns": 43690.666666666664,
+      "measured_added_ns": 17440.350000001104,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true,
+      "expected_upper_ns": 43690.666666666664,
+      "expected_inputs": {
+        "distinct_pages": 16384,
+        "max_chain": 1,
+        "transfer_ns": 2.6666666666666665,
+        "latency_ns": 20000.0
+      },
+      "delay_within_tolerance": true,
+      "tolerance_ns": 14958175.749899998
+    },
+    {
+      "name": "K4",
+      "mode": "nominal",
+      "launches": 35,
+      "native_ms": 0.0164959999,
+      "median_ms": 0.47524800899999997,
+      "p10_ms": 0.473439991,
+      "p90_ms": 0.478655994,
+      "dilation": 28.809894027703045,
+      "ns_per_in_range_lane": 0.027343750542402265,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 16384.0,
+      "expected_added_ns": 80000.0,
+      "measured_added_ns": 168544.009,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true,
+      "expected_upper_ns": 80000.0,
+      "expected_inputs": {
+        "distinct_pages": 16384,
+        "max_chain": 4,
+        "transfer_ns": 2.6666666666666665,
+        "latency_ns": 20000.0
+      },
+      "delay_within_tolerance": true,
+      "tolerance_ns": 290208.00009999995
+    },
+    {
+      "name": "K6",
+      "mode": "nominal",
+      "launches": 35,
+      "native_ms": 0.0153280003,
+      "median_ms": 0.142623998,
+      "p10_ms": 0.140192002,
+      "p90_ms": 0.144575998,
+      "dilation": 9.304801357552165,
+      "ns_per_in_range_lane": null,
+      "ns_per_out_of_range_lane": 0.007587432724237442,
+      "requests": 0.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 0.0,
+      "expected_added_ns": 0.0,
+      "measured_added_ns": 2863.995500000022,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 0,
+      "charged_pages_match": true,
+      "expected_upper_ns": 0.0,
+      "expected_inputs": {
+        "reason": "buffer not registered"
+      },
+      "delay_within_tolerance": true,
+      "tolerance_ns": 124432.00219999997
+    },
+    {
+      "name": "K5",
+      "mode": "nominal",
+      "launches": 35,
+      "native_ms": 0.0463360008,
+      "median_ms": 0.393968001,
+      "p10_ms": 0.380064011,
+      "p90_ms": 0.405600011,
+      "dilation": 8.502417001857442,
+      "ns_per_in_range_lane": 0.020720481884479523,
+      "ns_per_out_of_range_lane": null,
+      "requests": 16384.0,
+      "service_requests_per_in_range_access": null,
+      "charged_pages": 16384.0,
+      "expected_added_ns": 43690.666666666664,
+      "measured_added_ns": 36719.99300000001,
+      "outputs_equal": true,
+      "contended": false,
+      "expected_charged_pages": 16384,
+      "charged_pages_match": true,
+      "expected_upper_ns": 43690.666666666664,
+      "expected_inputs": {
+        "distinct_pages": 16384,
+        "max_chain": 1,
+        "transfer_ns": 2.6666666666666665,
+        "latency_ns": 20000.0
+      },
+      "delay_within_tolerance": true,
+      "tolerance_ns": 310912.0072
+    }
+  ],
+  "verdict": {
+    "correctness_a": true,
+    "correctness_b": null,
+    "correctness_c": true,
+    "charged_pages_match": true,
+    "contended": false,
+    "runner_m1_violations": []
+  },
+  "raw": {
+    "schema_version": 1,
+    "argv": [
+      "scripts/perf/run_access_cost.py",
+      "--gpu-lock",
+      "<scratch>/.gpu.lock",
+      "--process-per-case",
+      "--build-dir",
+      "<scratch>/build/kx/fast",
+      "--bpftime-build-dir",
+      "<scratch>/build/int-w2/bpftime",
+      "--modes",
+      "zero_injected,nominal",
+      "--cases",
+      "K1,K2,K3,K4,K5,K6",
+      "--warmup",
+      "5",
+      "--launches",
+      "30",
+      "--min-launches",
+      "2",
+      "--profile",
+      "<scratch>/build/kx/profiles/a3.json",
+      "--out",
+      "<scratch>/build/kx/micro/r2-fast-pf2-a3.json"
+    ],
+    "git": {
+      "commit": "915b51d3c3a393dbf62635ccfa53b76e88ef0c2d",
+      "dirty": false
+    },
+    "gpu_before": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 8 %, 43",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T16:14:19.918049+00:00"
+    },
+    "profiles": {
+      "nominal": {
+        "path": "<scratch>/build/kx/profiles/a3.json",
+        "sha256": "f9c99e436743fc42bb07bfa2c8c6435eda4866dd25343841ff4270d00633297e"
+      },
+      "floor": {
+        "path": "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/floor-profile.json",
+        "sha256": "6f1ef9c137a4a504bc422b191a72ad0f25d27cb49af83b2c58d4195017ee6cbf"
+      }
+    },
+    "gpu_after": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+      "compute_apps": "",
+      "time_utc": "2026-12-18T16:15:07.226070+00:00"
+    },
+    "raw": {
+      "native": {
+        "schema_version": 1,
+        "mode": "native",
+        "warps": 4096,
+        "threads_per_block": 256,
+        "iterations_per_lane": 128,
+        "bytes_per_launch": 67108864,
+        "page_bytes": 16384,
+        "lane_accesses_per_launch": 16777216,
+        "warmup_launches": 5,
+        "max_timed_launches": 30,
+        "min_timed_launches": 2,
+        "case_seconds": 300,
+        "cases": [
+          {
+            "name": "K1",
+            "layout": 0,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.0153280003,
+              0.0169920009,
+              0.0163519997,
+              0.0169600006,
+              0.0176640004,
+              0.0174400005,
+              0.0165119991,
+              0.0172799993,
+              0.0153280003,
+              0.0169280004,
+              0.0170879997,
+              0.0164160002,
+              0.0163519997,
+              0.0168639999,
+              0.0172799993,
+              0.014304,
+              0.0167999994,
+              0.0175039992,
+              0.0171840005,
+              0.0169600006,
+              0.0163519997,
+              0.0170239992,
+              0.016384,
+              0.0153280003,
+              0.0153280003,
+              0.0160319991,
+              0.0170559995,
+              0.0132799996,
+              0.0153280003,
+              0.0153280003
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "wait_per_launch": [],
+            "access_accounting": null
+          },
+          {
+            "name": "K3",
+            "layout": 0,
+            "registered": false,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.0153280003,
+              0.0153280003,
+              0.0166079998,
+              0.0171840005,
+              0.014304,
+              0.0177599993,
+              0.0172479991,
+              0.0153280003,
+              0.0171520002,
+              0.0174080003,
+              0.0173119996,
+              0.0163519997,
+              0.0167360008,
+              0.0157760009,
+              0.0161920004,
+              0.0163519997,
+              0.0153280003,
+              0.0167999994,
+              0.0170559995,
+              0.0153599996,
+              0.0153280003,
+              0.0153280003,
+              0.0163519997,
+              0.0153280003,
+              0.0169920009,
+              0.0153280003,
+              0.0167679992,
+              0.0153280003,
+              0.0170879997,
+              0.0171840005
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "wait_per_launch": [],
+            "access_accounting": null
+          },
+          {
+            "name": "K2",
+            "layout": 1,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.0472639985,
+              0.0475200005,
+              0.0460480005,
+              0.0463039987,
+              0.0460480005,
+              0.0469119996,
+              0.0471680015,
+              0.0479680002,
+              0.0470720008,
+              0.0471680015,
+              0.047584001,
+              0.0439999998,
+              0.0460480005,
+              0.047104001,
+              0.047456,
+              0.047584001,
+              0.0506559983,
+              0.0474239998,
+              0.0460480005,
+              0.0476800017,
+              0.0477439985,
+              0.0468159989,
+              0.0450240001,
+              0.0450240001,
+              0.0460480005,
+              0.0460480005,
+              0.0450240001,
+              0.0460480005,
+              0.0470400006,
+              0.0439999998
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "wait_per_launch": [],
+            "access_accounting": null
+          },
+          {
+            "name": "K4",
+            "layout": 0,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.0153280003,
+              0.0171520002,
+              0.0163199995,
+              0.0168319996,
+              0.0166079998,
+              0.016384,
+              0.0153280003,
+              0.0173439998,
+              0.0153280003,
+              0.014304,
+              0.0166720003,
+              0.0163199995,
+              0.0166079998,
+              0.0172160007,
+              0.0178880002,
+              0.0175999999,
+              0.0154879997,
+              0.0171520002,
+              0.0153280003,
+              0.0169280004,
+              0.0163519997,
+              0.0169600006,
+              0.0153280003,
+              0.0153280003,
+              0.0178239997,
+              0.0153280003,
+              0.0172160007,
+              0.0143680004,
+              0.0153280003,
+              0.0170559995
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "wait_per_launch": [],
+            "access_accounting": null
+          },
+          {
+            "name": "K6",
+            "layout": 0,
+            "registered": false,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.0176640004,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0163519997,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0174720008,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0169280004,
+              0.014304,
+              0.0153280003,
+              0.0153280003,
+              0.01712,
+              0.0153280003,
+              0.0153280003,
+              0.0153280003,
+              0.0173760001,
+              0.0153280003,
+              0.0153280003,
+              0.0173119996
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "wait_per_launch": [],
+            "access_accounting": null
+          },
+          {
+            "name": "K5",
+            "layout": 1,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.0481919982,
+              0.0470720008,
+              0.044032,
+              0.0470720008,
+              0.0461440012,
+              0.0474880002,
+              0.0460480005,
+              0.0450240001,
+              0.0460480005,
+              0.0465280004,
+              0.0450240001,
+              0.0471360013,
+              0.0459519997,
+              0.0478719994,
+              0.0470720008,
+              0.0460480005,
+              0.0476480015,
+              0.0473599993,
+              0.0460480005,
+              0.0460480005,
+              0.0478719994,
+              0.0439999998,
+              0.0460480005,
+              0.0474239998,
+              0.0450240001,
+              0.0470720008,
+              0.0480640009,
+              0.0450240001,
+              0.0480000004,
+              0.0460480005
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "wait_per_launch": [],
+            "access_accounting": null
+          }
+        ],
+        "command": [
+          "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+          "--mode",
+          "native",
+          "--output",
+          "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/native/K1-K3/bench.json",
+          "--cases",
+          "K1,K3",
+          "--warmup",
+          "5",
+          "--launches",
+          "30",
+          "--min-launches",
+          "2",
+          "--case-seconds",
+          "300"
+        ],
+        "gpu_before": {
+          "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+          "compute_apps": "",
+          "time_utc": "2026-12-18T16:14:19.960866+00:00"
+        },
+        "gpu_after": {
+          "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+          "compute_apps": "",
+          "time_utc": "2026-12-18T16:14:20.418258+00:00"
+        },
+        "commands": [
+          [
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "native",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/native/K1-K3/bench.json",
+            "--cases",
+            "K1,K3",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300"
+          ],
+          [
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "native",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/native/K2/bench.json",
+            "--cases",
+            "K2",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300"
+          ],
+          [
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "native",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/native/K4-K6/bench.json",
+            "--cases",
+            "K4,K6",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300"
+          ],
+          [
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "native",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/native/K5/bench.json",
+            "--cases",
+            "K5",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300"
+          ]
+        ],
+        "gpu_before_per_process": [
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:19.960866+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:20.460881+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:20.954352+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:21.502764+00:00"
+          }
+        ],
+        "gpu_after_per_process": [
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:20.418258+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 2 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:20.915870+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:21.461893+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:21.960827+00:00"
+          }
+        ]
+      },
+      "zero_injected": {
+        "schema_version": 1,
+        "mode": "instrumented",
+        "warps": 4096,
+        "threads_per_block": 256,
+        "iterations_per_lane": 128,
+        "bytes_per_launch": 67108864,
+        "page_bytes": 16384,
+        "lane_accesses_per_launch": 16777216,
+        "warmup_launches": 5,
+        "max_timed_launches": 30,
+        "min_timed_launches": 2,
+        "case_seconds": 300,
+        "cases": [
+          {
+            "name": "K1",
+            "layout": 0,
+            "registered": true,
+            "accounting": true,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              9.77587223,
+              9.81328011,
+              9.76111984,
+              9.89020824,
+              9.83148766,
+              9.86540794,
+              9.77923203,
+              9.90783978,
+              9.82758427,
+              9.80918407,
+              9.82351971,
+              9.88476753,
+              9.79683208,
+              9.89769554,
+              9.83679962,
+              9.87731171,
+              9.84889603,
+              9.83859158,
+              9.82124805,
+              9.91897583,
+              9.73238373,
+              9.85548782,
+              9.96915245,
+              9.67692757,
+              9.83327961,
+              9.80934429,
+              9.88134384,
+              9.87529564,
+              9.6771841,
+              9.95724773
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 16529,
+                "charged_ns": 327769920,
+                "realized_ns": 0,
+                "critical_ns": 82272
+              },
+              {
+                "events": 16567,
+                "charged_ns": 327907840,
+                "realized_ns": 0,
+                "critical_ns": 82880
+              },
+              {
+                "events": 16517,
+                "charged_ns": 327775040,
+                "realized_ns": 0,
+                "critical_ns": 82048
+              },
+              {
+                "events": 16596,
+                "charged_ns": 327872992,
+                "realized_ns": 0,
+                "critical_ns": 82624
+              },
+              {
+                "events": 16573,
+                "charged_ns": 327894464,
+                "realized_ns": 0,
+                "critical_ns": 82880
+              },
+              {
+                "events": 16676,
+                "charged_ns": 327954400,
+                "realized_ns": 0,
+                "critical_ns": 82688
+              },
+              {
+                "events": 16510,
+                "charged_ns": 327795232,
+                "realized_ns": 0,
+                "critical_ns": 82720
+              },
+              {
+                "events": 16644,
+                "charged_ns": 327918912,
+                "realized_ns": 0,
+                "critical_ns": 82688
+              },
+              {
+                "events": 16550,
+                "charged_ns": 327817088,
+                "realized_ns": 0,
+                "critical_ns": 82528
+              },
+              {
+                "events": 16653,
+                "charged_ns": 327958368,
+                "realized_ns": 0,
+                "critical_ns": 82528
+              },
+              {
+                "events": 16531,
+                "charged_ns": 327811872,
+                "realized_ns": 0,
+                "critical_ns": 82496
+              },
+              {
+                "events": 16533,
+                "charged_ns": 327768928,
+                "realized_ns": 0,
+                "critical_ns": 81952
+              },
+              {
+                "events": 16601,
+                "charged_ns": 327861152,
+                "realized_ns": 0,
+                "critical_ns": 82304
+              },
+              {
+                "events": 16618,
+                "charged_ns": 327876096,
+                "realized_ns": 0,
+                "critical_ns": 82752
+              },
+              {
+                "events": 16539,
+                "charged_ns": 327805024,
+                "realized_ns": 0,
+                "critical_ns": 82720
+              },
+              {
+                "events": 16616,
+                "charged_ns": 327889184,
+                "realized_ns": 0,
+                "critical_ns": 82816
+              },
+              {
+                "events": 16535,
+                "charged_ns": 327824544,
+                "realized_ns": 0,
+                "critical_ns": 82688
+              },
+              {
+                "events": 16541,
+                "charged_ns": 327847744,
+                "realized_ns": 0,
+                "critical_ns": 83264
+              },
+              {
+                "events": 16532,
+                "charged_ns": 327838976,
+                "realized_ns": 0,
+                "critical_ns": 82208
+              },
+              {
+                "events": 16702,
+                "charged_ns": 328006144,
+                "realized_ns": 0,
+                "critical_ns": 82592
+              },
+              {
+                "events": 16389,
+                "charged_ns": 327682720,
+                "realized_ns": 0,
+                "critical_ns": 81280
+              },
+              {
+                "events": 16594,
+                "charged_ns": 327872288,
+                "realized_ns": 0,
+                "critical_ns": 82368
+              },
+              {
+                "events": 16627,
+                "charged_ns": 327934272,
+                "realized_ns": 0,
+                "critical_ns": 83456
+              },
+              {
+                "events": 16459,
+                "charged_ns": 327722688,
+                "realized_ns": 0,
+                "critical_ns": 82560
+              },
+              {
+                "events": 16662,
+                "charged_ns": 327962880,
+                "realized_ns": 0,
+                "critical_ns": 82816
+              },
+              {
+                "events": 16525,
+                "charged_ns": 327811744,
+                "realized_ns": 0,
+                "critical_ns": 82816
+              },
+              {
+                "events": 16694,
+                "charged_ns": 328027616,
+                "realized_ns": 0,
+                "critical_ns": 83136
+              },
+              {
+                "events": 16562,
+                "charged_ns": 327821344,
+                "realized_ns": 0,
+                "critical_ns": 82336
+              },
+              {
+                "events": 16527,
+                "charged_ns": 327803936,
+                "realized_ns": 0,
+                "critical_ns": 83168
+              },
+              {
+                "events": 16652,
+                "charged_ns": 328015232,
+                "realized_ns": 0,
+                "critical_ns": 82432
+              }
+            ],
+            "access_accounting": {
+              "status": "COMPLETE",
+              "epoch": 1,
+              "module_count": 1,
+              "per_module": [
+                {
+                  "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "status": "COMPLETE",
+                  "counters": {
+                    "supported_accesses": 587345920,
+                    "supported_bytes": 2349383680,
+                    "in_range_accesses": 587202560,
+                    "in_range_intersection_bytes": 2348810240,
+                    "native_out_of_range_accesses": 143360,
+                    "native_out_of_range_bytes": 573440,
+                    "modeled_admitted_accesses": 587202560,
+                    "modeled_admitted_bytes": 2348810240,
+                    "service_completed_accesses": 587202560,
+                    "service_completed_bytes": 2348810240,
+                    "failed_after_issue_accesses": 0,
+                    "failed_after_issue_bytes": 0,
+                    "unsupported_preissue_accesses": 0,
+                    "unsupported_preissue_bytes": 0,
+                    "failed_preissue_accesses": 0,
+                    "failed_preissue_bytes": 0,
+                    "translation_failed_accesses": 0,
+                    "translation_failed_bytes": 0,
+                    "service_requests": 18350080,
+                    "unclassified_accesses": 0,
+                    "unclassified_bytes": 0,
+                    "counter_overflow": 0
+                  }
+                }
+              ],
+              "aggregate": {
+                "supported_accesses": 587345920,
+                "supported_bytes": 2349383680,
+                "in_range_accesses": 587202560,
+                "in_range_intersection_bytes": 2348810240,
+                "native_out_of_range_accesses": 143360,
+                "native_out_of_range_bytes": 573440,
+                "modeled_admitted_accesses": 587202560,
+                "modeled_admitted_bytes": 2348810240,
+                "service_completed_accesses": 587202560,
+                "service_completed_bytes": 2348810240,
+                "failed_after_issue_accesses": 0,
+                "failed_after_issue_bytes": 0,
+                "unsupported_preissue_accesses": 0,
+                "unsupported_preissue_bytes": 0,
+                "failed_preissue_accesses": 0,
+                "failed_preissue_bytes": 0,
+                "translation_failed_accesses": 0,
+                "translation_failed_bytes": 0,
+                "service_requests": 18350080,
+                "unclassified_accesses": 0,
+                "unclassified_bytes": 0,
+                "counter_overflow": 0
+              },
+              "synchronization": {
+                "before_snapshot": true,
+                "after_disable": true
+              },
+              "disable_complete": true
+            }
+          },
+          {
+            "name": "K3",
+            "layout": 0,
+            "registered": false,
+            "accounting": true,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              4.40607977,
+              4.44665623,
+              4.41376019,
+              4.40275192,
+              4.40588808,
+              4.44422388,
+              4.44854403,
+              4.40860796,
+              4.39187193,
+              10.5318079,
+              4.44598389,
+              4.41225576,
+              4.41036797,
+              4.43100786,
+              4.41814423,
+              4.41584015,
+              4.42736006,
+              4.41408014,
+              4.38569593,
+              4.44537592,
+              4.40710402,
+              4.42579222,
+              4.40899181,
+              4.43449593,
+              4.40745592,
+              4.428864,
+              4.40195179,
+              4.43648005,
+              4.42560005,
+              4.41206408
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              }
+            ],
+            "access_accounting": {
+              "status": "COMPLETE",
+              "epoch": 2,
+              "module_count": 1,
+              "per_module": [
+                {
+                  "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "status": "COMPLETE",
+                  "counters": {
+                    "supported_accesses": 587345920,
+                    "supported_bytes": 2349383680,
+                    "in_range_accesses": 0,
+                    "in_range_intersection_bytes": 0,
+                    "native_out_of_range_accesses": 587345920,
+                    "native_out_of_range_bytes": 2349383680,
+                    "modeled_admitted_accesses": 0,
+                    "modeled_admitted_bytes": 0,
+                    "service_completed_accesses": 0,
+                    "service_completed_bytes": 0,
+                    "failed_after_issue_accesses": 0,
+                    "failed_after_issue_bytes": 0,
+                    "unsupported_preissue_accesses": 0,
+                    "unsupported_preissue_bytes": 0,
+                    "failed_preissue_accesses": 0,
+                    "failed_preissue_bytes": 0,
+                    "translation_failed_accesses": 0,
+                    "translation_failed_bytes": 0,
+                    "service_requests": 0,
+                    "unclassified_accesses": 0,
+                    "unclassified_bytes": 0,
+                    "counter_overflow": 0
+                  }
+                }
+              ],
+              "aggregate": {
+                "supported_accesses": 587345920,
+                "supported_bytes": 2349383680,
+                "in_range_accesses": 0,
+                "in_range_intersection_bytes": 0,
+                "native_out_of_range_accesses": 587345920,
+                "native_out_of_range_bytes": 2349383680,
+                "modeled_admitted_accesses": 0,
+                "modeled_admitted_bytes": 0,
+                "service_completed_accesses": 0,
+                "service_completed_bytes": 0,
+                "failed_after_issue_accesses": 0,
+                "failed_after_issue_bytes": 0,
+                "unsupported_preissue_accesses": 0,
+                "unsupported_preissue_bytes": 0,
+                "failed_preissue_accesses": 0,
+                "failed_preissue_bytes": 0,
+                "translation_failed_accesses": 0,
+                "translation_failed_bytes": 0,
+                "service_requests": 0,
+                "unclassified_accesses": 0,
+                "unclassified_bytes": 0,
+                "counter_overflow": 0
+              },
+              "synchronization": {
+                "before_snapshot": true,
+                "after_disable": true
+              },
+              "disable_complete": true
+            }
+          },
+          {
+            "name": "K2",
+            "layout": 1,
+            "registered": true,
+            "accounting": true,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              15.0142717,
+              15.0407362,
+              15.0946236,
+              15.0109758,
+              15.0161924,
+              14.9962244,
+              15.0205755,
+              14.9297276,
+              14.927968,
+              15.0692158,
+              15.0343361,
+              14.95152,
+              14.9993277,
+              15.0210876,
+              15.0155516,
+              14.9603844,
+              14.9728956,
+              14.9496641,
+              15.065568,
+              14.9219198,
+              14.9631996,
+              14.8786564,
+              15.0783043,
+              14.9946241,
+              15.0233917,
+              15.0740156,
+              14.84624,
+              15.0413761,
+              14.9050884,
+              14.939744
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 56320,
+                "charged_ns": 848864862,
+                "realized_ns": 0,
+                "critical_ns": 48710
+              },
+              {
+                "events": 55969,
+                "charged_ns": 844794187,
+                "realized_ns": 0,
+                "critical_ns": 62528
+              },
+              {
+                "events": 53984,
+                "charged_ns": 818105731,
+                "realized_ns": 0,
+                "critical_ns": 35286
+              },
+              {
+                "events": 55282,
+                "charged_ns": 837377517,
+                "realized_ns": 0,
+                "critical_ns": 44608
+              },
+              {
+                "events": 56224,
+                "charged_ns": 871496333,
+                "realized_ns": 0,
+                "critical_ns": 37952
+              },
+              {
+                "events": 56320,
+                "charged_ns": 897300916,
+                "realized_ns": 0,
+                "critical_ns": 41558
+              },
+              {
+                "events": 54858,
+                "charged_ns": 867424993,
+                "realized_ns": 0,
+                "critical_ns": 35779
+              },
+              {
+                "events": 55456,
+                "charged_ns": 895032069,
+                "realized_ns": 0,
+                "critical_ns": 42138
+              },
+              {
+                "events": 56320,
+                "charged_ns": 900937477,
+                "realized_ns": 0,
+                "critical_ns": 41687
+              },
+              {
+                "events": 56320,
+                "charged_ns": 831077374,
+                "realized_ns": 0,
+                "critical_ns": 38528
+              },
+              {
+                "events": 52105,
+                "charged_ns": 843489793,
+                "realized_ns": 0,
+                "critical_ns": 40544
+              },
+              {
+                "events": 56320,
+                "charged_ns": 880716025,
+                "realized_ns": 0,
+                "critical_ns": 35868
+              },
+              {
+                "events": 54217,
+                "charged_ns": 814872684,
+                "realized_ns": 0,
+                "critical_ns": 54339
+              },
+              {
+                "events": 56192,
+                "charged_ns": 852576993,
+                "realized_ns": 0,
+                "critical_ns": 43779
+              },
+              {
+                "events": 56268,
+                "charged_ns": 853384295,
+                "realized_ns": 0,
+                "critical_ns": 61050
+              },
+              {
+                "events": 54848,
+                "charged_ns": 825412039,
+                "realized_ns": 0,
+                "critical_ns": 53920
+              },
+              {
+                "events": 56320,
+                "charged_ns": 884404771,
+                "realized_ns": 0,
+                "critical_ns": 42152
+              },
+              {
+                "events": 56128,
+                "charged_ns": 853676291,
+                "realized_ns": 0,
+                "critical_ns": 51651
+              },
+              {
+                "events": 56256,
+                "charged_ns": 828855712,
+                "realized_ns": 0,
+                "critical_ns": 46531
+              },
+              {
+                "events": 54432,
+                "charged_ns": 880851727,
+                "realized_ns": 0,
+                "critical_ns": 39549
+              },
+              {
+                "events": 56225,
+                "charged_ns": 890821156,
+                "realized_ns": 0,
+                "critical_ns": 40943
+              },
+              {
+                "events": 56320,
+                "charged_ns": 865119880,
+                "realized_ns": 0,
+                "critical_ns": 36320
+              },
+              {
+                "events": 54580,
+                "charged_ns": 868228061,
+                "realized_ns": 0,
+                "critical_ns": 41984
+              },
+              {
+                "events": 54880,
+                "charged_ns": 806607720,
+                "realized_ns": 0,
+                "critical_ns": 39104
+              },
+              {
+                "events": 56032,
+                "charged_ns": 842403418,
+                "realized_ns": 0,
+                "critical_ns": 43524
+              },
+              {
+                "events": 56224,
+                "charged_ns": 883925433,
+                "realized_ns": 0,
+                "critical_ns": 44300
+              },
+              {
+                "events": 55671,
+                "charged_ns": 821325159,
+                "realized_ns": 0,
+                "critical_ns": 49478
+              },
+              {
+                "events": 55245,
+                "charged_ns": 826666206,
+                "realized_ns": 0,
+                "critical_ns": 36960
+              },
+              {
+                "events": 56320,
+                "charged_ns": 862359223,
+                "realized_ns": 0,
+                "critical_ns": 57181
+              },
+              {
+                "events": 53598,
+                "charged_ns": 814474547,
+                "realized_ns": 0,
+                "critical_ns": 40128
+              }
+            ],
+            "access_accounting": {
+              "status": "COMPLETE",
+              "epoch": 1,
+              "module_count": 1,
+              "per_module": [
+                {
+                  "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "status": "COMPLETE",
+                  "counters": {
+                    "supported_accesses": 587345920,
+                    "supported_bytes": 2349383680,
+                    "in_range_accesses": 587202560,
+                    "in_range_intersection_bytes": 2348810240,
+                    "native_out_of_range_accesses": 143360,
+                    "native_out_of_range_bytes": 573440,
+                    "modeled_admitted_accesses": 587202560,
+                    "modeled_admitted_bytes": 2348810240,
+                    "service_completed_accesses": 587202560,
+                    "service_completed_bytes": 2348810240,
+                    "failed_after_issue_accesses": 0,
+                    "failed_after_issue_bytes": 0,
+                    "unsupported_preissue_accesses": 0,
+                    "unsupported_preissue_bytes": 0,
+                    "failed_preissue_accesses": 0,
+                    "failed_preissue_bytes": 0,
+                    "translation_failed_accesses": 0,
+                    "translation_failed_bytes": 0,
+                    "service_requests": 587202560,
+                    "unclassified_accesses": 0,
+                    "unclassified_bytes": 0,
+                    "counter_overflow": 0
+                  }
+                }
+              ],
+              "aggregate": {
+                "supported_accesses": 587345920,
+                "supported_bytes": 2349383680,
+                "in_range_accesses": 587202560,
+                "in_range_intersection_bytes": 2348810240,
+                "native_out_of_range_accesses": 143360,
+                "native_out_of_range_bytes": 573440,
+                "modeled_admitted_accesses": 587202560,
+                "modeled_admitted_bytes": 2348810240,
+                "service_completed_accesses": 587202560,
+                "service_completed_bytes": 2348810240,
+                "failed_after_issue_accesses": 0,
+                "failed_after_issue_bytes": 0,
+                "unsupported_preissue_accesses": 0,
+                "unsupported_preissue_bytes": 0,
+                "failed_preissue_accesses": 0,
+                "failed_preissue_bytes": 0,
+                "translation_failed_accesses": 0,
+                "translation_failed_bytes": 0,
+                "service_requests": 587202560,
+                "unclassified_accesses": 0,
+                "unclassified_bytes": 0,
+                "counter_overflow": 0
+              },
+              "synchronization": {
+                "before_snapshot": true,
+                "after_disable": true
+              },
+              "disable_complete": true
+            }
+          },
+          {
+            "name": "K4",
+            "layout": 0,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.305792004,
+              0.312319994,
+              0.307359993,
+              0.30528,
+              0.313216001,
+              0.306432009,
+              0.305375993,
+              0.310144007,
+              0.305151999,
+              0.30684799,
+              0.305631995,
+              0.305023998,
+              0.310752004,
+              0.306335986,
+              0.308928013,
+              0.308575988,
+              0.307648003,
+              0.306015998,
+              0.307327986,
+              0.307007998,
+              0.305216014,
+              0.305119991,
+              0.30656001,
+              0.310176015,
+              0.309024006,
+              0.305952013,
+              0.30556801,
+              0.304800004,
+              0.307359993,
+              0.308416009
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 0,
+                "critical_ns": 80000
+              }
+            ],
+            "access_accounting": null
+          },
+          {
+            "name": "K6",
+            "layout": 0,
+            "registered": false,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.138784006,
+              0.140000001,
+              0.142816007,
+              0.138400003,
+              0.137856007,
+              0.140064001,
+              0.140896007,
+              0.139712006,
+              0.138623998,
+              0.143424004,
+              0.141856,
+              0.138623998,
+              0.142783999,
+              0.140832007,
+              0.139807999,
+              0.139039993,
+              0.136767998,
+              0.138751999,
+              0.141632006,
+              0.142943993,
+              0.138047993,
+              0.140095994,
+              0.141471997,
+              0.137600005,
+              0.137887999,
+              0.139840007,
+              0.141151994,
+              0.139136001,
+              0.137088001,
+              0.13888
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              }
+            ],
+            "access_accounting": null
+          },
+          {
+            "name": "K5",
+            "layout": 1,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.352575988,
+              0.363487989,
+              0.368479997,
+              0.377247989,
+              0.368416011,
+              0.347871989,
+              0.363168001,
+              0.353215992,
+              0.370368004,
+              0.358815998,
+              0.354687989,
+              0.356191993,
+              0.370815992,
+              0.345535994,
+              0.372703999,
+              0.346336007,
+              0.363359988,
+              0.346464008,
+              0.369919986,
+              0.358240008,
+              0.350495994,
+              0.36559999,
+              0.351648003,
+              0.354847997,
+              0.374559999,
+              0.368959993,
+              0.356256008,
+              0.348511994,
+              0.351648003,
+              0.35424
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 79427,
+                "charged_ns": 1111021156,
+                "realized_ns": 0,
+                "critical_ns": 108032
+              },
+              {
+                "events": 84957,
+                "charged_ns": 1154472377,
+                "realized_ns": 0,
+                "critical_ns": 92416
+              },
+              {
+                "events": 78933,
+                "charged_ns": 1082492145,
+                "realized_ns": 0,
+                "critical_ns": 106560
+              },
+              {
+                "events": 85477,
+                "charged_ns": 1151610744,
+                "realized_ns": 0,
+                "critical_ns": 131808
+              },
+              {
+                "events": 84413,
+                "charged_ns": 1128641621,
+                "realized_ns": 0,
+                "critical_ns": 94144
+              },
+              {
+                "events": 83648,
+                "charged_ns": 1157436729,
+                "realized_ns": 0,
+                "critical_ns": 112489
+              },
+              {
+                "events": 86033,
+                "charged_ns": 1162383671,
+                "realized_ns": 0,
+                "critical_ns": 57408
+              },
+              {
+                "events": 79904,
+                "charged_ns": 1061417896,
+                "realized_ns": 0,
+                "critical_ns": 72992
+              },
+              {
+                "events": 85012,
+                "charged_ns": 1138677606,
+                "realized_ns": 0,
+                "critical_ns": 54982
+              },
+              {
+                "events": 80413,
+                "charged_ns": 1056159260,
+                "realized_ns": 0,
+                "critical_ns": 107552
+              },
+              {
+                "events": 80251,
+                "charged_ns": 1074574450,
+                "realized_ns": 0,
+                "critical_ns": 50280
+              },
+              {
+                "events": 80144,
+                "charged_ns": 1073250687,
+                "realized_ns": 0,
+                "critical_ns": 100384
+              },
+              {
+                "events": 85497,
+                "charged_ns": 1156012822,
+                "realized_ns": 0,
+                "critical_ns": 58552
+              },
+              {
+                "events": 83155,
+                "charged_ns": 1150387037,
+                "realized_ns": 0,
+                "critical_ns": 51960
+              },
+              {
+                "events": 87271,
+                "charged_ns": 1178010329,
+                "realized_ns": 0,
+                "critical_ns": 54356
+              },
+              {
+                "events": 81769,
+                "charged_ns": 1105664962,
+                "realized_ns": 0,
+                "critical_ns": 97088
+              },
+              {
+                "events": 83970,
+                "charged_ns": 1136296964,
+                "realized_ns": 0,
+                "critical_ns": 52088
+              },
+              {
+                "events": 80399,
+                "charged_ns": 1072886022,
+                "realized_ns": 0,
+                "critical_ns": 50094
+              },
+              {
+                "events": 86820,
+                "charged_ns": 1189862874,
+                "realized_ns": 0,
+                "critical_ns": 107136
+              },
+              {
+                "events": 83104,
+                "charged_ns": 1186122948,
+                "realized_ns": 0,
+                "critical_ns": 73632
+              },
+              {
+                "events": 80926,
+                "charged_ns": 1056159386,
+                "realized_ns": 0,
+                "critical_ns": 74752
+              },
+              {
+                "events": 82005,
+                "charged_ns": 1135048347,
+                "realized_ns": 0,
+                "critical_ns": 53622
+              },
+              {
+                "events": 81451,
+                "charged_ns": 1168820732,
+                "realized_ns": 0,
+                "critical_ns": 98208
+              },
+              {
+                "events": 80231,
+                "charged_ns": 1071474682,
+                "realized_ns": 0,
+                "critical_ns": 55436
+              },
+              {
+                "events": 83778,
+                "charged_ns": 1128574554,
+                "realized_ns": 0,
+                "critical_ns": 55262
+              },
+              {
+                "events": 84128,
+                "charged_ns": 1164537060,
+                "realized_ns": 0,
+                "critical_ns": 79040
+              },
+              {
+                "events": 83730,
+                "charged_ns": 1152945786,
+                "realized_ns": 0,
+                "critical_ns": 83360
+              },
+              {
+                "events": 82691,
+                "charged_ns": 1117801132,
+                "realized_ns": 0,
+                "critical_ns": 82144
+              },
+              {
+                "events": 78935,
+                "charged_ns": 1088736044,
+                "realized_ns": 0,
+                "critical_ns": 73888
+              },
+              {
+                "events": 78336,
+                "charged_ns": 1082225596,
+                "realized_ns": 0,
+                "critical_ns": 69280
+              }
+            ],
+            "access_accounting": null
+          }
+        ],
+        "command": [
+          "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+          "--",
+          "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+          "--mode",
+          "instrumented",
+          "--output",
+          "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K1-K3/bench.json",
+          "--cases",
+          "K1,K3",
+          "--warmup",
+          "5",
+          "--launches",
+          "30",
+          "--min-launches",
+          "2",
+          "--case-seconds",
+          "300",
+          "--profile",
+          "<scratch>/build/kx/profiles/a3.json",
+          "--report-dir",
+          "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K1-K3/report"
+        ],
+        "gpu_before": {
+          "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+          "compute_apps": "",
+          "time_utc": "2026-12-18T16:14:22.002314+00:00"
+        },
+        "gpu_after": {
+          "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+          "compute_apps": "",
+          "time_utc": "2026-12-18T16:14:27.770534+00:00"
+        },
+        "pass_manifests": [
+          {
+            "cubin_only": false,
+            "instrumented": true,
+            "kernel": "hbf_access_cost_kernel",
+            "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "parameters": [
+              {
+                "index": 0,
+                "kind": "pointer",
+                "offset": 0,
+                "width": 8
+              },
+              {
+                "index": 1,
+                "kind": "scalar",
+                "offset": 8,
+                "width": 4
+              },
+              {
+                "index": 2,
+                "kind": "pointer",
+                "offset": 16,
+                "width": 8
+              }
+            ],
+            "ptx_target": "sm_120",
+            "rewritten_instructions": 33,
+            "unsupported_instructions": 0,
+            "unsupported_opcodes": [],
+            "unsupported_parameters": []
+          }
+        ],
+        "commands": [
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K1-K3/bench.json",
+            "--cases",
+            "K1,K3",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K1-K3/report"
+          ],
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K2/bench.json",
+            "--cases",
+            "K2",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K2/report"
+          ],
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K4-K6/bench.json",
+            "--cases",
+            "K4,K6",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K4-K6/report"
+          ],
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K5/bench.json",
+            "--cases",
+            "K5",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/zero_injected/K5/report"
+          ]
+        ],
+        "gpu_before_per_process": [
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:22.002314+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:27.809153+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:33.766281+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:39.170205+00:00"
+          }
+        ],
+        "gpu_after_per_process": [
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:27.770534+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:33.726270+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:39.132324+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:44.641534+00:00"
+          }
+        ],
+        "pass_manifests_per_process": [
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ],
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ],
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ],
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ]
+        ],
+        "wait_mode_environment": {
+          "HBFSIM_HBF_WAIT_MODE": "zero_injected"
+        }
+      },
+      "nominal": {
+        "schema_version": 1,
+        "mode": "instrumented",
+        "warps": 4096,
+        "threads_per_block": 256,
+        "iterations_per_lane": 128,
+        "bytes_per_launch": 67108864,
+        "page_bytes": 16384,
+        "lane_accesses_per_launch": 16777216,
+        "warmup_launches": 5,
+        "max_timed_launches": 30,
+        "min_timed_launches": 2,
+        "case_seconds": 300,
+        "cases": [
+          {
+            "name": "K1",
+            "layout": 0,
+            "registered": true,
+            "accounting": true,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              9.95715237,
+              9.81660843,
+              9.92681599,
+              9.75724792,
+              9.92262363,
+              9.94143963,
+              9.83804798,
+              9.86793613,
+              9.87919998,
+              9.98764801,
+              9.96912003,
+              9.80992031,
+              9.85155201,
+              9.86582375,
+              9.74153614,
+              9.77747154,
+              9.81686401,
+              9.83401585,
+              9.85052776,
+              9.92579174,
+              9.88316822,
+              9.84419155,
+              9.77763176,
+              9.77123165,
+              9.78995228,
+              9.98179245,
+              9.89260769,
+              9.70611191,
+              9.8189764,
+              9.97203159
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209355200,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209368544,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209405760,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209557664,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209437120,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209252480,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209591200,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209567904,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209282368,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209811008,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209664544,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209214816,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209497472,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209426208,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209210944,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209346432,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209018112,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209315488,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209651744,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209187136,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209297696,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209475136,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209253088,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209257792,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209780480,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209296416,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209463776,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209653920,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209090624,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 209694048,
+                "critical_ns": 80000
+              }
+            ],
+            "access_accounting": {
+              "status": "COMPLETE",
+              "epoch": 1,
+              "module_count": 1,
+              "per_module": [
+                {
+                  "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "status": "COMPLETE",
+                  "counters": {
+                    "supported_accesses": 587345920,
+                    "supported_bytes": 2349383680,
+                    "in_range_accesses": 587202560,
+                    "in_range_intersection_bytes": 2348810240,
+                    "native_out_of_range_accesses": 143360,
+                    "native_out_of_range_bytes": 573440,
+                    "modeled_admitted_accesses": 587202560,
+                    "modeled_admitted_bytes": 2348810240,
+                    "service_completed_accesses": 587202560,
+                    "service_completed_bytes": 2348810240,
+                    "failed_after_issue_accesses": 0,
+                    "failed_after_issue_bytes": 0,
+                    "unsupported_preissue_accesses": 0,
+                    "unsupported_preissue_bytes": 0,
+                    "failed_preissue_accesses": 0,
+                    "failed_preissue_bytes": 0,
+                    "translation_failed_accesses": 0,
+                    "translation_failed_bytes": 0,
+                    "service_requests": 18350080,
+                    "unclassified_accesses": 0,
+                    "unclassified_bytes": 0,
+                    "counter_overflow": 0
+                  }
+                }
+              ],
+              "aggregate": {
+                "supported_accesses": 587345920,
+                "supported_bytes": 2349383680,
+                "in_range_accesses": 587202560,
+                "in_range_intersection_bytes": 2348810240,
+                "native_out_of_range_accesses": 143360,
+                "native_out_of_range_bytes": 573440,
+                "modeled_admitted_accesses": 587202560,
+                "modeled_admitted_bytes": 2348810240,
+                "service_completed_accesses": 587202560,
+                "service_completed_bytes": 2348810240,
+                "failed_after_issue_accesses": 0,
+                "failed_after_issue_bytes": 0,
+                "unsupported_preissue_accesses": 0,
+                "unsupported_preissue_bytes": 0,
+                "failed_preissue_accesses": 0,
+                "failed_preissue_bytes": 0,
+                "translation_failed_accesses": 0,
+                "translation_failed_bytes": 0,
+                "service_requests": 18350080,
+                "unclassified_accesses": 0,
+                "unclassified_bytes": 0,
+                "counter_overflow": 0
+              },
+              "synchronization": {
+                "before_snapshot": true,
+                "after_disable": true
+              },
+              "disable_complete": true
+            }
+          },
+          {
+            "name": "K3",
+            "layout": 0,
+            "registered": false,
+            "accounting": true,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              4.39007998,
+              4.42191982,
+              4.42182398,
+              4.46934414,
+              4.41324806,
+              4.42406416,
+              4.41296005,
+              4.42684793,
+              4.4083519,
+              10.1544962,
+              4.44684792,
+              4.4425602,
+              4.3952961,
+              4.4634881,
+              4.41465616,
+              4.40783978,
+              4.39545584,
+              4.42908812,
+              4.41174412,
+              4.44918394,
+              4.39801598,
+              4.44169617,
+              4.42204809,
+              4.4209919,
+              4.39526415,
+              4.41926384,
+              4.42995214,
+              4.41641617,
+              4.40220785,
+              4.430336
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              }
+            ],
+            "access_accounting": {
+              "status": "COMPLETE",
+              "epoch": 2,
+              "module_count": 1,
+              "per_module": [
+                {
+                  "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "status": "COMPLETE",
+                  "counters": {
+                    "supported_accesses": 587345920,
+                    "supported_bytes": 2349383680,
+                    "in_range_accesses": 0,
+                    "in_range_intersection_bytes": 0,
+                    "native_out_of_range_accesses": 587345920,
+                    "native_out_of_range_bytes": 2349383680,
+                    "modeled_admitted_accesses": 0,
+                    "modeled_admitted_bytes": 0,
+                    "service_completed_accesses": 0,
+                    "service_completed_bytes": 0,
+                    "failed_after_issue_accesses": 0,
+                    "failed_after_issue_bytes": 0,
+                    "unsupported_preissue_accesses": 0,
+                    "unsupported_preissue_bytes": 0,
+                    "failed_preissue_accesses": 0,
+                    "failed_preissue_bytes": 0,
+                    "translation_failed_accesses": 0,
+                    "translation_failed_bytes": 0,
+                    "service_requests": 0,
+                    "unclassified_accesses": 0,
+                    "unclassified_bytes": 0,
+                    "counter_overflow": 0
+                  }
+                }
+              ],
+              "aggregate": {
+                "supported_accesses": 587345920,
+                "supported_bytes": 2349383680,
+                "in_range_accesses": 0,
+                "in_range_intersection_bytes": 0,
+                "native_out_of_range_accesses": 587345920,
+                "native_out_of_range_bytes": 2349383680,
+                "modeled_admitted_accesses": 0,
+                "modeled_admitted_bytes": 0,
+                "service_completed_accesses": 0,
+                "service_completed_bytes": 0,
+                "failed_after_issue_accesses": 0,
+                "failed_after_issue_bytes": 0,
+                "unsupported_preissue_accesses": 0,
+                "unsupported_preissue_bytes": 0,
+                "failed_preissue_accesses": 0,
+                "failed_preissue_bytes": 0,
+                "translation_failed_accesses": 0,
+                "translation_failed_bytes": 0,
+                "service_requests": 0,
+                "unclassified_accesses": 0,
+                "unclassified_bytes": 0,
+                "counter_overflow": 0
+              },
+              "synchronization": {
+                "before_snapshot": true,
+                "after_disable": true
+              },
+              "disable_complete": true
+            }
+          },
+          {
+            "name": "K2",
+            "layout": 1,
+            "registered": true,
+            "accounting": true,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              16.1550407,
+              16.0072632,
+              16.0954876,
+              16.0701752,
+              16.0371513,
+              16.1168327,
+              15.9448318,
+              14.8792639,
+              14.8017921,
+              15.0055676,
+              14.9910078,
+              15.0237122,
+              14.9006081,
+              15.0197124,
+              15.021472,
+              15.1147203,
+              15.2186556,
+              14.9123201,
+              15.1249599,
+              14.9208956,
+              15.0603838,
+              15.0038719,
+              14.9563522,
+              14.999712,
+              14.9749117,
+              15.0615683,
+              14.9890881,
+              15.1291838,
+              14.9642239,
+              15.0650558
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 56032,
+                "charged_ns": 842253924,
+                "realized_ns": 38328416,
+                "critical_ns": 50205
+              },
+              {
+                "events": 54944,
+                "charged_ns": 811471338,
+                "realized_ns": 40162400,
+                "critical_ns": 46473
+              },
+              {
+                "events": 55123,
+                "charged_ns": 839255272,
+                "realized_ns": 50763776,
+                "critical_ns": 47531
+              },
+              {
+                "events": 55552,
+                "charged_ns": 838976670,
+                "realized_ns": 36992864,
+                "critical_ns": 45626
+              },
+              {
+                "events": 55307,
+                "charged_ns": 806704202,
+                "realized_ns": 50204480,
+                "critical_ns": 48829
+              },
+              {
+                "events": 53595,
+                "charged_ns": 854733298,
+                "realized_ns": 49292960,
+                "critical_ns": 44803
+              },
+              {
+                "events": 55200,
+                "charged_ns": 854743790,
+                "realized_ns": 43338880,
+                "critical_ns": 42681
+              },
+              {
+                "events": 54864,
+                "charged_ns": 846194315,
+                "realized_ns": 49115008,
+                "critical_ns": 41789
+              },
+              {
+                "events": 55584,
+                "charged_ns": 865785966,
+                "realized_ns": 46838176,
+                "critical_ns": 35712
+              },
+              {
+                "events": 53157,
+                "charged_ns": 862944893,
+                "realized_ns": 43999072,
+                "critical_ns": 38432
+              },
+              {
+                "events": 56320,
+                "charged_ns": 853009380,
+                "realized_ns": 48443936,
+                "critical_ns": 45923
+              },
+              {
+                "events": 56235,
+                "charged_ns": 896327069,
+                "realized_ns": 53882112,
+                "critical_ns": 45824
+              },
+              {
+                "events": 56320,
+                "charged_ns": 892576692,
+                "realized_ns": 55080864,
+                "critical_ns": 36713
+              },
+              {
+                "events": 56320,
+                "charged_ns": 878087759,
+                "realized_ns": 44523232,
+                "critical_ns": 47715
+              },
+              {
+                "events": 55936,
+                "charged_ns": 852741198,
+                "realized_ns": 54503040,
+                "critical_ns": 44986
+              },
+              {
+                "events": 56032,
+                "charged_ns": 892932739,
+                "realized_ns": 37950400,
+                "critical_ns": 71955
+              },
+              {
+                "events": 56224,
+                "charged_ns": 899932590,
+                "realized_ns": 58441344,
+                "critical_ns": 45088
+              },
+              {
+                "events": 56320,
+                "charged_ns": 848294431,
+                "realized_ns": 46404512,
+                "critical_ns": 44079
+              },
+              {
+                "events": 55040,
+                "charged_ns": 858013199,
+                "realized_ns": 48732480,
+                "critical_ns": 52286
+              },
+              {
+                "events": 56320,
+                "charged_ns": 876074051,
+                "realized_ns": 48919808,
+                "critical_ns": 58275
+              },
+              {
+                "events": 56320,
+                "charged_ns": 947841468,
+                "realized_ns": 41334688,
+                "critical_ns": 37949
+              },
+              {
+                "events": 56128,
+                "charged_ns": 870247847,
+                "realized_ns": 45460704,
+                "critical_ns": 40393
+              },
+              {
+                "events": 55147,
+                "charged_ns": 841326980,
+                "realized_ns": 52039360,
+                "critical_ns": 46808
+              },
+              {
+                "events": 56225,
+                "charged_ns": 881024468,
+                "realized_ns": 47043264,
+                "critical_ns": 37059
+              },
+              {
+                "events": 54260,
+                "charged_ns": 815155172,
+                "realized_ns": 45180192,
+                "critical_ns": 35855
+              },
+              {
+                "events": 55936,
+                "charged_ns": 909880379,
+                "realized_ns": 49733440,
+                "critical_ns": 39680
+              },
+              {
+                "events": 56160,
+                "charged_ns": 902836081,
+                "realized_ns": 41986432,
+                "critical_ns": 37885
+              },
+              {
+                "events": 56320,
+                "charged_ns": 875826351,
+                "realized_ns": 50579648,
+                "critical_ns": 42647
+              },
+              {
+                "events": 56096,
+                "charged_ns": 867592508,
+                "realized_ns": 47676096,
+                "critical_ns": 54968
+              },
+              {
+                "events": 53760,
+                "charged_ns": 857828205,
+                "realized_ns": 48571744,
+                "critical_ns": 54781
+              }
+            ],
+            "access_accounting": {
+              "status": "COMPLETE",
+              "epoch": 1,
+              "module_count": 1,
+              "per_module": [
+                {
+                  "identity": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "status": "COMPLETE",
+                  "counters": {
+                    "supported_accesses": 587345920,
+                    "supported_bytes": 2349383680,
+                    "in_range_accesses": 587202560,
+                    "in_range_intersection_bytes": 2348810240,
+                    "native_out_of_range_accesses": 143360,
+                    "native_out_of_range_bytes": 573440,
+                    "modeled_admitted_accesses": 587202560,
+                    "modeled_admitted_bytes": 2348810240,
+                    "service_completed_accesses": 587202560,
+                    "service_completed_bytes": 2348810240,
+                    "failed_after_issue_accesses": 0,
+                    "failed_after_issue_bytes": 0,
+                    "unsupported_preissue_accesses": 0,
+                    "unsupported_preissue_bytes": 0,
+                    "failed_preissue_accesses": 0,
+                    "failed_preissue_bytes": 0,
+                    "translation_failed_accesses": 0,
+                    "translation_failed_bytes": 0,
+                    "service_requests": 587202560,
+                    "unclassified_accesses": 0,
+                    "unclassified_bytes": 0,
+                    "counter_overflow": 0
+                  }
+                }
+              ],
+              "aggregate": {
+                "supported_accesses": 587345920,
+                "supported_bytes": 2349383680,
+                "in_range_accesses": 587202560,
+                "in_range_intersection_bytes": 2348810240,
+                "native_out_of_range_accesses": 143360,
+                "native_out_of_range_bytes": 573440,
+                "modeled_admitted_accesses": 587202560,
+                "modeled_admitted_bytes": 2348810240,
+                "service_completed_accesses": 587202560,
+                "service_completed_bytes": 2348810240,
+                "failed_after_issue_accesses": 0,
+                "failed_after_issue_bytes": 0,
+                "unsupported_preissue_accesses": 0,
+                "unsupported_preissue_bytes": 0,
+                "failed_preissue_accesses": 0,
+                "failed_preissue_bytes": 0,
+                "translation_failed_accesses": 0,
+                "translation_failed_bytes": 0,
+                "service_requests": 587202560,
+                "unclassified_accesses": 0,
+                "unclassified_bytes": 0,
+                "counter_overflow": 0
+              },
+              "synchronization": {
+                "before_snapshot": true,
+                "after_disable": true
+              },
+              "disable_complete": true
+            }
+          },
+          {
+            "name": "K4",
+            "layout": 0,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.477023989,
+              0.475039989,
+              0.473856002,
+              0.477407992,
+              0.48070401,
+              0.475232005,
+              0.474368006,
+              0.476415992,
+              0.479712009,
+              0.476031989,
+              0.473760009,
+              0.475264013,
+              0.473439991,
+              0.473343998,
+              0.479104012,
+              0.47615999,
+              0.476224005,
+              0.47516799,
+              0.474943995,
+              0.474687994,
+              0.476352006,
+              0.476543993,
+              0.474016011,
+              0.476960003,
+              0.478655994,
+              0.475071996,
+              0.474559993,
+              0.473856002,
+              0.47331199,
+              0.47587201
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224939008,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224530912,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224964416,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224827456,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224925760,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224716128,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224946528,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224723168,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224891264,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224747072,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224964512,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224850976,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224830240,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224846688,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224954688,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224824352,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224899072,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224896448,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 225021120,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224911776,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224867264,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224923552,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224903808,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224953376,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224953472,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 225007904,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224859584,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224996320,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224869024,
+                "critical_ns": 80000
+              },
+              {
+                "events": 16384,
+                "charged_ns": 327680000,
+                "realized_ns": 224962784,
+                "critical_ns": 80000
+              }
+            ],
+            "access_accounting": null
+          },
+          {
+            "name": "K6",
+            "layout": 0,
+            "registered": false,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.140543997,
+              0.143232003,
+              0.142527997,
+              0.141248003,
+              0.141056001,
+              0.143808007,
+              0.145695999,
+              0.142655998,
+              0.141120002,
+              0.145183995,
+              0.144575998,
+              0.142719999,
+              0.140576005,
+              0.143007994,
+              0.144319996,
+              0.140607998,
+              0.140192002,
+              0.143552005,
+              0.14384,
+              0.143968001,
+              0.141791999,
+              0.14384,
+              0.144736007,
+              0.139872,
+              0.140928,
+              0.142591998,
+              0.143680006,
+              0.140640005,
+              0.140000001,
+              0.142240003
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              },
+              {
+                "events": 0,
+                "charged_ns": 0,
+                "realized_ns": 0,
+                "critical_ns": 0
+              }
+            ],
+            "access_accounting": null
+          },
+          {
+            "name": "K5",
+            "layout": 1,
+            "registered": true,
+            "accounting": false,
+            "warmup_launches": 5,
+            "timed_launches": 30,
+            "checksum_mismatches": 0,
+            "kernel_ms": [
+              0.396223992,
+              0.405600011,
+              0.393759996,
+              0.389088005,
+              0.400287986,
+              0.405696005,
+              0.405887991,
+              0.416287988,
+              0.394176006,
+              0.374911994,
+              0.395583987,
+              0.38944,
+              0.386752009,
+              0.396896005,
+              0.390623987,
+              0.38617599,
+              0.395424008,
+              0.380064011,
+              0.394656003,
+              0.384351999,
+              0.365536004,
+              0.391647995,
+              0.401535988,
+              0.380768001,
+              0.400480002,
+              0.390688002,
+              0.396863997,
+              0.392511994,
+              0.402464002,
+              0.384959996
+            ],
+            "stats_before": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 0,
+              "reference_requests": 0,
+              "fast_modeled_ns": 0
+            },
+            "stats_after": {
+              "requests_submitted": 0,
+              "requests_completed": 0,
+              "fast_requests": 573440,
+              "reference_requests": 0,
+              "fast_modeled_ns": 11468800000
+            },
+            "wait_per_launch": [
+              {
+                "events": 81532,
+                "charged_ns": 1135938102,
+                "realized_ns": 12070944,
+                "critical_ns": 105248
+              },
+              {
+                "events": 83379,
+                "charged_ns": 1177972762,
+                "realized_ns": 35833856,
+                "critical_ns": 57828
+              },
+              {
+                "events": 80062,
+                "charged_ns": 1059189422,
+                "realized_ns": 29052704,
+                "critical_ns": 102464
+              },
+              {
+                "events": 85005,
+                "charged_ns": 1131541357,
+                "realized_ns": 22533760,
+                "critical_ns": 83616
+              },
+              {
+                "events": 86435,
+                "charged_ns": 1145207495,
+                "realized_ns": 10427488,
+                "critical_ns": 85376
+              },
+              {
+                "events": 82639,
+                "charged_ns": 1058741238,
+                "realized_ns": 11174432,
+                "critical_ns": 93472
+              },
+              {
+                "events": 84225,
+                "charged_ns": 1118392119,
+                "realized_ns": 23164224,
+                "critical_ns": 109632
+              },
+              {
+                "events": 89338,
+                "charged_ns": 1237153088,
+                "realized_ns": 12855296,
+                "critical_ns": 56307
+              },
+              {
+                "events": 83270,
+                "charged_ns": 1113816274,
+                "realized_ns": 19470688,
+                "critical_ns": 86656
+              },
+              {
+                "events": 81730,
+                "charged_ns": 1074714668,
+                "realized_ns": 28683520,
+                "critical_ns": 78144
+              },
+              {
+                "events": 85340,
+                "charged_ns": 1163328451,
+                "realized_ns": 29255296,
+                "critical_ns": 109472
+              },
+              {
+                "events": 81038,
+                "charged_ns": 1116838781,
+                "realized_ns": 25905792,
+                "critical_ns": 61135
+              },
+              {
+                "events": 81268,
+                "charged_ns": 1090752787,
+                "realized_ns": 16584576,
+                "critical_ns": 120704
+              },
+              {
+                "events": 83870,
+                "charged_ns": 1172164806,
+                "realized_ns": 18929760,
+                "critical_ns": 103200
+              },
+              {
+                "events": 84921,
+                "charged_ns": 1146117286,
+                "realized_ns": 14328320,
+                "critical_ns": 105888
+              },
+              {
+                "events": 81068,
+                "charged_ns": 1155965140,
+                "realized_ns": 23986272,
+                "critical_ns": 134016
+              },
+              {
+                "events": 82627,
+                "charged_ns": 1201675838,
+                "realized_ns": 9538944,
+                "critical_ns": 81920
+              },
+              {
+                "events": 80811,
+                "charged_ns": 1106363564,
+                "realized_ns": 34266368,
+                "critical_ns": 102784
+              },
+              {
+                "events": 85296,
+                "charged_ns": 1143538063,
+                "realized_ns": 29472352,
+                "critical_ns": 71840
+              },
+              {
+                "events": 79707,
+                "charged_ns": 1116359775,
+                "realized_ns": 26343744,
+                "critical_ns": 95200
+              },
+              {
+                "events": 73671,
+                "charged_ns": 1055354321,
+                "realized_ns": 35106176,
+                "critical_ns": 95579
+              },
+              {
+                "events": 78422,
+                "charged_ns": 1050648060,
+                "realized_ns": 41387136,
+                "critical_ns": 95808
+              },
+              {
+                "events": 84809,
+                "charged_ns": 1153550886,
+                "realized_ns": 27860608,
+                "critical_ns": 75808
+              },
+              {
+                "events": 83015,
+                "charged_ns": 1129741100,
+                "realized_ns": 31149632,
+                "critical_ns": 145760
+              },
+              {
+                "events": 89565,
+                "charged_ns": 1179460007,
+                "realized_ns": 7569152,
+                "critical_ns": 69408
+              },
+              {
+                "events": 81076,
+                "charged_ns": 1105943361,
+                "realized_ns": 39090496,
+                "critical_ns": 106304
+              },
+              {
+                "events": 80716,
+                "charged_ns": 1102281214,
+                "realized_ns": 17382816,
+                "critical_ns": 61792
+              },
+              {
+                "events": 82382,
+                "charged_ns": 1092815275,
+                "realized_ns": 18681824,
+                "critical_ns": 89184
+              },
+              {
+                "events": 85714,
+                "charged_ns": 1249934934,
+                "realized_ns": 11092576,
+                "critical_ns": 71637
+              },
+              {
+                "events": 83956,
+                "charged_ns": 1136705586,
+                "realized_ns": 22002400,
+                "critical_ns": 95584
+              }
+            ],
+            "access_accounting": null
+          }
+        ],
+        "command": [
+          "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+          "--",
+          "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+          "--mode",
+          "instrumented",
+          "--output",
+          "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K1-K3/bench.json",
+          "--cases",
+          "K1,K3",
+          "--warmup",
+          "5",
+          "--launches",
+          "30",
+          "--min-launches",
+          "2",
+          "--case-seconds",
+          "300",
+          "--profile",
+          "<scratch>/build/kx/profiles/a3.json",
+          "--report-dir",
+          "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K1-K3/report"
+        ],
+        "gpu_before": {
+          "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+          "compute_apps": "",
+          "time_utc": "2026-12-18T16:14:44.683329+00:00"
+        },
+        "gpu_after": {
+          "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+          "compute_apps": "",
+          "time_utc": "2026-12-18T16:14:50.554070+00:00"
+        },
+        "pass_manifests": [
+          {
+            "cubin_only": false,
+            "instrumented": true,
+            "kernel": "hbf_access_cost_kernel",
+            "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "parameters": [
+              {
+                "index": 0,
+                "kind": "pointer",
+                "offset": 0,
+                "width": 8
+              },
+              {
+                "index": 1,
+                "kind": "scalar",
+                "offset": 8,
+                "width": 4
+              },
+              {
+                "index": 2,
+                "kind": "pointer",
+                "offset": 16,
+                "width": 8
+              }
+            ],
+            "ptx_target": "sm_120",
+            "rewritten_instructions": 33,
+            "unsupported_instructions": 0,
+            "unsupported_opcodes": [],
+            "unsupported_parameters": []
+          }
+        ],
+        "commands": [
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K1-K3/bench.json",
+            "--cases",
+            "K1,K3",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K1-K3/report"
+          ],
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K2/bench.json",
+            "--cases",
+            "K2",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K2/report"
+          ],
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K4-K6/bench.json",
+            "--cases",
+            "K4,K6",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K4-K6/report"
+          ],
+          [
+            "<scratch>/wt-kx/scripts/run_with_bpftime.sh",
+            "--",
+            "<scratch>/build/kx/fast/benchmarks/cuda/access_cost_bench",
+            "--mode",
+            "instrumented",
+            "--output",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K5/bench.json",
+            "--cases",
+            "K5",
+            "--warmup",
+            "5",
+            "--launches",
+            "30",
+            "--min-launches",
+            "2",
+            "--case-seconds",
+            "300",
+            "--profile",
+            "<scratch>/build/kx/profiles/a3.json",
+            "--report-dir",
+            "<scratch>/build/kx/micro/r2-fast-pf2-a3-artifacts/nominal/K5/report"
+          ]
+        ],
+        "gpu_before_per_process": [
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:44.683329+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:50.593744+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:56.454765+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:15:01.761005+00:00"
+          }
+        ],
+        "gpu_after_per_process": [
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:50.554070+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 44",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:14:56.413365+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 1 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:15:01.723951+00:00"
+          },
+          {
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, <gpu-uuid>, 595.112.07, 0 MiB, 97887 MiB, 0 %, 45",
+            "compute_apps": "",
+            "time_utc": "2026-12-18T16:15:07.183147+00:00"
+          }
+        ],
+        "pass_manifests_per_process": [
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ],
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ],
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ],
+          [
+            {
+              "cubin_only": false,
+              "instrumented": true,
+              "kernel": "hbf_access_cost_kernel",
+              "module_id": "ptx:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "parameters": [
+                {
+                  "index": 0,
+                  "kind": "pointer",
+                  "offset": 0,
+                  "width": 8
+                },
+                {
+                  "index": 1,
+                  "kind": "scalar",
+                  "offset": 8,
+                  "width": 4
+                },
+                {
+                  "index": 2,
+                  "kind": "pointer",
+                  "offset": 16,
+                  "width": 8
+                }
+              ],
+              "ptx_target": "sm_120",
+              "rewritten_instructions": 33,
+              "unsupported_instructions": 0,
+              "unsupported_opcodes": [],
+              "unsupported_parameters": []
+            }
+          ]
+        ],
+        "wait_mode_environment": {
+          "HBFSIM_HBF_WAIT_MODE": "nominal"
+        }
+      }
+    },
+    "summary": {
+      "lane_accesses_per_launch": 16777216,
+      "modes": {
+        "zero_injected": {
+          "cases": {
+            "K1": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 9.835039615,
+              "p10_ms": 9.73238373,
+              "p90_ms": 9.90783978,
+              "native_median_ms": 0.01665599925,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0172799993,
+              "slowdown": 590.4803108705711,
+              "ns_per_lane_access": 0.5852212676852941,
+              "ns_per_warp_call": 18.727080565929413,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": 0.03125,
+              "accounting_per_launch": {
+                "supported_accesses": 16781312.0,
+                "supported_bytes": 67125248.0,
+                "in_range_accesses": 16777216.0,
+                "in_range_intersection_bytes": 67108864.0,
+                "native_out_of_range_accesses": 4096.0,
+                "native_out_of_range_bytes": 16384.0,
+                "modeled_admitted_accesses": 16777216.0,
+                "modeled_admitted_bytes": 67108864.0,
+                "service_completed_accesses": 16777216.0,
+                "service_completed_bytes": 67108864.0,
+                "failed_after_issue_accesses": 0.0,
+                "failed_after_issue_bytes": 0.0,
+                "unsupported_preissue_accesses": 0.0,
+                "unsupported_preissue_bytes": 0.0,
+                "failed_preissue_accesses": 0.0,
+                "failed_preissue_bytes": 0.0,
+                "translation_failed_accesses": 0.0,
+                "translation_failed_bytes": 0.0,
+                "service_requests": 524288.0,
+                "unclassified_accesses": 0.0,
+                "unclassified_bytes": 0.0,
+                "counter_overflow": 0.0
+              },
+              "critical_wait_ms_per_launch": 0.082656,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K3": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 4.414960145,
+              "p10_ms": 4.40195179,
+              "p90_ms": 4.44598389,
+              "native_median_ms": 0.0163519997,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0172479991,
+              "slowdown": 269.99512145294375,
+              "ns_per_lane_access": 0.2621774760067463,
+              "ns_per_warp_call": 8.389679232215881,
+              "fast_requests_per_launch": 0.0,
+              "fast_requests_per_lane_access": 0.0,
+              "fast_modeled_ns_per_launch": 0.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": {
+                "supported_accesses": 16781312.0,
+                "supported_bytes": 67125248.0,
+                "in_range_accesses": 0.0,
+                "in_range_intersection_bytes": 0.0,
+                "native_out_of_range_accesses": 16781312.0,
+                "native_out_of_range_bytes": 67125248.0,
+                "modeled_admitted_accesses": 0.0,
+                "modeled_admitted_bytes": 0.0,
+                "service_completed_accesses": 0.0,
+                "service_completed_bytes": 0.0,
+                "failed_after_issue_accesses": 0.0,
+                "failed_after_issue_bytes": 0.0,
+                "unsupported_preissue_accesses": 0.0,
+                "unsupported_preissue_bytes": 0.0,
+                "failed_preissue_accesses": 0.0,
+                "failed_preissue_bytes": 0.0,
+                "translation_failed_accesses": 0.0,
+                "translation_failed_bytes": 0.0,
+                "service_requests": 0.0,
+                "unclassified_accesses": 0.0,
+                "unclassified_bytes": 0.0,
+                "counter_overflow": 0.0
+              },
+              "critical_wait_ms_per_launch": 0.0,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K2": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 15.00515175,
+              "p10_ms": 14.9050884,
+              "p90_ms": 15.0692158,
+              "native_median_ms": 0.0469760001,
+              "native_p10_ms": 0.0450240001,
+              "native_p90_ms": 0.0476800017,
+              "slowdown": 319.42165612350635,
+              "ns_per_lane_access": 0.8915767520606517,
+              "ns_per_warp_call": 28.530456065940854,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": 1.0,
+              "accounting_per_launch": {
+                "supported_accesses": 16781312.0,
+                "supported_bytes": 67125248.0,
+                "in_range_accesses": 16777216.0,
+                "in_range_intersection_bytes": 67108864.0,
+                "native_out_of_range_accesses": 4096.0,
+                "native_out_of_range_bytes": 16384.0,
+                "modeled_admitted_accesses": 16777216.0,
+                "modeled_admitted_bytes": 67108864.0,
+                "service_completed_accesses": 16777216.0,
+                "service_completed_bytes": 67108864.0,
+                "failed_after_issue_accesses": 0.0,
+                "failed_after_issue_bytes": 0.0,
+                "unsupported_preissue_accesses": 0.0,
+                "unsupported_preissue_bytes": 0.0,
+                "failed_preissue_accesses": 0.0,
+                "failed_preissue_bytes": 0.0,
+                "translation_failed_accesses": 0.0,
+                "translation_failed_bytes": 0.0,
+                "service_requests": 16777216.0,
+                "unclassified_accesses": 0.0,
+                "unclassified_bytes": 0.0,
+                "counter_overflow": 0.0
+              },
+              "critical_wait_ms_per_launch": 0.042061,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K4": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 0.306704,
+              "p10_ms": 0.305119991,
+              "p90_ms": 0.310176015,
+              "native_median_ms": 0.0164959999,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0173439998,
+              "slowdown": 18.5926286287138,
+              "ns_per_lane_access": 0.017297744756937024,
+              "ns_per_warp_call": 0.5535278322219848,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": null,
+              "critical_wait_ms_per_launch": 0.08,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K6": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 0.13976000249999998,
+              "p10_ms": 0.137600005,
+              "p90_ms": 0.142783999,
+              "native_median_ms": 0.0153280003,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0173119996,
+              "slowdown": 9.117954055624592,
+              "ns_per_lane_access": 0.007416725289821623,
+              "ns_per_warp_call": 0.23733520927429194,
+              "fast_requests_per_launch": 0.0,
+              "fast_requests_per_lane_access": 0.0,
+              "fast_modeled_ns_per_launch": 0.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": null,
+              "critical_wait_ms_per_launch": 0.0,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K5": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 0.357248008,
+              "p10_ms": 0.346464008,
+              "p90_ms": 0.370815992,
+              "native_median_ms": 0.0463360008,
+              "native_p10_ms": 0.0450240001,
+              "native_p90_ms": 0.0478719994,
+              "slowdown": 7.709944790919462,
+              "ns_per_lane_access": 0.018531799745559692,
+              "ns_per_warp_call": 0.5930175918579101,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": null,
+              "critical_wait_ms_per_launch": 0.07432,
+              "realized_wait_ms_per_launch": 0.0
+            }
+          }
+        },
+        "nominal": {
+          "cases": {
+            "K1": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 9.851039885,
+              "p10_ms": 9.75724792,
+              "p90_ms": 9.96912003,
+              "native_median_ms": 0.01665599925,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0172799993,
+              "slowdown": 591.4409419176696,
+              "ns_per_lane_access": 0.5861749580949545,
+              "ns_per_warp_call": 18.757598659038543,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": 0.03125,
+              "accounting_per_launch": {
+                "supported_accesses": 16781312.0,
+                "supported_bytes": 67125248.0,
+                "in_range_accesses": 16777216.0,
+                "in_range_intersection_bytes": 67108864.0,
+                "native_out_of_range_accesses": 4096.0,
+                "native_out_of_range_bytes": 16384.0,
+                "modeled_admitted_accesses": 16777216.0,
+                "modeled_admitted_bytes": 67108864.0,
+                "service_completed_accesses": 16777216.0,
+                "service_completed_bytes": 67108864.0,
+                "failed_after_issue_accesses": 0.0,
+                "failed_after_issue_bytes": 0.0,
+                "unsupported_preissue_accesses": 0.0,
+                "unsupported_preissue_bytes": 0.0,
+                "failed_preissue_accesses": 0.0,
+                "failed_preissue_bytes": 0.0,
+                "translation_failed_accesses": 0.0,
+                "translation_failed_bytes": 0.0,
+                "service_requests": 524288.0,
+                "unclassified_accesses": 0.0,
+                "unclassified_bytes": 0.0,
+                "counter_overflow": 0.0
+              },
+              "critical_wait_ms_per_launch": 0.08,
+              "realized_wait_ms_per_launch": 209.387152
+            },
+            "K3": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 4.42140794,
+              "p10_ms": 4.3952961,
+              "p90_ms": 4.44918394,
+              "native_median_ms": 0.0163519997,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0172479991,
+              "slowdown": 270.38943377671416,
+              "ns_per_lane_access": 0.2625617945373058,
+              "ns_per_warp_call": 8.401977425193786,
+              "fast_requests_per_launch": 0.0,
+              "fast_requests_per_lane_access": 0.0,
+              "fast_modeled_ns_per_launch": 0.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": {
+                "supported_accesses": 16781312.0,
+                "supported_bytes": 67125248.0,
+                "in_range_accesses": 0.0,
+                "in_range_intersection_bytes": 0.0,
+                "native_out_of_range_accesses": 16781312.0,
+                "native_out_of_range_bytes": 67125248.0,
+                "modeled_admitted_accesses": 0.0,
+                "modeled_admitted_bytes": 0.0,
+                "service_completed_accesses": 0.0,
+                "service_completed_bytes": 0.0,
+                "failed_after_issue_accesses": 0.0,
+                "failed_after_issue_bytes": 0.0,
+                "unsupported_preissue_accesses": 0.0,
+                "unsupported_preissue_bytes": 0.0,
+                "failed_preissue_accesses": 0.0,
+                "failed_preissue_bytes": 0.0,
+                "translation_failed_accesses": 0.0,
+                "translation_failed_bytes": 0.0,
+                "service_requests": 0.0,
+                "unclassified_accesses": 0.0,
+                "unclassified_bytes": 0.0,
+                "counter_overflow": 0.0
+              },
+              "critical_wait_ms_per_launch": 0.0,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K2": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 15.0225921,
+              "p10_ms": 14.9006081,
+              "p90_ms": 16.0701752,
+              "native_median_ms": 0.0469760001,
+              "native_p10_ms": 0.0450240001,
+              "native_p90_ms": 0.0476800017,
+              "slowdown": 319.7929169793237,
+              "ns_per_lane_access": 0.8926162779271603,
+              "ns_per_warp_call": 28.563720893669128,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": 1.0,
+              "accounting_per_launch": {
+                "supported_accesses": 16781312.0,
+                "supported_bytes": 67125248.0,
+                "in_range_accesses": 16777216.0,
+                "in_range_intersection_bytes": 67108864.0,
+                "native_out_of_range_accesses": 4096.0,
+                "native_out_of_range_bytes": 16384.0,
+                "modeled_admitted_accesses": 16777216.0,
+                "modeled_admitted_bytes": 67108864.0,
+                "service_completed_accesses": 16777216.0,
+                "service_completed_bytes": 67108864.0,
+                "failed_after_issue_accesses": 0.0,
+                "failed_after_issue_bytes": 0.0,
+                "unsupported_preissue_accesses": 0.0,
+                "unsupported_preissue_bytes": 0.0,
+                "failed_preissue_accesses": 0.0,
+                "failed_preissue_bytes": 0.0,
+                "translation_failed_accesses": 0.0,
+                "translation_failed_bytes": 0.0,
+                "service_requests": 16777216.0,
+                "unclassified_accesses": 0.0,
+                "unclassified_bytes": 0.0,
+                "counter_overflow": 0.0
+              },
+              "critical_wait_ms_per_launch": 0.045037,
+              "realized_wait_ms_per_launch": 48.060016
+            },
+            "K4": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 0.47524800899999997,
+              "p10_ms": 0.473439991,
+              "p90_ms": 0.478655994,
+              "native_median_ms": 0.0164959999,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0173439998,
+              "slowdown": 28.809894027703045,
+              "ns_per_lane_access": 0.027343750542402265,
+              "ns_per_warp_call": 0.8750000173568725,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": null,
+              "critical_wait_ms_per_launch": 0.08,
+              "realized_wait_ms_per_launch": 224.90144
+            },
+            "K6": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 0.142623998,
+              "p10_ms": 0.140192002,
+              "p90_ms": 0.144575998,
+              "native_median_ms": 0.0153280003,
+              "native_p10_ms": 0.0153280003,
+              "native_p90_ms": 0.0173119996,
+              "slowdown": 9.304801357552165,
+              "ns_per_lane_access": 0.007587432724237442,
+              "ns_per_warp_call": 0.24279784717559813,
+              "fast_requests_per_launch": 0.0,
+              "fast_requests_per_lane_access": 0.0,
+              "fast_modeled_ns_per_launch": 0.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": null,
+              "critical_wait_ms_per_launch": 0.0,
+              "realized_wait_ms_per_launch": 0.0
+            },
+            "K5": {
+              "launches": 35,
+              "timed_launches": 30,
+              "median_ms": 0.393968001,
+              "p10_ms": 0.380064011,
+              "p90_ms": 0.405600011,
+              "native_median_ms": 0.0463360008,
+              "native_p10_ms": 0.0450240001,
+              "native_p90_ms": 0.0478719994,
+              "slowdown": 8.502417001857442,
+              "ns_per_lane_access": 0.020720481884479523,
+              "ns_per_warp_call": 0.6630554203033447,
+              "fast_requests_per_launch": 16384.0,
+              "fast_requests_per_lane_access": 0.0009765625,
+              "fast_modeled_ns_per_launch": 327680000.0,
+              "service_requests_per_in_range_access": null,
+              "accounting_per_launch": null,
+              "critical_wait_ms_per_launch": 0.094336,
+              "realized_wait_ms_per_launch": 22.848992
+            }
+          }
+        }
+      },
+      "wait_delivery": {
+        "K1": {
+          "nominal_added_ms": 0.016000270000001038,
+          "nominal_critical_wait_ms": 0.08,
+          "added_over_critical": 0.20000337500001297
+        },
+        "K3": {
+          "nominal_added_ms": 0.006447794999999701,
+          "nominal_critical_wait_ms": 0.0,
+          "added_over_critical": null
+        },
+        "K2": {
+          "nominal_added_ms": 0.017440350000001104,
+          "nominal_critical_wait_ms": 0.045037,
+          "added_over_critical": 0.38724493194486986
+        },
+        "K4": {
+          "nominal_added_ms": 0.168544009,
+          "nominal_critical_wait_ms": 0.08,
+          "added_over_critical": 2.1068001124999998
+        },
+        "K6": {
+          "nominal_added_ms": 0.0028639955000000217,
+          "nominal_critical_wait_ms": 0.0,
+          "added_over_critical": null
+        },
+        "K5": {
+          "nominal_added_ms": 0.036719993000000006,
+          "nominal_critical_wait_ms": 0.094336,
+          "added_over_critical": 0.38924687287991866
+        }
+      }
+    },
+    "m1_violations": []
+  },
+  "note": "HBFSIM_FAST_PREFILTER=2 with the loop-free tail, pkg/h0 merged"
+}

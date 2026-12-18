@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "evidence": "UNCALIBRATED_ENGINEERING_DEFAULT",
+  "note": "Default lumped RC network for the daemon thermal hook. Every number here is an assumption chosen to exercise the interface, not a measured or vendor value.",
+  "mode": "shadow",
+  "thermal_model_text": "HBFSIM_EQ3_THERMAL_MODEL 1\ncoupling on\n# node id physical logical group die C[J/K] T0[K] P_static[W] G_boundary[W/K] T_boundary[K]\nnode hbf_stack hbf capacity_memory hbf0 -1 0.5 318.15 0 0 318.15\nnode heat_sink cooling cooling sink0 -1 20.0 318.15 0 2.0 318.15\nedge hbf_stack heat_sink 1.0\n",
+  "power_w": {
+    "read": {
+      "hbf_stack": 0.06
+    },
+    "program": {
+      "hbf_stack": 0.25
+    }
+  },
+  "derating": {
+    "components": [
+      "hbf_stack"
+    ],
+    "light_k": 358.15,
+    "severe_k": 368.15,
+    "shutdown_k": 378.15,
+    "min_arrival_gap_ns": [
+      0,
+      20000,
+      100000,
+      1000000
+    ]
+  }
+}

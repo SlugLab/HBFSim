@@ -1,0 +1,127 @@
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+index f2000e8..e358573 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -27,6 +27,8 @@
+ #include <cuda.h>
+ #include <cuda_runtime.h>
+ #include <dlfcn.h>
++#include <link.h>
++#include <unordered_map>
+ #include <filesystem>
+ #include <iterator>
+ #include <map>
+@@ -2262,42 +2264,81 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
+ {
+ 	if (addr == nullptr)
+ 		return std::nullopt;
+-	const auto normalize_cuda_stub = [](std::string s) -> std::string {
+-		// cudaLaunchKernel receives a host-side stub function pointer,
+-		// whose exported symbol is often `__device_stub__Z...`. Our
+-		// patch map keys are device entry names like `_Z...`.
+-		constexpr const char *kStubPrefix = "__device_stub__";
+-		if (s.rfind(kStubPrefix, 0) == 0) {
+-			s.erase(0, strlen(kStubPrefix));
+-			if (!s.empty() && s[0] != '_')
+-				s.insert(s.begin(), '_');
+-		}
+-		return s;
+-	};
++	const auto resolve = [&]() -> std::optional<std::string> {
++		const auto normalize_cuda_stub = [](std::string s) -> std::string {
++			// cudaLaunchKernel receives a host-side stub function pointer,
++			// whose exported symbol is often `__device_stub__Z...`. Our
++			// patch map keys are device entry names like `_Z...`.
++			constexpr const char *kStubPrefix = "__device_stub__";
++			if (s.rfind(kStubPrefix, 0) == 0) {
++				s.erase(0, strlen(kStubPrefix));
++				if (!s.empty() && s[0] != '_')
++					s.insert(s.begin(), '_');
++			}
++			return s;
++		};
+ 
+-	Dl_info info{};
+-	if (dladdr(addr, &info) != 0 && info.dli_sname != nullptr &&
+-	    info.dli_sname[0] != '\0') {
+-		return normalize_cuda_stub(std::string(info.dli_sname));
+-	}
++		Dl_info info{};
++		if (dladdr(addr, &info) != 0 && info.dli_sname != nullptr &&
++		    info.dli_sname[0] != '\0') {
++			return normalize_cuda_stub(std::string(info.dli_sname));
++		}
+ 
+-	build_host_symbol_cache_once();
+-	std::lock_guard<std::mutex> guard(host_symbol_cache_mutex);
+-	if (host_symbol_ranges.empty())
+-		return std::nullopt;
++		build_host_symbol_cache_once();
++		std::lock_guard<std::mutex> guard(host_symbol_cache_mutex);
++		if (host_symbol_ranges.empty())
++			return std::nullopt;
+ 
+-	const std::uintptr_t needle = (std::uintptr_t)addr;
+-	auto it = std::upper_bound(
+-		host_symbol_ranges.begin(), host_symbol_ranges.end(), needle,
+-		[](std::uintptr_t v, const auto &p) { return v < p.start; });
+-	if (it == host_symbol_ranges.begin())
+-		return std::nullopt;
+-	--it;
+-	if (it->end > it->start) {
+-		if (needle >= it->end)
++		const std::uintptr_t needle = (std::uintptr_t)addr;
++		auto it = std::upper_bound(
++			host_symbol_ranges.begin(), host_symbol_ranges.end(), needle,
++			[](std::uintptr_t v, const auto &p) { return v < p.start; });
++		if (it == host_symbol_ranges.begin())
+ 			return std::nullopt;
+-	}
+-	return normalize_cuda_stub(it->name);
++		--it;
++		if (it->end > it->start) {
++			if (needle >= it->end)
++				return std::nullopt;
++		}
++		return normalize_cuda_stub(it->name);
++	};
++#if defined(__GLIBC__) &&                                                     \
++	(__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
++	// Every launch of a kernel the agent did not register reaches this
++	// lookup with its host stub, and dladdr searches the whole symbol table
++	// of the stub's shared library (libtorch_cuda.so for most PyTorch
++	// launches) each time.  The answer for one address does not change while
++	// the object that contains it stays loaded, so it is remembered per
++	// address together with that object's link map and load address, and
++	// resolved again when either differs (an object unloaded and another one
++	// loaded at the same place).
++	struct remembered_symbol {
++		const void *link_map = nullptr;
++		void *map_start = nullptr;
++		std::optional<std::string> name;
++	};
++	static std::mutex remembered_mutex;
++	static std::unordered_map<void *, remembered_symbol> remembered;
++	dl_find_object object{};
++	const bool located = _dl_find_object(addr, &object) == 0;
++	if (located) {
++		std::lock_guard<std::mutex> guard(remembered_mutex);
++		auto found = remembered.find(addr);
++		if (found != remembered.end() &&
++		    found->second.link_map == object.dlfo_link_map &&
++		    found->second.map_start == object.dlfo_map_start)
++			return found->second.name;
++	}
++	auto name = resolve();
++	if (located) {
++		std::lock_guard<std::mutex> guard(remembered_mutex);
++		remembered[addr] = { object.dlfo_link_map, object.dlfo_map_start,
++				     name };
++	}
++	return name;
++#else
++	return resolve();
++#endif
+ }
+ 
+ void nv_attach_impl::prefill_patched_kernel_functions_from_loaded_fatbins()

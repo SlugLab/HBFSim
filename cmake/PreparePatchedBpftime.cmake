@@ -1,8 +1,10 @@
+# Applies every PATCH_DIR/*.patch file (subdirectories such as archive/ are not
+# searched) in name order to a clean copy of the pinned bpftime source.
 if(NOT IS_ABSOLUTE "${BPFTIME_SOURCE}" OR
-   NOT IS_ABSOLUTE "${PATCH}" OR
-   NOT IS_ABSOLUTE "${COMPATIBILITY_PATCH}" OR
+   NOT IS_ABSOLUTE "${PATCH_DIR}" OR
    NOT IS_ABSOLUTE "${OUTPUT_SOURCE}")
-    message(FATAL_ERROR "bpftime source, patch, and output must be absolute")
+    message(FATAL_ERROR
+        "bpftime source, patch directory, and output must be absolute")
 endif()
 
 get_filename_component(output_name "${OUTPUT_SOURCE}" NAME)
@@ -46,6 +48,14 @@ if(NOT source_status STREQUAL "")
     message(FATAL_ERROR "pinned bpftime source worktree is dirty")
 endif()
 
+file(GLOB patch_files LIST_DIRECTORIES false "${PATCH_DIR}/*.patch")
+# Same directory for every entry, so sorting the paths sorts by file name
+# (byte order, as LC_ALL=C sort in scripts/build_patched_bpftime.sh).
+list(SORT patch_files COMPARE STRING CASE SENSITIVE ORDER ASCENDING)
+if(NOT patch_files)
+    message(FATAL_ERROR "no bpftime patches in ${PATCH_DIR}")
+endif()
+
 file(REMOVE_RECURSE "${OUTPUT_SOURCE}")
 file(MAKE_DIRECTORY "${OUTPUT_SOURCE}")
 file(
@@ -56,10 +66,7 @@ file(
 )
 
 get_filename_component(output_parent "${OUTPUT_SOURCE}" DIRECTORY)
-foreach(patch_file IN ITEMS "${PATCH}" "${COMPATIBILITY_PATCH}")
-if(NOT EXISTS "${patch_file}")
-    message(FATAL_ERROR "bpftime patch missing: ${patch_file}")
-endif()
+foreach(patch_file IN LISTS patch_files)
 execute_process(
     COMMAND
         "${CMAKE_COMMAND}" -E env
@@ -70,7 +77,8 @@ execute_process(
     ERROR_VARIABLE check_error
 )
 if(NOT check_result EQUAL 0)
-    message(FATAL_ERROR "bpftime patch check failed: ${check_error}")
+    message(FATAL_ERROR
+        "bpftime patch check failed for ${patch_file}: ${check_error}")
 endif()
 
 execute_process(
@@ -83,7 +91,12 @@ execute_process(
     ERROR_VARIABLE apply_error
 )
 if(NOT apply_result EQUAL 0)
-    message(FATAL_ERROR "bpftime patch application failed: ${apply_error}")
+    message(FATAL_ERROR
+        "bpftime patch application failed for ${patch_file}: ${apply_error}")
 endif()
+get_filename_component(patch_name "${patch_file}" NAME)
+message(STATUS "bpftime patch applied: ${patch_name}")
 endforeach()
-message(STATUS "bpftime provenance and compatibility patches applied to clean source copy")
+list(LENGTH patch_files patch_count)
+message(STATUS
+    "bpftime patch series (${patch_count} patches) applied to clean source copy")

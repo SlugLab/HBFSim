@@ -1,0 +1,195 @@
+{
+  "method": "nsys profile --trace=cuda --sample=none --cpuctxsw=none on the q32x8-all cell command; generation window = the last generation_seconds of GPU activity ending at the last kernel; kernel names grouped as fused_moe_kernel (the instrumented Triton MoE kernel) and other kernels",
+  "native": {
+    "generation_seconds_under_nsys": 0.4349207250015752,
+    "generation_window": {
+      "cuda_api_top": {
+        "cuKernelGetFunction": {
+          "calls": 144,
+          "seconds": 9.2318e-05
+        },
+        "cuLaunchKernel": {
+          "calls": 144,
+          "seconds": 0.001056993
+        },
+        "cuLaunchKernelEx": {
+          "calls": 776,
+          "seconds": 0.005636478
+        },
+        "cudaEventSynchronize_v3020": {
+          "calls": 17,
+          "seconds": 0.00013769
+        },
+        "cudaLaunchKernelExC_v11060": {
+          "calls": 384,
+          "seconds": 0.003386791
+        },
+        "cudaLaunchKernel_v7000": {
+          "calls": 5794,
+          "seconds": 0.044890596
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls": 498,
+          "seconds": 0.006236997
+        },
+        "cudaMemsetAsync_v3020": {
+          "calls": 9,
+          "seconds": 7.6952e-05
+        }
+      },
+      "gpu_idle_between_kernels_seconds": 0.370865634,
+      "kernels": {
+        "fused_moe_kernel": {
+          "gpu_seconds": 0.035272681,
+          "launches": 768
+        },
+        "other kernels": {
+          "gpu_seconds": 0.028474856,
+          "launches": 6331
+        }
+      }
+    },
+    "whole_process": {
+      "cuda_api_top": {
+        "cuLaunchKernelEx": {
+          "calls": 1937,
+          "seconds": 0.014186135
+        },
+        "cuLibraryLoadData": {
+          "calls": 10,
+          "seconds": 0.066221619
+        },
+        "cudaHostAlloc_v3020": {
+          "calls": 29,
+          "seconds": 0.008580972
+        },
+        "cudaLaunchKernelExC_v11060": {
+          "calls": 864,
+          "seconds": 0.00764438
+        },
+        "cudaLaunchKernel_v7000": {
+          "calls": 14778,
+          "seconds": 0.475355522
+        },
+        "cudaMalloc_v3020": {
+          "calls": 283,
+          "seconds": 0.033888399
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls": 20412,
+          "seconds": 8.762204354
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls": 19222,
+          "seconds": 0.448182371
+        }
+      },
+      "kernels": {
+        "fused_moe_kernel": {
+          "gpu_seconds": 0.09006438,
+          "launches": 1920
+        },
+        "other kernels": {
+          "gpu_seconds": 0.107668033,
+          "launches": 16525
+        }
+      }
+    }
+  },
+  "nominal": {
+    "generation_seconds_under_nsys": 10.633160813998984,
+    "generation_window": {
+      "cuda_api_top": {
+        "cuFuncGetParamInfo": {
+          "calls": 83522,
+          "seconds": 0.027829794
+        },
+        "cuLaunchKernelEx": {
+          "calls": 776,
+          "seconds": 0.008708106
+        },
+        "cudaEventSynchronize_v3020": {
+          "calls": 16,
+          "seconds": 7.488439853
+        },
+        "cudaGetFuncBySymbol_v11000": {
+          "calls": 5064,
+          "seconds": 0.004505886
+        },
+        "cudaLaunchKernelExC_v11060": {
+          "calls": 384,
+          "seconds": 0.00475508
+        },
+        "cudaLaunchKernel_v7000": {
+          "calls": 5792,
+          "seconds": 0.067167586
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls": 497,
+          "seconds": 7.485881356
+        },
+        "cudaStreamIsCapturing_v10000": {
+          "calls": 4704,
+          "seconds": 0.004642813
+        }
+      },
+      "gpu_idle_between_kernels_seconds": 0.079817824,
+      "kernels": {
+        "fused_moe_kernel": {
+          "gpu_seconds": 10.524174156,
+          "launches": 768
+        },
+        "other kernels": {
+          "gpu_seconds": 0.028853003,
+          "launches": 6331
+        }
+      }
+    },
+    "whole_process": {
+      "cuda_api_top": {
+        "cuFuncGetParamInfo": {
+          "calls": 208859,
+          "seconds": 0.07143347
+        },
+        "cuLaunchKernel": {
+          "calls": 866,
+          "seconds": 0.042506552
+        },
+        "cuLibraryLoadData": {
+          "calls": 10,
+          "seconds": 0.063192037
+        },
+        "cudaEventSynchronize_v3020": {
+          "calls": 33,
+          "seconds": 11.557468792
+        },
+        "cudaGetFuncBySymbol_v11000": {
+          "calls": 13082,
+          "seconds": 5.247820337
+        },
+        "cudaLaunchKernel_v7000": {
+          "calls": 14778,
+          "seconds": 0.359409421
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls": 20412,
+          "seconds": 19.880536507
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls": 19222,
+          "seconds": 0.449436718
+        }
+      },
+      "kernels": {
+        "fused_moe_kernel": {
+          "gpu_seconds": 24.509106831,
+          "launches": 1920
+        },
+        "other kernels": {
+          "gpu_seconds": 0.108381614,
+          "launches": 16525
+        }
+      }
+    }
+  }
+}

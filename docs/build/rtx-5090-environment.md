@@ -83,12 +83,12 @@ There are three build paths. Choose the one matching the component you need:
 
 | Build path | Source changes | How the run checks the build |
 |---|---|---|
-| Ordinary public agent | Pinned bpftime, `0001-exact-module-load-provenance.patch`, then `0002-ptx-target-compatibility-and-diagnostics.patch` | `run_with_bpftime.sh` checks the builder's four-line provenance file |
-| Supported-weights agent | Pinned bpftime, the frozen `0002-supported-weights-from-ec26.patch`, then `0003-supported-weights-ptx-compatibility.patch` | The reproduction script records and verifies the prepared source and build |
+| Ordinary public agent | Pinned bpftime, then every `patches/bpftime/*.patch` in name order (`0002-supported-weights-from-ec26.patch`, `0003-supported-weights-ptx-compatibility.patch`, `0004-native-binding-caches.patch`, `0005-compiled-module-disk-cache.patch`); the former `0001` + `0002-ptx-target` chain is kept unapplied in `patches/bpftime/archive/` | `run_with_bpftime.sh` checks the builder's four-line provenance file (series names and series digest) |
+| Supported-weights agent (frozen reproduction) | Pinned bpftime, the frozen `0002-supported-weights-from-ec26.patch`, then `0003-supported-weights-ptx-compatibility.patch` (no `0004`) | The reproduction script records and verifies the prepared source and build |
 | Optional SASS research agent/provider | Explicit source inputs plus the generated switch-aware copies | A separate research build manifest records the actual sources, successful build commands and selected libraries |
 
-The two files starting with `0002` belong to different build paths. Their names
-do not make them interchangeable. Keep the old experiment evidence unchanged
+The ordinary builder and the frozen reproduction now start from the same two
+patches; the reproduction pins their hashes and does not apply later ones. Keep the old experiment evidence unchanged
 and build the new source separately.
 
 For the ordinary public build, start with the repository's

@@ -37,7 +37,7 @@ HBFSIM_BUILD_DIR=$(canonical_build_dir HBFSIM_BUILD_DIR \
     "${HBFSIM_BUILD_DIR:-$HBFSIM_ROOT/build}")
 HBFSIM_BPFTIME_BUILD_DIR=$(canonical_build_dir HBFSIM_BPFTIME_BUILD_DIR \
     "${HBFSIM_BPFTIME_BUILD_DIR:-$HBFSIM_ROOT/build-bpftime-hbfsim}")
-HBFSIM_CUDA_ROOT=${HBFSIM_CUDA_ROOT:-/usr/local/cuda-12.8}
+HBFSIM_CUDA_ROOT=${HBFSIM_CUDA_ROOT:-/usr/local/cuda-13.0}
 if [[ $HBFSIM_CUDA_ROOT != /* || ! -d $HBFSIM_CUDA_ROOT ]]; then
     echo "run_with_bpftime: HBFSIM_CUDA_ROOT must be an existing absolute directory: $HBFSIM_CUDA_ROOT" >&2
     exit 64
@@ -46,10 +46,31 @@ HBFSIM_CUDA_ROOT=$(cd "$HBFSIM_CUDA_ROOT" && pwd -P)
 
 BPFTIME_AGENT="$HBFSIM_BPFTIME_BUILD_DIR/runtime/agent/libbpftime-agent.so"
 BPFTIME_SERVER="$HBFSIM_BPFTIME_BUILD_DIR/runtime/syscall-server/libbpftime-syscall-server.so"
-if [[ $HBFSIM_ENABLE_SASS_LIFTER == 1 || ${HBFSIM_QKV_RECOVERED_ABI_V1:-0} == 1 || ${HBFSIM_QKV_COMBINED_V1:-0} == 1 ]]; then
+# The archived research configuration (scripts/run_with_sass_research.sh) needs
+# its overlay agent; the public path needs an agent built with
+# patches/bpftime/0006, which reads HBFSIM_ENABLE_SASS_LIFTER and
+# HBFSIM_SASS_DISCOVERY_DIR itself (docs/reference/sass-recovery.md).
+if [[ -n ${HBFSIM_SASS_BUILD_MANIFEST:-} || ${HBFSIM_QKV_RECOVERED_ABI_V1:-0} == 1 || ${HBFSIM_QKV_COMBINED_V1:-0} == 1 ]]; then
     if ! nm -D --defined-only "$BPFTIME_AGENT" 2>/dev/null | grep ' hbfsim_sass_switch_abi_v1$' >/dev/null; then
         echo "HBFSim: recovered configuration needs a switch-aware agent build, including when disabled; an older agent cannot guarantee this setting. See tools/sass_runtime/prepare_overlay.py." >&2
         exit 66
+    fi
+elif [[ $HBFSIM_ENABLE_SASS_LIFTER == 1 || -n ${HBFSIM_SASS_DISCOVERY_DIR:-} ]]; then
+    if [[ -n ${HBFSIM_SASS_DISCOVERY_DIR:-} && $HBFSIM_SASS_DISCOVERY_DIR != /* ]]; then
+        echo "run_with_bpftime: HBFSIM_SASS_DISCOVERY_DIR must be an absolute path: $HBFSIM_SASS_DISCOVERY_DIR" >&2
+        exit 64
+    fi
+    if ! nm -D --defined-only "$BPFTIME_AGENT" 2>/dev/null | grep -E ' hbfsim_sass_recovered_binding_abi_v1(@@?[A-Za-z0-9_.]+)?$' >/dev/null; then
+        echo "HBFSim: this bpftime agent does not read HBFSIM_ENABLE_SASS_LIFTER or HBFSIM_SASS_DISCOVERY_DIR; rebuild it with scripts/build_patched_bpftime.sh." >&2
+        exit 66
+    fi
+    if [[ $HBFSIM_ENABLE_SASS_LIFTER == 1 &&
+          ( ${HBFSIM_SASS_RECOVERED_MANIFEST:-} != /* || ! -r ${HBFSIM_SASS_RECOVERED_MANIFEST:-} ) ]]; then
+        echo "run_with_bpftime: HBFSIM_ENABLE_SASS_LIFTER=1 needs HBFSIM_SASS_RECOVERED_MANIFEST, the absolute path of a readable recovered-variants.json (scripts/sass_workflow.py stage writes it)." >&2
+        exit 64
+    fi
+    if [[ -n ${HBFSIM_SASS_DISCOVERY_DIR:-} ]]; then
+        mkdir -p -- "$HBFSIM_SASS_DISCOVERY_DIR"
     fi
 fi
 HBFSIM_GATE="$HBFSIM_BUILD_DIR/libhbfsim_launch_gate.so"
@@ -58,8 +79,7 @@ HBFSIM_BPFTIME_LOADER=${HBFSIM_BPFTIME_LOADER:-$HBFSIM_BUILD_DIR/hbfsim_bpftime_
 HBFSIM_BPFTIME_PROBE=${HBFSIM_BPFTIME_PROBE:-$HBFSIM_BUILD_DIR/coverage_probe.bpf.o}
 
 BPFTIME_PROVENANCE="$HBFSIM_BPFTIME_BUILD_DIR/hbfsim-bpftime.provenance"
-BPFTIME_PATCH="$HBFSIM_ROOT/patches/bpftime/0001-exact-module-load-provenance.patch"
-BPFTIME_COMPATIBILITY_PATCH="$HBFSIM_ROOT/patches/bpftime/0002-ptx-target-compatibility-and-diagnostics.patch"
+BPFTIME_PATCH_DIR="$HBFSIM_ROOT/patches/bpftime"
 if [[ -n ${HBFSIM_SASS_BUILD_MANIFEST:-} ]]; then
     if [[ -n ${LD_PRELOAD:-} || -n ${HBFSIM_TARGET_EXTRA_LD_PRELOAD:-} ||
           ${HBFSIM_TARGET_CUDART12_PRELOAD:-} != /* ||
@@ -75,21 +95,26 @@ if [[ -n ${HBFSIM_SASS_BUILD_MANIFEST:-} ]]; then
     if ! nm -D --defined-only "$HBFSIM_SASS_PROVIDER" | grep ' hbfsim_sass_provider_switch_abi_v1$' >/dev/null; then
         echo "HBFSim: switch-aware research provider required." >&2; exit 66
     fi
-elif [[ $HBFSIM_ENABLE_SASS_LIFTER == 1 ]]; then
-    echo "HBFSim: SASS research mode requires its separate build manifest; a public clean-build stamp is not research provenance." >&2
-    exit 66
 else
 if [[ ! -r $BPFTIME_PROVENANCE ]]; then
     echo "run_with_bpftime: bpftime build provenance is missing: $BPFTIME_PROVENANCE" >&2
     exit 66
 fi
 mapfile -t provenance < "$BPFTIME_PROVENANCE"
-expected_digest=$(sha256sum "$BPFTIME_PATCH" | awk '{print $1}')
-compatibility_digest=$(sha256sum "$BPFTIME_COMPATIBILITY_PATCH" | awk '{print $1}')
+# Same series and digest as scripts/build_patched_bpftime.sh: every
+# patches/bpftime/*.patch in C-locale name order, digest of the sha256sum listing.
+mapfile -t series_names < <(cd "$BPFTIME_PATCH_DIR" &&
+    LC_ALL=C find . -maxdepth 1 -type f -name '*.patch' -printf '%f\n' | LC_ALL=C sort)
+if [[ ${#series_names[@]} -eq 0 ]]; then
+    echo "run_with_bpftime: no bpftime patches in $BPFTIME_PATCH_DIR" >&2
+    exit 66
+fi
+series_digest=$(cd "$BPFTIME_PATCH_DIR" && sha256sum -- "${series_names[@]}" |
+    sha256sum | awk '{print $1}')
 if [[ ${#provenance[@]} -ne 4 ||
       ${provenance[0]:-} != bpftime_commit=ec26daecc8e787fb80fd95dd596a576404a5e36e ||
-      ${provenance[1]:-} != patch_sha256="$expected_digest" ||
-      ${provenance[2]:-} != compatibility_patch_sha256="$compatibility_digest" ||
+      ${provenance[1]:-} != patch_series="${series_names[*]}" ||
+      ${provenance[2]:-} != patch_series_sha256="$series_digest" ||
       ${provenance[3]:-} != bridge_version=3 ]]; then
     echo "run_with_bpftime: bpftime build provenance mismatch: $BPFTIME_PROVENANCE" >&2
     exit 66

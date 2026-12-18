@@ -3,6 +3,7 @@
 #include "backing_store.hpp"
 #include "capacity_backing_router.hpp"
 #include "control_layout.hpp"
+#include "capacity_program_obligations.hpp"
 
 #include "../cuda_runtime/hbm_cache.hpp"
 
@@ -30,6 +31,7 @@ struct CapacityResolveResult {
     RequestStatus status{RequestStatus::IoError};
     std::uint64_t frame_address{0};
     CapacityMediaPlan media;
+    std::optional<ProgramObligationKey> obligation;
 };
 
 // These counters cover CapacityPageService host resolution only. Device
@@ -67,13 +69,18 @@ class CapacityPageService {
 
     CapacityPageService(CapacityBackingIo backing, runtime::HbmCache& cache,
                         std::size_t page_bytes, CapacityFrameIo frame_io,
-                        bool enable_stats = false);
+                        bool enable_stats = false,
+                        CapacityProgramObligationTable* obligations = nullptr);
     CapacityPageService(BackingStore& backing, runtime::HbmCache& cache,
                         std::size_t page_bytes, CapacityFrameIo frame_io,
                         bool enable_stats = false);
 
     CapacityResolveResult resolve(std::uint64_t logical_page,
                                   std::uint32_t operation);
+    CapacityResolveResult resolve(std::uint64_t logical_page,
+                                  std::uint32_t operation,
+                                  const ResolveOrigin& origin);
+    CapacityProgramObligationTable* obligations() const noexcept { return obligations_; }
     RequestStatus flush();
     RequestStatus flush(
         const ModelProgram& model_program,
@@ -83,6 +90,8 @@ class CapacityPageService {
     [[nodiscard]] CapacityPageServiceStats stats();
 
   private:
+    CapacityResolveResult resolve_impl(std::uint64_t logical_page,
+        std::uint32_t operation, const ResolveOrigin* origin);
     RequestStatus writeback(const runtime::CacheEviction& eviction);
     RequestStatus flush_range(std::uint64_t first_page,
                               std::uint64_t page_count);
@@ -95,6 +104,19 @@ class CapacityPageService {
     std::unordered_map<std::uint64_t, std::uint32_t> resident_range_ids_;
     CapacityPageServiceStats stats_;
     std::mutex mutex_;
+    CapacityProgramObligationTable* obligations_{nullptr};
+    // Programs of dirty evictions whose backing write succeeded but whose
+    // request then failed before it could hand the Program on (a failed
+    // fill, copy or publish).  The next result that carries no Program of
+    // its own takes one, and a modeling flush takes the rest, so the modeled
+    // NAND time of the write-back is not lost.  Unused with an obligation
+    // table, which records such Programs itself.
+    struct CarriedProgram {
+        std::uint32_t range_id{0};
+        std::uint64_t page{0};
+    };
+    std::vector<CarriedProgram> carried_programs_;
+    void attach_carried_program(CapacityMediaPlan& media);
 };
 
 }  // namespace hbfsim::host_service

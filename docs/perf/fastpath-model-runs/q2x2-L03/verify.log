@@ -1,0 +1,3 @@
+wrote 1 override file(s); 0 cell(s) rejected
+  nominal.a3.all.pf-none.base.qwen3-30b.b1.clkdef.decode.r0: TPOT 147.233 ms = native 44.924 ms + exposed 102.310 ms (critical_wait); nominal-zero -0.150 ms
+  <scratch>/runs/q2x2-L03/overrides/smoke__eq3_arch.json

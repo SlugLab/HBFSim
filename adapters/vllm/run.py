@@ -17,9 +17,86 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import time
 import traceback
 from typing import Any
+
+# Phases of one run, in order, reported in result.json "phases" (seconds):
+# process_start  from process creation (incl. the preloaded bpftime agent) to main()
+# imports        vLLM / HBFSim loader imports and loader registration
+# weight_load    vLLM's DefaultModelLoader.load_model (weights read and placed)
+# registration   HBFSim loader work after the weights: ranges and placement
+# init_engine    the rest of LLM(...): profiling, KV cache, engine start
+# warmup         warm-up requests
+# request        the measured request
+# teardown       releasing the engine after the result is written
+PHASES = ("process_start", "imports", "weight_load", "registration",
+          "init_engine", "warmup", "request", "teardown")
+
+
+def process_age_seconds() -> float:
+    """Seconds since this process was created (clock-tick resolution)."""
+    try:
+        stat = pathlib.Path("/proc/self/stat").read_text()
+        start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        started = start_ticks / os.sysconf("SC_CLK_TCK")
+        return max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME) - started)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0.0
+
+
+class PhaseTimer:
+    """Accumulates the seconds of each phase in PHASES."""
+
+    def __init__(self) -> None:
+        self.seconds = {name: 0.0 for name in PHASES}
+
+    def add(self, name: str, seconds: float) -> None:
+        self.seconds[name] += max(0.0, float(seconds))
+
+    @contextlib.contextmanager
+    def measure(self, name: str):
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add(name, time.perf_counter() - started)
+
+    def as_dict(self) -> dict[str, float]:
+        return {name: float(self.seconds[name]) for name in PHASES}
+
+
+def time_model_load(timer: PhaseTimer) -> None:
+    """Time weight loading and the HBFSim loader's own work inside LLM(...).
+
+    Wraps the methods in this process only (the engine core runs in-process,
+    VLLM_ENABLE_V1_MULTIPROCESSING=0); return values and errors pass through."""
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+    original_load = DefaultModelLoader.load_model
+
+    def timed_load(self, *args, **kwargs):
+        with timer.measure("weight_load"):
+            return original_load(self, *args, **kwargs)
+
+    DefaultModelLoader.load_model = timed_load
+    loader = sys.modules.get("hbfsim_loader")
+    if loader is None or not hasattr(loader, "HbfSimModelLoader"):
+        return
+    original_hbfsim = loader.HbfSimModelLoader.load_model
+
+    def timed_hbfsim(self, *args, **kwargs):
+        weights_before = timer.seconds["weight_load"]
+        started = time.perf_counter()
+        try:
+            return original_hbfsim(self, *args, **kwargs)
+        finally:
+            inside = time.perf_counter() - started
+            timer.add("registration",
+                      inside - (timer.seconds["weight_load"] - weights_before))
+
+    loader.HbfSimModelLoader.load_model = timed_hbfsim
 
 
 @contextlib.contextmanager
@@ -75,6 +152,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup-requests", type=int, default=0)
+    parser.add_argument(
+        "--warmup-native", action="store_true",
+        help="register the HBF ranges only after the warm-up requests: the "
+             "engine's profiling run and the warm-up run the original kernels "
+             "(partial instrumentation policy only)")
     parser.add_argument("--request-timeout-ns", type=int, default=1_000_000_000)
     parser.add_argument("--request-accounting", action="store_true")
     parser.add_argument(
@@ -166,7 +248,8 @@ def deterministic_prompts(count: int, length: int, vocab: int,
 def repository_commit() -> str:
     try:
         output = subprocess.run(
-            ["git", "rev-parse", "HEAD"], check=True, text=True,
+            ["git", "-C", str(pathlib.Path(__file__).resolve().parent),
+             "rev-parse", "HEAD"], check=True, text=True,
             capture_output=True
         ).stdout
     except Exception:
@@ -191,6 +274,7 @@ def base_manifest(args: argparse.Namespace, cache: pathlib.Path) -> dict[str, An
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "seed": args.seed,
         "warmup_requests": args.warmup_requests,
+        "warmup_native": args.warmup_native,
         "request_timeout_ns": args.request_timeout_ns,
         "request_accounting": args.request_accounting,
         "eval_delay_ns": args.eval_delay_ns,
@@ -233,6 +317,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("request accounting and eval delay require timing mode")
     if args.eval_delay_ns >= 0 and not args.request_accounting:
         raise SystemExit("eval-delay-ns requires --request-accounting")
+    if args.warmup_native and args.mode != "timing":
+        raise SystemExit("--warmup-native requires timing mode")
 
 
 def resolve_weight_policy(args: argparse.Namespace) -> dict[str, Any]:
@@ -261,6 +347,10 @@ def resolve_weight_policy(args: argparse.Namespace) -> dict[str, Any]:
         "partial" if legacy else "strict")
     if policy == "strict" and args.hbf_range_bytes:
         raise SystemExit("strict instrumentation forbids storage truncation")
+    if getattr(args, "warmup_native", False) and policy != "partial":
+        raise SystemExit(
+            "--warmup-native requires --hbf-instrumentation-policy partial: "
+            "strict policy runs every launch of a rewritten kernel instrumented")
     return {
         "selection": selection,
         "include_patterns": include_patterns,
@@ -287,7 +377,7 @@ def timing_loader_extra(
         args: argparse.Namespace, report: pathlib.Path,
         weight_policy: dict[str, Any]) -> dict[str, Any]:
     """Build the exact public loader configuration passed to vLLM."""
-    return {
+    extra = {
         "profile_path": str(pathlib.Path(args.profile).resolve()),
         "report_dir": str(report),
         "ring_capacity": 64,
@@ -304,13 +394,94 @@ def timing_loader_extra(
         "max_bytes_per_storage": args.hbf_range_bytes,
         "timing_model": args.hbf_timing_model,
     }
+    if getattr(args, "warmup_native", False):
+        extra["defer_registration"] = True
+    return extra
+
+
+_WAIT_FIELDS = ("wait_events", "charged_wait_ns", "realized_wait_ns", "critical_wait_ns")
+
+
+def timing_wait_stats() -> dict[str, Any]:
+    """On-device wait counters of the loaded timing sessions (hbfsim_loader)."""
+    loader = sys.modules.get("hbfsim_loader")
+    if loader is None or not hasattr(loader, "wait_stats_snapshot"):
+        return {"status": "UNAVAILABLE", "reason": "hbfsim_loader not loaded"}
+    try:
+        return loader.wait_stats_snapshot()
+    except Exception as error:  # a failed read must not fail the request
+        return {"status": "UNAVAILABLE", "reason": repr(error)}
+
+
+def wait_stats_delta(before: dict[str, Any] | None,
+                     after: dict[str, Any] | None) -> dict[str, Any]:
+    """Counters accumulated between two snapshots (one generation)."""
+    for snapshot in (before, after):
+        if not snapshot or snapshot.get("status") != "AVAILABLE":
+            return snapshot or {"status": "UNAVAILABLE", "reason": "no snapshot"}
+    return {"status": "AVAILABLE",
+            **{name: int(after[name]) - int(before[name]) for name in _WAIT_FIELDS}}
+
+
+def run_warmup(llm: Any, prompts: list[dict[str, list[int]]], sampling: Any,
+               count: int, timing_enabled: bool
+               ) -> tuple[list[list[list[int]]], float, dict[str, Any] | None]:
+    """Run the warm-up requests (no access accounting is active yet).
+
+    Returns their token ids, their wall time and, for a timing run, the
+    on-device wait counters they accumulated.
+    """
+    token_ids: list[list[list[int]]] = []
+    before = timing_wait_stats() if timing_enabled and count > 0 else None
+    started = time.perf_counter()
+    for _ in range(count):
+        warmup = llm.generate(prompts, sampling, use_tqdm=False)
+        token_ids.append([list(output.outputs[0].token_ids) for output in warmup])
+        del warmup
+    seconds = time.perf_counter() - started
+    wait = (wait_stats_delta(before, timing_wait_stats())
+            if timing_enabled and count > 0 else None)
+    return token_ids, seconds, wait
+
+
+def warm_up_then_arm(llm: Any, prompts: list[dict[str, list[int]]], sampling: Any,
+                     count: int, timing_enabled: bool, arm_after_warmup: bool,
+                     triton_binder: Any = None
+                     ) -> tuple[list[list[list[int]]], float, dict[str, Any] | None, float]:
+    """Run the warm-up requests and, with --warmup-native, register the HBF
+    ranges afterwards (hbfsim_loader.arm_deferred_registration).
+
+    With --warmup-native no range is registered during the warm-up, so the
+    launch gate approves every launch for the original kernel and there are
+    no wait counters to read.  The launch gate refuses to bind a Triton kernel
+    to its rewritten variant while no timing session is active, so the kernels
+    loaded before arming are bound afterwards (triton_binder).  Returns the
+    warm-up token ids, its seconds, its wait counters and the seconds the
+    registration took (0.0 without it)."""
+    token_ids, seconds, wait = run_warmup(
+        llm, prompts, sampling, count, timing_enabled and not arm_after_warmup)
+    if not arm_after_warmup:
+        return token_ids, seconds, wait, 0.0
+    started = time.perf_counter()
+    armed = sys.modules["hbfsim_loader"].arm_deferred_registration()
+    if armed <= 0:
+        raise RuntimeError(
+            "--warmup-native: the loader deferred nothing to register")
+    if triton_binder is not None:
+        _, refused = triton_binder.retry_gate_rejected()
+        if refused:
+            raise RuntimeError(
+                f"--warmup-native: {refused} Triton kernel binding(s) still refused "
+                "by the launch gate after arming")
+    return token_ids, seconds, None, time.perf_counter() - started
 
 
 class GateRequestAccounting:
     """Request-scoped access to the preloaded launch gate's module snapshots."""
 
-    def __init__(self, eval_delay_ns: int, trace_capacity: int):
-        self._library = ctypes.CDLL(None)
+    def __init__(self, eval_delay_ns: int, trace_capacity: int,
+                 library: Any = None):
+        self._library = library if library is not None else ctypes.CDLL(None)
         self._eval_delay_ns = eval_delay_ns
         self._trace_capacity = trace_capacity
         self._bind()
@@ -327,16 +498,18 @@ class GateRequestAccounting:
         self._library.hbfsim_access_accounting_abort_v2.argtypes = []
         self._library.hbfsim_access_accounting_abort_v2.restype = ctypes.c_int
         if self._eval_delay_ns >= 0:
-            self._library.hbfsim_eval_delay_begin_v1.argtypes = [
+            # The gate refuses an access-accounting begin while an eval-delay
+            # session is active, so both start as one joint request session.
+            self._library.hbfsim_request_accounting_begin_v1.argtypes = [
                 ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64
             ]
-            self._library.hbfsim_eval_delay_begin_v1.restype = ctypes.c_int
-            self._library.hbfsim_eval_delay_snapshot_v1.argtypes = [
+            self._library.hbfsim_request_accounting_begin_v1.restype = ctypes.c_int
+            self._library.hbfsim_request_accounting_snapshot_v1.argtypes = [
                 ctypes.c_char_p, ctypes.c_size_t
             ]
-            self._library.hbfsim_eval_delay_snapshot_v1.restype = ctypes.c_longlong
-            self._library.hbfsim_eval_delay_abort_v1.argtypes = []
-            self._library.hbfsim_eval_delay_abort_v1.restype = ctypes.c_int
+            self._library.hbfsim_request_accounting_snapshot_v1.restype = ctypes.c_longlong
+            self._library.hbfsim_request_accounting_abort_v1.argtypes = []
+            self._library.hbfsim_request_accounting_abort_v1.restype = ctypes.c_int
 
     @staticmethod
     def _read_json(function: Any) -> dict[str, Any]:
@@ -353,17 +526,15 @@ class GateRequestAccounting:
 
     def begin(self, epoch: int) -> None:
         if self._eval_delay_ns >= 0:
-            status = self._library.hbfsim_eval_delay_begin_v1(
+            status = self._library.hbfsim_request_accounting_begin_v1(
                 self._eval_delay_ns, epoch, self._trace_capacity
             )
             if status != 0:
-                raise RuntimeError(f"eval-delay begin failed: {status}")
+                raise RuntimeError(f"request-accounting begin failed: {status}")
             self._eval_active = True
+            return
         status = self._library.hbfsim_access_accounting_begin_v2(epoch)
         if status != 0:
-            if self._eval_active:
-                self._library.hbfsim_eval_delay_abort_v1()
-                self._eval_active = False
             raise RuntimeError(f"access-accounting begin failed: {status}")
         self._accounting_active = True
 
@@ -375,10 +546,12 @@ class GateRequestAccounting:
             )
             self._accounting_active = False
         if self._eval_active:
-            result["eval_delay"] = self._read_json(
-                self._library.hbfsim_eval_delay_snapshot_v1
+            joint = self._read_json(
+                self._library.hbfsim_request_accounting_snapshot_v1
             )
             self._eval_active = False
+            result["access"] = joint["access"]
+            result["eval_delay"] = joint["eval_delay"]
         return result
 
     def abort(self) -> None:
@@ -386,11 +559,13 @@ class GateRequestAccounting:
             self._library.hbfsim_access_accounting_abort_v2()
             self._accounting_active = False
         if self._eval_active:
-            self._library.hbfsim_eval_delay_abort_v1()
+            self._library.hbfsim_request_accounting_abort_v1()
             self._eval_active = False
 
 
 def main() -> int:
+    phases = PhaseTimer()
+    phases.add("process_start", process_age_seconds())
     args = parse_args()
     validate_args(args)
     weight_policy = resolve_weight_policy(args)
@@ -401,6 +576,7 @@ def main() -> int:
     manifest = base_manifest(args, cache)
     manifest["weight_binding"] = weight_policy
     if args.dry_run:
+        manifest["phases"] = phases.as_dict()
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return 0
 
@@ -413,7 +589,7 @@ def main() -> int:
     triton_binder = None
     timing_enabled = (
         args.mode == "timing" and weight_policy["selection"] != "off")
-    with suppress_static_fatbin_scan(enabled=timing_enabled):
+    with phases.measure("imports"), suppress_static_fatbin_scan(enabled=timing_enabled):
         if timing_enabled:
             import hbfsim_loader
             import triton_binding
@@ -459,24 +635,22 @@ def main() -> int:
         )
     if loader_extra is not None:
         engine_args["model_loader_extra_config"] = loader_extra
+    time_model_load(phases)
     started = time.perf_counter()
     llm = LLM(**engine_args)
     loaded = time.perf_counter()
+    phases.add("init_engine", (loaded - started) - phases.seconds["weight_load"] -
+               phases.seconds["registration"])
     sampling = SamplingParams(
         temperature=0.0,
         max_tokens=args.output_len,
         ignore_eos=True,
         seed=args.seed,
     )
-    warmup_token_ids: list[list[list[int]]] = []
-    warmup_started = time.perf_counter()
-    for _ in range(args.warmup_requests):
-        warmup = llm.generate(prompts, sampling, use_tqdm=False)
-        warmup_token_ids.append([
-            list(output.outputs[0].token_ids) for output in warmup
-        ])
-        del warmup
-    warmup_finished = time.perf_counter()
+    warmup_token_ids, warmup_seconds, warmup_wait_stats, arm_seconds = warm_up_then_arm(
+        llm, prompts, sampling, args.warmup_requests, timing_enabled,
+        timing_enabled and args.warmup_native, triton_binder)
+    phases.add("registration", arm_seconds)
 
     accounting = None
     accounting_snapshot = None
@@ -489,6 +663,7 @@ def main() -> int:
     request_error = None
     request_error_traceback = None
     snapshot_error = None
+    wait_before = timing_wait_stats() if timing_enabled else None
     generation_started = time.perf_counter()
     try:
         outputs = llm.generate(prompts, sampling, use_tqdm=True)
@@ -503,6 +678,8 @@ def main() -> int:
                 snapshot_error = error
                 accounting.abort()
     finished = time.perf_counter()
+    wait_stats = (wait_stats_delta(wait_before, timing_wait_stats())
+                  if timing_enabled else None)
     if request_error is not None or snapshot_error is not None:
         failure = dict(manifest)
         failure.update({
@@ -512,7 +689,7 @@ def main() -> int:
             "snapshot_error": repr(snapshot_error) if snapshot_error else None,
             "access_accounting": accounting_snapshot,
             "warmup_output_token_ids": warmup_token_ids,
-            "warmup_seconds": warmup_finished - warmup_started,
+            "warmup_seconds": warmup_seconds,
             "generation_seconds_before_failure": finished - generation_started,
             "scientific_status": "FAILED_REQUEST" if request_error else "INCOMPLETE",
         })
@@ -531,7 +708,8 @@ def main() -> int:
     manifest.update({
         "load_seconds": loaded - started,
         "generation_seconds": generation_seconds,
-        "warmup_seconds": warmup_finished - warmup_started,
+        "warmup_seconds": warmup_seconds,
+        "warmup_wait_stats": warmup_wait_stats,
         "requests_per_second": args.num_prompts / generation_seconds,
         "total_tokens_per_second": (
             prompt_tokens + output_tokens
@@ -543,6 +721,7 @@ def main() -> int:
         "warmup_output_token_ids": warmup_token_ids,
         "request_terminal_status": "success",
         "access_accounting": accounting_snapshot,
+        "wait_stats": wait_stats,
         "triton_exact_bindings": (
             triton_binder.bound_count if triton_binder is not None else 0
         ),
@@ -557,14 +736,21 @@ def main() -> int:
         (args.eval_delay_ns < 0 or eval_status == "COMPLETE")
     )
     manifest["scientific_status"] = "COMPLETE" if complete else "INCOMPLETE"
+    phases.add("warmup", warmup_seconds)
+    phases.add("request", generation_seconds)
+    manifest["phases"] = phases.as_dict()
     output_path = report / "result.json"
     output_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     print(json.dumps(manifest, indent=2, sort_keys=True))
     if not complete:
         raise SystemExit(70)
-    del outputs
-    del llm
-    gc.collect()
+    with phases.measure("teardown"):
+        del outputs
+        del llm
+        gc.collect()
+    # Same result with the teardown time filled in.
+    manifest["phases"] = phases.as_dict()
+    output_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return 0
 
 

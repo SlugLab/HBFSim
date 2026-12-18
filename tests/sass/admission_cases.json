@@ -1,0 +1,403 @@
+{
+ "schema": "hbfsim.sass_admission_cases.v1",
+ "description": "Recorded launches of the oracle kernels of lifter_oracles.json (same names). parameters_hex is the packed parameter block of one real launch; buffers give the device buffers its pointers referred to (historical base, bytes, how the admission test fills them). image is the module image the kernel was launched from, relative to the root named in roots; the images are not part of the repository. Several cases may name the same oracle (different recorded launches); a kernel is admitted for the launch domain of each case that passed.",
+ "roots": {
+  "research": "HBFSIM_SASS_ORACLE_RESEARCH_ROOT"
+ },
+ "cases": [
+  {
+   "name": "rms_norm_li2",
+   "oracle": "rms_norm_li2",
+   "kernel": "_ZN4vllm15rms_norm_kernelIN3c108BFloat16ELi8ELi2EEEvPT_PKS3_lllllS6_fii",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644.bin"
+   },
+   "image_sha256": "f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644",
+   "grid": [
+    8,
+    1,
+    1
+   ],
+   "block": [
+    256,
+    1,
+    1
+   ],
+   "shared_bytes": 0,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.input_layernorm.forward#39 (correlation 192059)",
+   "note": "vllm rms_norm_kernel<bf16,8,2>(out, input, input strides x5, weight, eps, num_tokens=8, hidden_size=2048): out and input 8 x 2048 bf16, weight 2048 bf16.",
+   "parameters_hex": "0048c98fd977000000c8c88fd9770000000800000000000000000000000000000000000000000000000000000000000000000000000000000012c88fd9770000bd3786350800000000080000",
+   "buffers": [
+    {
+     "name": "out",
+     "historical_base": "0x77d98fc94800",
+     "bytes": 32768,
+     "init": "zero"
+    },
+    {
+     "name": "input",
+     "historical_base": "0x77d98fc8c800",
+     "bytes": 32768,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "weight",
+     "historical_base": "0x77d98fc81200",
+     "bytes": 4096,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "rms_norm_li2.tokens4",
+   "oracle": "rms_norm_li2",
+   "kernel": "_ZN4vllm15rms_norm_kernelIN3c108BFloat16ELi8ELi2EEEvPT_PKS3_lllllS6_fii",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644.bin"
+   },
+   "image_sha256": "f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644",
+   "grid": [
+    4,
+    1,
+    1
+   ],
+   "block": [
+    256,
+    1,
+    1
+   ],
+   "shared_bytes": 0,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.input_layernorm.forward#57 (correlation 193878)",
+   "note": "Same kernel as rms_norm_li2 with num_tokens=4 (grid 4).",
+   "parameters_hex": "0048d68fd97700000008d68fd9770000000800000000000000000000000000000000000000000000000000000000000000000000000000000012c88fd9770000bd3786350400000000080000",
+   "buffers": [
+    {
+     "name": "out",
+     "historical_base": "0x77d98fd64800",
+     "bytes": 16384,
+     "init": "zero"
+    },
+    {
+     "name": "input",
+     "historical_base": "0x77d98fd60800",
+     "bytes": 16384,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "weight",
+     "historical_base": "0x77d98fc81200",
+     "bytes": 4096,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "rms_norm_li3",
+   "oracle": "rms_norm_li3",
+   "kernel": "_ZN4vllm15rms_norm_kernelIN3c108BFloat16ELi8ELi3EEEvPT_PKS3_lllllS6_fii",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644.bin"
+   },
+   "image_sha256": "f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644",
+   "grid": [
+    256,
+    1,
+    1
+   ],
+   "block": [
+    16,
+    1,
+    1
+   ],
+   "shared_bytes": 0,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.self_attn.q_norm.forward#42 (correlation 192090)",
+   "note": "vllm rms_norm_kernel<bf16,8,3> on a 3-D view of the qkv output (8 tokens x 5120, 32 heads of 128): out 256 x 128 bf16, input 8 x 5120 bf16, weight 128 bf16.",
+   "parameters_hex": "0008cb8fd977000000c8c98fd977000080000000000000000014000000000000000000000000000020000000000000000000000000000000000ec08fd9770000bd3786350001000080000000",
+   "buffers": [
+    {
+     "name": "out",
+     "historical_base": "0x77d98fcb0800",
+     "bytes": 65536,
+     "init": "zero"
+    },
+    {
+     "name": "input",
+     "historical_base": "0x77d98fc9c800",
+     "bytes": 81920,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "weight",
+     "historical_base": "0x77d98fc00e00",
+     "bytes": 256,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "fused_add_rms_norm",
+   "oracle": "fused_add_rms_norm",
+   "kernel": "_ZN4vllm25fused_add_rms_norm_kernelIN3c108BFloat16ELi8EEENSt9enable_ifIXaagtT0_Li0Esr4vllm12_typeConvertIT_EE6existsEvE4typeEPS4_lS7_PKS4_fii",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644.bin"
+   },
+   "image_sha256": "f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644",
+   "grid": [
+    8,
+    1,
+    1
+   ],
+   "block": [
+    1024,
+    1,
+    1
+   ],
+   "shared_bytes": 0,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.post_attention_layernorm.forward#46 (correlation 192152)",
+   "note": "vllm fused_add_rms_norm_kernel<bf16,8>(input, stride 2048, residual, weight, eps, num_tokens=8, hidden_size=2048); input and residual are written in place.",
+   "parameters_hex": "0088cc8fd977000000080000000000000008cd8fd97700000022c88fd9770000bd3786350800000000080000",
+   "buffers": [
+    {
+     "name": "input",
+     "historical_base": "0x77d98fcc8800",
+     "bytes": 32768,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "residual",
+     "historical_base": "0x77d98fcd0800",
+     "bytes": 32768,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "weight",
+     "historical_base": "0x77d98fc82200",
+     "bytes": 4096,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "fused_add_rms_norm.tokens4",
+   "oracle": "fused_add_rms_norm",
+   "kernel": "_ZN4vllm25fused_add_rms_norm_kernelIN3c108BFloat16ELi8EEENSt9enable_ifIXaagtT0_Li0Esr4vllm12_typeConvertIT_EE6existsEvE4typeEPS4_lS7_PKS4_fii",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644.bin"
+   },
+   "image_sha256": "f25f3d8810a7ecc24d0480f2f4781b737d927189a717d2fbfd57bc7a2f75f644",
+   "grid": [
+    4,
+    1,
+    1
+   ],
+   "block": [
+    1024,
+    1,
+    1
+   ],
+   "shared_bytes": 0,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.post_attention_layernorm.forward#64 (correlation 193971)",
+   "note": "Same kernel as fused_add_rms_norm with num_tokens=4 (grid 4).",
+   "parameters_hex": "0070c98fd9770000000800000000000000b0c98fd97700000022c88fd9770000bd3786350400000000080000",
+   "buffers": [
+    {
+     "name": "input",
+     "historical_base": "0x77d98fc97000",
+     "bytes": 16384,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "residual",
+     "historical_base": "0x77d98fc9b000",
+     "bytes": 16384,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "weight",
+     "historical_base": "0x77d98fc82200",
+     "bytes": 4096,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "cutlass_bf16_gemm_128x2",
+   "oracle": "cutlass_bf16_gemm_128x2",
+   "kernel": "_ZN7cutlass7Kernel2I68cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2_tn_align8EEvNT_6ParamsE",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/00457ad5c576d4006a46abde5976760118881522539d5d4a636739532ef08f87.bin"
+   },
+   "image_sha256": "00457ad5c576d4006a46abde5976760118881522539d5d4a636739532ef08f87",
+   "grid": [
+    8,
+    40,
+    1
+   ],
+   "block": [
+    32,
+    1,
+    1
+   ],
+   "shared_bytes": 16896,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.self_attn.qkv_proj.quant_method.apply#41 (correlation 192076)",
+   "note": "cuBLAS CUTLASS BF16 GEMM, problem (8, 5120, 2048): A 8 x 2048, B 5120 x 2048 (weight), C = D 8 x 5120; pointers at parameter offsets 0x118..0x130, alpha 1, beta 0.",
+   "parameters_hex": "0800000000140000000800000100000040010000010000000300000000000000010000000008000000000000000000000000000000000000000800000000000000200000000000000021ffffffffffff0001000000000000000800000000000000200000000000000021ffffffffffff00010000000000000028000000000000004001000000000000e8feffffffffff00e8feffffffffff00800200000000000000000000000000008002000000000000800200000000000028000000000000004001000000000000e8feffffffffff00e8feffffffffff00800200000000000000000000000000008002000000000000800200000000000000803f00000000ffffffffd8770000000000000000000000000000000000000048c98fd97700000000c094d977000000c8c98fd977000000c8c98fd9770000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "buffers": [
+    {
+     "name": "a",
+     "historical_base": "0x77d98fc94800",
+     "bytes": 32768,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "b",
+     "historical_base": "0x77d994c00000",
+     "bytes": 20971520,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "d",
+     "historical_base": "0x77d98fc9c800",
+     "bytes": 81920,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "cutlass_bf16_gemm_128x1",
+   "oracle": "cutlass_bf16_gemm_128x1",
+   "kernel": "_ZN7cutlass7Kernel2I68cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x1_tn_align8EEvNT_6ParamsE",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/00457ad5c576d4006a46abde5976760118881522539d5d4a636739532ef08f87.bin"
+   },
+   "image_sha256": "00457ad5c576d4006a46abde5976760118881522539d5d4a636739532ef08f87",
+   "grid": [
+    8,
+    1,
+    1
+   ],
+   "block": [
+    32,
+    1,
+    1
+   ],
+   "shared_bytes": 8704,
+   "parameters_source": "provider record host_parameters, launch model.layers.0.mlp.gate.quant_method.apply#66 (correlation 193988)",
+   "note": "cuBLAS CUTLASS BF16 GEMM, problem (4, 128, 2048): A 4 x 2048, B 128 x 2048 (router weight), C = D 4 x 128; pointers at parameter offsets 0x118..0x130.",
+   "parameters_hex": "0400000080000000000800000100000008000000010000000300000000000000010000000008000000000000000000000000000000000000000800000000000000200000000000000021ffffffffffff0001000000000000000800000000000000200000000000000021ffffffffffff00010000000000000001000000000000000800000000000000f9ffffffffffff00f9ffffffffffff00100000000000000000000000000000001000000000000000100000000000000001000000000000000800000000000000f9ffffffffffff00f9ffffffffffff00100000000000000000000000000000001000000000000000100000000000000000803f00000000ffffffffd8770000000000000000000000000000000000000070c98fd97700000012c08fd977000000c6c88fd977000000c6c88fd9770000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "buffers": [
+    {
+     "name": "a",
+     "historical_base": "0x77d98fc97000",
+     "bytes": 16384,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "b",
+     "historical_base": "0x77d98fc01200",
+     "bytes": 524288,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "d",
+     "historical_base": "0x77d98fc8c600",
+     "bytes": 1024,
+     "init": {
+      "kind": "bf16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "embedding_index_select_small",
+   "oracle": "embedding_index_select_small",
+   "kernel": "_ZN2at6native44_GLOBAL__N__50c743a2_11_Indexing_cu_89862edb21indexSelectSmallIndexIN3c108BFloat16EljLi2ELi2ELin2EEEvNS_4cuda6detail10TensorInfoIT_T1_EENS7_IKS8_S9_EENS7_IKT0_S9_EEiiS9_l",
+   "image": {
+    "root": "research",
+    "path": "all435-currentaee-kernel7-three-pass-v7/provider/pid-133043/modules/e37d02f41f3be66427ade75ebb6b72f6bdb407ce7dad0b6680ed0876cd35ec2d.bin"
+   },
+   "image_sha256": "e37d02f41f3be66427ade75ebb6b72f6bdb407ce7dad0b6680ed0876cd35ec2d",
+   "grid": [
+    16,
+    1,
+    1
+   ],
+   "block": [
+    128,
+    1,
+    1
+   ],
+   "shared_bytes": 0,
+   "parameters_source": "provider record host_parameters, launch model.embed_tokens.quant_method.embedding#38 (correlation 192032)",
+   "note": "PyTorch indexSelectSmallIndex<bf16,int64,uint32,2,2,-2>: dst, src (151936 x 2048 embedding), 8 int64 indices; three 216-byte TensorInfo parameters.",
+   "parameters_hex": "0048c88fd9770000010000000008000080f40f3500000000ec7be2fcfd7f000000000000000000000000000000000000d07be2fcfd7f000020eeb3b2db770000187ce2fcfd7f0000000000000000000020eeb3b2db77000080f40f3500000000007ce2fcfd7f0000601353b2000800000100000000000000285a8900e0bd080080f40f3500000000c07de2fcfd7f0000607ce2fcfd7f0000ee8b55b2db770000807ce2fcfd7f00006056c57500000000280000000000000028202bd88db8dc18007de2fcfd7f0000d06510350000000002000000fd7f000000000094d77700000100000000080000007de2fcfd7f0000dbd450b2db770000c0c818350000000080f40f35000000006800000000000000010000000000000000000000000000000000000000000000687ce2fcfd7f00009b0855b2db770000d065103500000000030000000008000001000000000000001100000000000000007de2fcfd7f0000d065103500000000c07de2fcfd7f000007000000000000001100000000000000e0d350b2db770000607de2fcfd7f0000567d51b2db77000050f6123500000000000000000000000002000000fd7f00000046c88fd977000008000000000000000048c88fd9770000000000000000000080f40f35000000006c75e2fcfd7f0000000000000000000000000000000000005075e2fcfd7f000020eeb3b2db7700009875e2fcfd7f0000000000000000000020eeb3b2db77000080f40f35010000008075e2fcfd7f0000601353b2db770000a744c86a0000000022bb8900d0be080080f40f35000000004077e2fcfd7f0000e075e2fcfd7f0000ee8b55b2db7700000076e2fcfd7f00005057c57500000000280000000000000022812bd88db8dc1801000000fd7f0000000000000000000000080000000000008051020000000000",
+   "buffers": [
+    {
+     "name": "dst",
+     "historical_base": "0x77d98fc84800",
+     "bytes": 32768,
+     "init": "zero"
+    },
+    {
+     "name": "src",
+     "historical_base": "0x77d794000000",
+     "bytes": 622329856,
+     "init": {
+      "kind": "bf16"
+     }
+    },
+    {
+     "name": "indices",
+     "historical_base": "0x77d98fc84600",
+     "bytes": 64,
+     "init": {
+      "kind": "int64_range",
+      "low": 0,
+      "high": 151936
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -99,8 +99,40 @@ struct alignas(64) DeviceTimingState {
     std::uint64_t completion_consumer;
     std::uint64_t admission_count;
     std::uint64_t poisoned;
+    // FAST-path wait counters (hbfsim_get_wait_stats). wait_events counts page
+    // groups whose modeled target lay after their arrival; charged_wait_ns sums
+    // max(0, target - arrival) over them; realized_wait_ns sums the GPU-clock
+    // time spent in the wait (0 under zero-injected wait); critical_wait_ns
+    // sums, over launches, the largest cumulative charged wait of one warp.
+    std::uint64_t wait_events;
+    std::uint64_t charged_wait_ns;
+    std::uint64_t realized_wait_ns;
+    std::uint64_t critical_wait_ns;
 };
 static_assert(sizeof(DeviceTimingState) == 128);
+
+// Device-only bookkeeping for critical_wait_ns, allocated right after the
+// DeviceTimingState. A warp's cumulative wait is kept in the slot of the
+// hardware warp slot it occupies (%smid x %warpid), tagged with the launch
+// (%gridid) and the warp's index in its grid; launch_max holds, per
+// launch (gridid modulo kWaitTrackLaunchSlots), the largest cumulative wait
+// seen so far, packed as (gridid tag << 40 | nanoseconds).
+inline constexpr std::uint32_t kWaitTrackWarpsPerSm = 64;
+inline constexpr std::uint32_t kWaitTrackSms = 256;
+inline constexpr std::uint32_t kWaitTrackWarpSlots =
+    kWaitTrackWarpsPerSm * kWaitTrackSms;
+inline constexpr std::uint32_t kWaitTrackLaunchSlots = 64;
+inline constexpr std::uint32_t kWaitTrackValueBits = 40;
+struct WaitTrackWarpSlot {
+    std::uint64_t grid;
+    std::uint64_t warp;
+    std::uint64_t cumulative_ns;
+    std::uint64_t reserved;
+};
+struct alignas(64) DeviceWaitTrack {
+    std::uint64_t launch_max[kWaitTrackLaunchSlots];
+    WaitTrackWarpSlot warps[kWaitTrackWarpSlots];
+};
 
 struct alignas(64) SharedRangeRecord {
     std::uint64_t base;
@@ -115,6 +147,46 @@ struct alignas(64) SharedRangeRecord {
     std::uint64_t page_bytes;
     std::uint64_t reserved1;
 };
+
+// Device-memory copy of the range table (docs/perf/access-cost.md, D2),
+// placed after the wait track in the same allocation. The helper reads it
+// with device-scope loads instead of reading the host-mapped control region
+// on every call. The host writes it as a sequence lock: sequence is made odd
+// before the copy changes and even (and larger) after; 0 means never
+// written. A reader that sees an odd sequence, a sequence change during its
+// read, or another control alias or generation uses the host-mapped table
+// (src/cuda_runtime/device/control_snapshot.cuh).
+inline constexpr std::uint64_t kControlSnapshotMagic = 0x48424653534e4150ULL;
+struct alignas(64) ControlSnapshotHead {
+    std::uint64_t magic;
+    std::uint64_t sequence;
+    std::uint64_t control_address;
+    std::uint64_t generation;
+    std::uint32_t range_count;
+    std::uint32_t reserved0;
+    // [envelope_begin, envelope_end): lowest range base and highest range
+    // end; an access starting at or above envelope_end, or ending at or
+    // below envelope_begin, touches no range.
+    std::uint64_t envelope_begin;
+    std::uint64_t envelope_end;
+    // Device address of the FAST settle area (include/hbfsim/fast_settle.hpp)
+    // when HBFSIM_FAST_IMPL=settle, else of the FAST-path pre-filter
+    // (Descriptor + cells, include/hbfsim/fast_prefilter.hpp) when
+    // HBFSIM_FAST_PREFILTER is set; 0 when there is none. Never both.
+    std::uint64_t fast_area_address;
+};
+static_assert(sizeof(ControlSnapshotHead) == 64);
+static_assert(offsetof(ControlSnapshotHead, fast_area_address) == 56);
+struct alignas(64) ControlSnapshot {
+    ControlSnapshotHead head;
+    // The control header as the host had it when the copy was written; the
+    // helper reads only its fixed fields (latencies, bandwidth, time scale,
+    // model, flags, empirical curve, pool table slots) from here.
+    SharedControlHeader header;
+    SharedRangeRecord ranges[kRangeCapacity];
+};
+inline constexpr std::uint32_t kDeviceStateBytes =
+    sizeof(DeviceTimingState) + sizeof(DeviceWaitTrack) + sizeof(ControlSnapshot);
 
 // Explicit known-delay experiment, module-local only. These records are NOT
 // part of the shared control ABI. A zero magic retains production behavior.
@@ -725,6 +797,11 @@ static_assert(offsetof(SharedControlHeader, empirical_point_count) == 336);
 static_assert(offsetof(SharedControlHeader, empirical_flags) == 340);
 static_assert(offsetof(SharedControlHeader, device_state_address) == 344);
 static_assert(offsetof(SharedControlHeader, producer_mode) == 356);
+// Architecture pools (docs/reference/arch-pools.md): reserved_device_state[0]
+// holds the ArchPoolTable device address and [1] its size (both zero = no
+// pools); SharedRangeRecord::reserved1 bits [7:0] select the range's pool.
+static_assert(offsetof(SharedControlHeader, reserved_device_state) == 368);
+static_assert(offsetof(SharedRangeRecord, reserved1) == 56);
 
 HBFSIM_HOST_DEVICE constexpr std::uint64_t fast_hash(
     std::uint64_t value) noexcept
@@ -792,6 +869,55 @@ HBFSIM_HOST_DEVICE constexpr std::uint32_t wait_sleep_ns(
         return 0;
     }
     return static_cast<std::uint32_t>(nap);
+}
+
+// One reservation of the single FAST channel: [start, end) with start no
+// earlier than the arrival and than the end of every earlier reservation.
+// The tail only moves forward: fetch_max brings an idle channel up to the
+// arrival (skipped when the tail is already past it), then fetch_add takes
+// the next slot. Run one at a time this is tail = max(tail, arrival) +
+// transfer; under contention it needs two atomics instead of a
+// compare-and-swap loop that every waiting warp retries.
+// Tail: load(), fetch_max(value), fetch_add(value) -> previous value.
+struct ChannelSlot {
+    std::uint64_t start;
+    std::uint64_t end;
+};
+template <class Tail>
+HBFSIM_HOST_DEVICE ChannelSlot reserve_channel(Tail& tail, std::uint64_t arrival_ns,
+                                               std::uint64_t transfer_ns)
+{
+    if (tail.load() < arrival_ns) {
+        tail.fetch_max(arrival_ns);
+    }
+    const auto start = tail.fetch_add(transfer_ns);
+    return {start, start > UINT64_MAX - transfer_ns ? UINT64_MAX : start + transfer_ns};
+}
+
+// A FAST-path wait reads only the GPU clock; the host liveness flags
+// (shutdown, fault) are read at most once per kLivenessPollIntervalNs of
+// waiting, the first time one interval after the wait began. A wait shorter
+// than one interval reads no host memory. The interval is 10 ms so that waits
+// of modeled HBF latencies (microseconds to milliseconds) never read host
+// memory: when thousands of warps wait at once their host reads are slow
+// enough to lengthen the waits themselves (a 200 us wait took about three
+// times as long with a 100 us interval on an RTX PRO 6000). A shutdown or
+// fault is still seen within about 10 ms; the request timeout bounds every
+// wait independently.
+inline constexpr std::uint64_t kLivenessPollIntervalNs = 10'000'000;
+// Longest single nap of a FAST-path wait (the PTX ISA caps one nanosleep at
+// about 1 ms anyway).
+inline constexpr std::uint32_t kWaitLivenessNapCapNs = 100'000;
+HBFSIM_HOST_DEVICE constexpr bool liveness_poll_due(
+    std::uint64_t now_ns, std::uint64_t& next_poll_ns) noexcept
+{
+    if (now_ns < next_poll_ns) {
+        return false;
+    }
+    next_poll_ns = now_ns > UINT64_MAX - kLivenessPollIntervalNs
+                       ? UINT64_MAX
+                       : now_ns + kLivenessPollIntervalNs;
+    return true;
 }
 
 HBFSIM_HOST_DEVICE constexpr std::uint64_t fast_service_ns(

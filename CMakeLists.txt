@@ -1,11 +1,52 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(HBFSim VERSION 0.1.2 LANGUAGES CXX)
+project(HBFSim VERSION 1.0.0 LANGUAGES CXX)
+
+# Optimised by default: with an empty build type nothing is compiled with -O,
+# and the launch gate, the vLLM extension and the PTX pass run on every kernel
+# launch.  Assertions stay on in every configuration because the CPU tests
+# check with assert(); no source under src/ or include/ uses assert().
+get_property(hbfsim_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT CMAKE_BUILD_TYPE AND NOT hbfsim_multi_config)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING
+        "Build type (Debug, Release, RelWithDebInfo, MinSizeRel); default Release" FORCE)
+endif()
+foreach(hbfsim_flags_config IN ITEMS RELEASE RELWITHDEBINFO MINSIZEREL)
+    string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_${hbfsim_flags_config}
+           "${CMAKE_CXX_FLAGS_${hbfsim_flags_config}}")
+endforeach()
 
 option(HBFSIM_ENABLE_CUDA "Build CUDA instrumentation and runtime components" ON)
 option(HBFSIM_ENABLE_MQSIM "Build the MQSim-backed host service" ON)
+# Correctness fixes, on by default.  Turn one off only to reproduce a number
+# recorded before the fix; docs/build/cpu-build-and-tests.md lists what each
+# one changes.
+option(HBFSIM_FIX_MQSIM_GC_PROGRESS
+       "Apply MQSim patches 0005 (first-read page bookkeeping) and 0006 (GC victim fallback) so writes to a nearly full plane complete"
+       ON)
+option(HBFSIM_FIX_CAPACITY_PROGRAM_CARRY
+       "Keep the modeled NAND Program of a dirty eviction when the fill after it fails"
+       ON)
+# The two MQSim patches used to have separate options; neither is enough on
+# its own, so they were merged into HBFSIM_FIX_MQSIM_GC_PROGRESS.
+foreach(hbfsim_replaced_fix IN ITEMS HBFSIM_FIX_LAZY_READ_MATERIALIZATION
+                                     HBFSIM_FIX_RGA_GC_PROGRESS_FALLBACK)
+    if(DEFINED ${hbfsim_replaced_fix})
+        message(WARNING "${hbfsim_replaced_fix} is ignored; use "
+                        "HBFSIM_FIX_MQSIM_GC_PROGRESS (currently ${HBFSIM_FIX_MQSIM_GC_PROGRESS})")
+        unset(${hbfsim_replaced_fix} CACHE)
+    endif()
+endforeach()
 option(HBFSIM_GATE_TEST_HOOKS "Enable tested CUDA launch gate ABI hooks" OFF)
-set(HBFSIM_GATE_CUDART_VERSION_MAP "" CACHE FILEPATH "CUDA runtime symbol version map for launch gate")
+# launch_gate.cpp binds its wrappers to the libcudart.so.12 and libcudart.so.13
+# symbol versions with .symver, so the gate links only with a version script
+# that defines those nodes.  An empty value falls back to the one in cmake/.
+set(HBFSIM_GATE_CUDART_VERSION_MAP "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cudart-versions.map"
+    CACHE FILEPATH "CUDA runtime symbol version map for launch gate")
+if(NOT HBFSIM_GATE_CUDART_VERSION_MAP)
+    set_property(CACHE HBFSIM_GATE_CUDART_VERSION_MAP PROPERTY VALUE
+                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cudart-versions.map")
+endif()
 option(HBFSIM_ENABLE_LLM_TESTS "Enable llama.cpp and vLLM integration tests" OFF)
 option(HBFSIM_ENABLE_TIMING_FUTURES "Build explicitly selected scalar TIMING futures" OFF)
 option(HBFSIM_ENABLE_EVAL_TOOLS "Build offline evaluation models and replay tools" OFF)
@@ -181,6 +222,12 @@ add_executable(hbfsim_hbm_cache_tests tests/cpu/hbm_cache_test.cpp)
 target_link_libraries(hbfsim_hbm_cache_tests PRIVATE hbfsim_core)
 add_test(NAME hbm_cache COMMAND hbfsim_hbm_cache_tests)
 
+find_package(Threads REQUIRED)
+add_executable(hbfsim_arch_pool_tests tests/cpu/arch_pool_test.cpp)
+target_link_libraries(hbfsim_arch_pool_tests PRIVATE hbfsim_core Threads::Threads)
+add_test(NAME arch_pool COMMAND hbfsim_arch_pool_tests)
+set_tests_properties(arch_pool PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_executable(hbfsim_vmm_tests tests/cpu/vmm_test.cpp)
 target_link_libraries(hbfsim_vmm_tests PRIVATE hbfsim_core)
 add_test(NAME vmm COMMAND hbfsim_vmm_tests)
@@ -196,6 +243,11 @@ target_link_options(
 add_test(
     NAME capacity_page_service COMMAND hbfsim_capacity_page_service_tests
 )
+add_executable(hbfsim_capacity_program_obligations_tests
+    tests/cpu/capacity_program_obligations_test.cpp)
+target_link_libraries(hbfsim_capacity_program_obligations_tests PRIVATE hbfsim_core)
+add_test(NAME capacity_program_obligations COMMAND hbfsim_capacity_program_obligations_tests)
+set_tests_properties(capacity_program_obligations PROPERTIES TIMEOUT 10)
 
 add_executable(
     hbfsim_capacity_handoff_tests tests/cpu/capacity_handoff_test.cpp
@@ -369,7 +421,7 @@ if(BUILD_TESTING)
         COMMAND
             "${HBFSIM_PYTHON3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_bpftime_patch.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/patches/bpftime/0001-exact-module-load-provenance.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/patches/bpftime/0002-supported-weights-from-ec26.patch"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bpftime"
     )
     add_test(
@@ -407,7 +459,7 @@ if(BUILD_TESTING)
             "${HBFSIM_PYTHON3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_run_with_bpftime.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_with_bpftime.sh"
-            "${CMAKE_CURRENT_SOURCE_DIR}/patches/bpftime/0001-exact-module-load-provenance.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/patches/bpftime"
     )
 endif()
 
@@ -475,31 +527,33 @@ if(TARGET PkgConfig::LIBBPF AND HBFSIM_CLANG_EXECUTABLE)
         VERBATIM
     )
     add_custom_target(hbfsim_llama_probe ALL DEPENDS "${HBFSIM_LLAMA_PROBE}")
-    set(HBFSIM_LLAMA_PROBE_PTX "${CMAKE_BINARY_DIR}/hbfsim_llama_probe.ptx")
-    add_custom_command(
-        OUTPUT "${HBFSIM_LLAMA_PROBE_PTX}"
-        COMMAND
-            "${CMAKE_CUDA_COMPILER}" --ptx
-            "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama_cpp/hbfsim_llama_probe.cu"
-            -std=c++17 "--gpu-architecture=compute_${HBFSIM_CUDA_ARCHITECTURE}"
-            -o "${HBFSIM_LLAMA_PROBE_PTX}"
-        DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama_cpp/hbfsim_llama_probe.cu"
-        VERBATIM
-    )
-    add_custom_target(
-        hbfsim_llama_probe_ptx ALL DEPENDS "${HBFSIM_LLAMA_PROBE_PTX}"
-    )
-    add_library(
-        hbfsim_llama_probe_module SHARED
-        adapters/llama_cpp/hbfsim_llama_probe.cu
-    )
-    set_target_properties(
-        hbfsim_llama_probe_module PROPERTIES
-        OUTPUT_NAME hbfsim_llama_probe
-        CUDA_ARCHITECTURES "${HBFSIM_CUDA_ARCHITECTURE}"
-        POSITION_INDEPENDENT_CODE ON
-    )
+    if(HBFSIM_ENABLE_CUDA)
+        set(HBFSIM_LLAMA_PROBE_PTX "${CMAKE_BINARY_DIR}/hbfsim_llama_probe.ptx")
+        add_custom_command(
+            OUTPUT "${HBFSIM_LLAMA_PROBE_PTX}"
+            COMMAND
+                "${CMAKE_CUDA_COMPILER}" --ptx
+                "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama_cpp/hbfsim_llama_probe.cu"
+                -std=c++17 "--gpu-architecture=compute_${HBFSIM_CUDA_ARCHITECTURE}"
+                -o "${HBFSIM_LLAMA_PROBE_PTX}"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama_cpp/hbfsim_llama_probe.cu"
+            VERBATIM
+        )
+        add_custom_target(
+            hbfsim_llama_probe_ptx ALL DEPENDS "${HBFSIM_LLAMA_PROBE_PTX}"
+        )
+        add_library(
+            hbfsim_llama_probe_module SHARED
+            adapters/llama_cpp/hbfsim_llama_probe.cu
+        )
+        set_target_properties(
+            hbfsim_llama_probe_module PROPERTIES
+            OUTPUT_NAME hbfsim_llama_probe
+            CUDA_ARCHITECTURES "${HBFSIM_CUDA_ARCHITECTURE}"
+            POSITION_INDEPENDENT_CODE ON
+        )
+    endif()
     set(HBFSIM_VLLM_PROBE "${CMAKE_BINARY_DIR}/vllm_fused_moe_probe.bpf.o")
     add_custom_command(
         OUTPUT "${HBFSIM_VLLM_PROBE}"
@@ -581,6 +635,7 @@ if(CUDAToolkit_FOUND)
                 "-DHBFSIM_ENABLE_EVAL_FUTURE_DELAY_DIAGNOSTIC=$<BOOL:${HBFSIM_BUILD_C6_FUTURE_DELAY_DIAGNOSTIC}>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda_runtime/device/hbf_device.cu"
                 -o "${HBFSIM_DEVICE_PTX}"
+                -MD -MF "${HBFSIM_DEVICE_PTX}.d"
             COMMAND
                 "${CMAKE_COMMAND}" "-DINPUT=${HBFSIM_DEVICE_PTX}"
                 "-DOUTPUT=${HBFSIM_DEVICE_PTX_HEADER}" -P
@@ -591,6 +646,7 @@ if(CUDAToolkit_FOUND)
                 "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/control_flags.hpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/timing_future_abi.hpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedDevicePtx.cmake"
+            DEPFILE "${HBFSIM_DEVICE_PTX}.d"
             VERBATIM
         )
         add_custom_target(
@@ -622,13 +678,11 @@ if(CUDAToolkit_FOUND)
 
     add_library(hbfsim_launch_gate SHARED src/cuda_runtime/launch_gate.cpp)
     target_link_libraries(hbfsim_launch_gate PRIVATE hbfsim_core ${CMAKE_DL_LIBS} OpenSSL::Crypto CUDA::cudart CUDA::cuda_driver)
-    if(HBFSIM_GATE_CUDART_VERSION_MAP)
-        if(NOT EXISTS "${HBFSIM_GATE_CUDART_VERSION_MAP}")
-            message(FATAL_ERROR "HBFSIM_GATE_CUDART_VERSION_MAP does not exist: ${HBFSIM_GATE_CUDART_VERSION_MAP}")
-        endif()
-        target_link_options(hbfsim_launch_gate PRIVATE "LINKER:--version-script=${HBFSIM_GATE_CUDART_VERSION_MAP}")
-        set_property(TARGET hbfsim_launch_gate APPEND PROPERTY LINK_DEPENDS "${HBFSIM_GATE_CUDART_VERSION_MAP}")
+    if(NOT EXISTS "${HBFSIM_GATE_CUDART_VERSION_MAP}")
+        message(FATAL_ERROR "HBFSIM_GATE_CUDART_VERSION_MAP does not exist: ${HBFSIM_GATE_CUDART_VERSION_MAP}")
     endif()
+    target_link_options(hbfsim_launch_gate PRIVATE "LINKER:--version-script=${HBFSIM_GATE_CUDART_VERSION_MAP}")
+    set_property(TARGET hbfsim_launch_gate APPEND PROPERTY LINK_DEPENDS "${HBFSIM_GATE_CUDART_VERSION_MAP}")
     target_include_directories(
         hbfsim_launch_gate
         PRIVATE
@@ -914,7 +968,33 @@ if(HBFSIM_ENABLE_MQSIM)
         daemon_protocol_test PRIVATE HBFSIM_TEST_MQSIM_ENABLED=1
     )
 
+    if(BUILD_TESTING)
+        add_executable(mqsim_lazy_read_test tests/integration/mqsim_lazy_read_test.cpp)
+        target_link_libraries(mqsim_lazy_read_test PRIVATE hbfsim_core)
+        add_test(NAME mqsim_lazy_read COMMAND mqsim_lazy_read_test)
+        add_test(NAME mqsim_gc_progress_written COMMAND mqsim_lazy_read_test written)
+        add_test(NAME mqsim_gc_progress_cold_read COMMAND mqsim_lazy_read_test cold-read)
+        set_tests_properties(mqsim_lazy_read mqsim_gc_progress_written mqsim_gc_progress_cold_read
+            PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+        if(NOT HBFSIM_FIX_MQSIM_GC_PROGRESS)
+            # Without the fix the 17th overwrite never completes; these tests
+            # then prove that the switch really turns the fix off.
+            set_tests_properties(mqsim_lazy_read mqsim_gc_progress_written mqsim_gc_progress_cold_read
+                PROPERTIES WILL_FAIL TRUE)
+        endif()
+        add_executable(mqsim_gc_no_eligible_test tests/integration/mqsim_gc_no_eligible_test.cpp)
+        target_link_libraries(mqsim_gc_no_eligible_test PRIVATE hbfsim_core)
+        add_test(NAME mqsim_gc_no_eligible COMMAND mqsim_gc_no_eligible_test)
+        set_tests_properties(mqsim_gc_no_eligible PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
+    endif()
+
     add_executable(mqsim_online_test tests/integration/mqsim_online_test.cpp)
+    add_executable(capacity_program_bootstrap_test tests/integration/capacity_program_bootstrap_test.cpp)
+    target_link_libraries(capacity_program_bootstrap_test PRIVATE hbfsim_core)
+    add_test(NAME capacity_program_bootstrap
+        COMMAND capacity_program_bootstrap_test $<TARGET_FILE:hbfsimd>)
+    set_tests_properties(capacity_program_bootstrap PROPERTIES TIMEOUT 20)
     target_link_libraries(mqsim_online_test PRIVATE hbfsim_core)
     add_test(NAME mqsim_online COMMAND mqsim_online_test)
     set_tests_properties(
@@ -1311,3 +1391,12 @@ if(HBFSIM_ENABLE_UCIE)
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
 endif()
+
+# Components register their sources and tests in cmake/packages/<name>.cmake.
+# Every file there is included here, in name order, after all core targets exist.
+file(GLOB HBFSIM_PACKAGE_CMAKE_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/packages/*.cmake")
+list(SORT HBFSIM_PACKAGE_CMAKE_FILES)
+foreach(hbfsim_package_file IN LISTS HBFSIM_PACKAGE_CMAKE_FILES)
+    include("${hbfsim_package_file}")
+endforeach()

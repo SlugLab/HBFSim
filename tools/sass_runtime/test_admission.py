@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""CPU tests of the recovered-kernel admission tool (no GPU needed)."""
+
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admission  # noqa: E402
+
+
+def words(*values):
+    return b''.join(struct.pack('<Q', v) for v in values)
+
+
+class Relocate(unittest.TestCase):
+    BUFFERS = [
+        {'name': 'input', 'historical_base': '0x7000', 'bytes': 0x100},
+        {'name': 'out', 'historical_base': '0x7100', 'bytes': 0x40},
+    ]
+
+    def test_pointers_move_with_their_offset_and_scalars_stay(self):
+        template = words(0x7000, 0x7010, 0x2a, 0x7120)
+        packed, moved = admission.relocate(template, self.BUFFERS, {'input': 0x900000, 'out': 0xA00000})
+        self.assertEqual(struct.unpack('<4Q', packed), (0x900000, 0x900010, 0x2a, 0xA00020))
+        self.assertEqual([m['buffer'] for m in moved], ['input', 'input', 'out'])
+
+    def test_end_pointer_of_one_buffer_that_is_the_base_of_the_next_goes_to_the_next(self):
+        packed, _ = admission.relocate(words(0x7100), self.BUFFERS, {'input': 0x900000, 'out': 0xA00000})
+        self.assertEqual(struct.unpack('<Q', packed)[0], 0xA00000)
+
+    def test_end_pointer_without_neighbour_stays_an_end_pointer(self):
+        packed, _ = admission.relocate(words(0x7140), self.BUFFERS, {'input': 0x900000, 'out': 0xA00000})
+        self.assertEqual(struct.unpack('<Q', packed)[0], 0xA00040)
+
+    def test_overlapping_buffers_are_rejected(self):
+        buffers = self.BUFFERS + [{'name': 'alias', 'historical_base': '0x7080', 'bytes': 0x100}]
+        with self.assertRaisesRegex(ValueError, 'lies in buffers'):
+            admission.relocate(words(0x7090), buffers, {'input': 1, 'out': 2, 'alias': 3})
+
+
+class Domain(unittest.TestCase):
+    def test_domain_masks_pointer_slots_and_keeps_scalars(self):
+        template = words(0x7000, 0x2a, 0x7100)
+        _, moved = admission.relocate(template, Relocate.BUFFERS, {'input': 0x900000, 'out': 0xA00000})
+        domain = admission.launch_domain(template, moved, [8, 1, 1], [256, 1, 1], 0)
+        self.assertEqual(domain['pointer_offsets'], [0, 16])
+        self.assertEqual(bytes.fromhex(domain['parameters_hex']), words(0, 0x2a, 0))
+        self.assertEqual((domain['grid'], domain['block'], domain['shared_bytes']), ([8, 1, 1], [256, 1, 1], 0))
+
+
+class Decision(unittest.TestCase):
+    def test_accepted_lift_with_equal_bytes_is_admitted(self):
+        self.assertEqual(admission.decide(0, [], 'passed'), (True, 'lifter accepted; byte-equal'))
+
+    def test_semantic_proof_and_domain_reasons_are_answered_by_the_byte_test(self):
+        admitted, why = admission.decide(1, ['REQUIRES_SEMANTIC_PROOF', 'DOMAIN_RESTRICTED_REQUIRED'], 'passed')
+        self.assertTrue(admitted, why)
+
+    def test_unsupported_instruction_is_never_admitted(self):
+        admitted, why = admission.decide(1, ['REQUIRES_SEMANTIC_PROOF', 'UPSTREAM_UNSUPPORTED'], 'passed')
+        self.assertFalse(admitted)
+        self.assertIn('UPSTREAM_UNSUPPORTED', why)
+
+    def test_byte_difference_is_never_admitted(self):
+        self.assertFalse(admission.decide(0, [], 'failed')[0])
+
+
+class Arguments(unittest.TestCase):
+    def test_split_aggregate_receives_the_same_bytes(self):
+        packed = bytes(range(16))
+        whole = admission.slice_arguments(packed, [(0, 16)])
+        split = admission.slice_arguments(packed, [(0, 8), (8, 4), (12, 4)])
+        self.assertEqual(b''.join(split), whole[0])
+
+    def test_recovered_parameter_outside_the_original_bytes_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            admission.slice_arguments(bytes(8), [(0, 8), (8, 4)])
+
+
+class Compare(unittest.TestCase):
+    def test_equal_buffers(self):
+        self.assertIsNone(admission.first_difference(b'abc', b'abc'))
+
+    def test_first_differing_byte_and_count(self):
+        self.assertEqual(admission.first_difference(b'\x00\x01\x02\x03', b'\x00\x09\x02\x07'),
+                         (1, 1, 9, 2))
+
+
+class Inputs(unittest.TestCase):
+    def test_same_seed_same_bytes_other_seed_other_bytes(self):
+        a = admission.fill_bytes({'kind': 'bf16'}, 1, 'x', 4096)
+        self.assertEqual(a, admission.fill_bytes({'kind': 'bf16'}, 1, 'x', 4096))
+        self.assertNotEqual(a, admission.fill_bytes({'kind': 'bf16'}, 2, 'x', 4096))
+
+    def test_bf16_values_are_finite_and_bounded(self):
+        data = admission.fill_bytes({'kind': 'bf16'}, 7, 'w', 8192)
+        for i in range(0, len(data), 2):
+            bits = struct.unpack_from('<H', data, i)[0]
+            value = struct.unpack('<f', struct.pack('<I', bits << 16))[0]
+            self.assertTrue(2.0 ** -7 <= abs(value) < 8.0, value)
+
+    def test_integer_range(self):
+        data = admission.fill_bytes({'kind': 'int64_range', 'low': 3, 'high': 9}, 1, 'i', 800)
+        values = struct.unpack('<100q', data)
+        self.assertTrue(all(3 <= v < 9 for v in values))
+
+
+class Placement(unittest.TestCase):
+    GRAN = 2 << 20
+
+    def test_plain_buffer_has_guards_inside_the_mapping(self):
+        size = 1000
+        reserve = admission.reservation_bytes(size, self.GRAN, False)
+        base, start, length = admission.placement(0x7f0000000000, reserve, size, self.GRAN, False)
+        self.assertLessEqual(start, base - admission.GUARD_BYTES)
+        self.assertGreaterEqual(start + length, base + size + admission.GUARD_BYTES)
+
+    def test_straddling_buffer_contains_a_4gib_boundary(self):
+        for size in (64, 4096, 3 << 20, 600 << 20):
+            start = 0x7f0000200000
+            reserve = admission.reservation_bytes(size, self.GRAN, True)
+            base, mstart, length = admission.placement(start, reserve, size, self.GRAN, True)
+            self.assertNotEqual(base // admission.FOUR_GIB, (base + size - 1) // admission.FOUR_GIB, size)
+            self.assertEqual(base % (256 if size >= 512 else 16), 0)
+            self.assertLessEqual(mstart, base - admission.GUARD_BYTES)
+            self.assertGreaterEqual(mstart + length, base + size + admission.GUARD_BYTES)
+            self.assertLessEqual(mstart + length, start + reserve)
+
+
+class Record(unittest.TestCase):
+    # recovered-variants.json as tools/sass_runtime/instrument.py writes it:
+    # entries are keyed by 'kernel' and 'recovered_ptx_sha256'.
+    def variants(self, tmp):
+        path = Path(tmp) / 'recovered-variants.json'
+        path.write_text(json.dumps({'schema': 'hbfsim.sass_recovered_variants.v1', 'variants': [
+            {'kernel': 'k', 'recovered_ptx_sha256': 'aa', 'source_image_sha256': 'cc'},
+            {'kernel': 'k', 'recovered_ptx_sha256': 'bb', 'source_image_sha256': 'cc'}]}))
+        return path
+
+    def result(self, status, **extra):
+        return dict({'schema': admission.RESULT_SCHEMA, 'kernel': 'k', 'recovered_ptx_sha256': 'bb',
+                     'image_sha256': 'cc', 'status': status, 'case': 'c',
+                     'domain': {'grid': [1, 1, 1]}, 'parameter_byte_map': [{'source_offset': 0, 'bytes': 8}],
+                     'input_sets': [{'name': 'seed1', 'seed': 1, 'status': status}]}, **extra)
+
+    def test_passed_result_admits_its_domain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.variants(tmp)
+            self.assertEqual(admission.record_results(path, [self.result('passed')]), 1)
+            written = json.loads(path.read_text())['variants']
+        self.assertNotIn('admission', written[0])
+        self.assertEqual(written[1]['admission']['status'], 'passed')
+        self.assertEqual(written[1]['admission']['domains'], [{'grid': [1, 1, 1]}])
+        self.assertEqual(written[1]['admission']['parameter_byte_map'], [{'source_offset': 0, 'bytes': 8}])
+
+    def test_unsupported_lifter_reason_is_not_admitted_even_with_equal_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.variants(tmp)
+            admission.record_results(path, [self.result('passed', lifter_rc=1,
+                                                        lifter_reason_codes=['UPSTREAM_UNSUPPORTED'])])
+            entry = json.loads(path.read_text())['variants'][1]
+        self.assertEqual(entry['admission']['status'], 'failed')
+        self.assertEqual(entry['admission']['domains'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

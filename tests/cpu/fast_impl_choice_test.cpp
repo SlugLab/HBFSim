@@ -1,0 +1,90 @@
+// Which FAST implementation a run gets (include/hbfsim/fast_impl.hpp):
+// settle by default, the helper when asked for, and the helper with a
+// recorded reason when the run's profile is one settle mode cannot model.
+#include <hbfsim/fast_impl.hpp>
+#include <hbfsim/profile.hpp>
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#define CHECK(condition)                                                       \
+    do {                                                                       \
+        if (!(condition)) {                                                    \
+            std::fprintf(stderr, "CHECK failed at line %d: %s\n", __LINE__,    \
+                         #condition);                                          \
+            std::exit(1);                                                      \
+        }                                                                      \
+    } while (false)
+
+namespace fi = hbfsim::fast_impl;
+
+namespace {
+
+std::string refusal(const char* relative)
+{
+    const auto profile = hbfsim::load_profile(std::string(HBFSIM_SOURCE_DIR) + "/" + relative);
+    const auto* reason = fi::profile_refusal(profile);
+    return reason == nullptr ? std::string{} : std::string{reason};
+}
+
+}  // namespace
+
+int main()
+{
+    // Profiles settle models: one pool, per-launch page filter, no HBM cache.
+    CHECK(refusal("configs/profiles/arch/a3.json").empty());
+    CHECK(refusal("configs/profiles/arch/a2.json").empty());
+    // Profiles it does not: an HBM cache in front of the pool, no pools
+    // (the legacy single channel of the flash profile), no charge filter.
+    CHECK(refusal("configs/profiles/arch/a1.json") == "hbm_cache");
+    CHECK(refusal("configs/profiles/arch/nvme-4x20.json") == "hbm_cache");
+    CHECK(refusal("configs/profiles/hbf-flash-application16k-2tib.json") == "no_architecture_pools");
+    CHECK(refusal("configs/profiles/arch/a0.json") == "no_architecture_pools");
+
+    // The choice: HBFSIM_FAST_IMPL=helper or settle wins; unset (or "auto")
+    // means settle when HBFSIM_FAST_PROFILE names a profile settle models.
+    CHECK(!fi::choose("helper", nullptr, true).settle);
+    CHECK(fi::choose("helper", nullptr, true).reason == std::string{"requested"});
+    CHECK(fi::choose("settle", "hbm_cache", true).settle);
+    CHECK(fi::choose("settle", nullptr, false).settle);
+    CHECK(fi::choose(nullptr, nullptr, true).settle);
+    CHECK(fi::choose("", nullptr, true).settle);
+    CHECK(fi::choose("auto", nullptr, true).settle);
+    CHECK(!fi::choose(nullptr, "hbm_cache", true).settle);
+    CHECK(fi::choose(nullptr, "hbm_cache", true).reason == std::string{"hbm_cache"});
+    CHECK(!fi::choose("auto", "no_architecture_pools", true).settle);
+    // No profile named: the helper (the launcher may run any profile or a
+    // reference-timing model).
+    CHECK(!fi::choose(nullptr, nullptr, false).settle);
+    CHECK(fi::choose(nullptr, nullptr, false).reason == std::string{"no_fast_profile"});
+    // The runtime reports a refusal when settle kernels may meet it: not
+    // when the helper was requested, and not when the pass was given the
+    // profile and fell back for the same profile-level reason.
+    CHECK(!fi::settle_expected(nullptr, nullptr, "hbm_cache"));
+    CHECK(!fi::settle_expected(nullptr, nullptr, "range_page_bytes_differ_from_pool"));
+    CHECK(!fi::settle_expected("helper", nullptr, "hbm_cache"));
+    CHECK(!fi::settle_expected(nullptr, "/p/a1.json", "hbm_cache"));
+    CHECK(!fi::settle_expected("auto", "/p/flash.json", "no_architecture_pools"));
+    CHECK(fi::settle_expected("settle", "/p/a1.json", "hbm_cache"));
+    // A range-level refusal is not decided from the profile: the pass used
+    // settle, so the runtime reports it.
+    CHECK(fi::settle_expected(nullptr, "/p/a3.json", "range_page_bytes_differ_from_pool"));
+    // One snapshot word (ControlSnapshotHead::fast_area_address), two users:
+    // the runtime must hand it to the implementation the pass emitted. With
+    // the profile named and HBFSIM_FAST_IMPL unset the pass emits settle
+    // code, so settle owns the word even when HBFSIM_FAST_PREFILTER is set.
+    CHECK(!fi::prefilter_owns_fast_area("2", fi::choose(nullptr, nullptr, true)));
+    CHECK(!fi::prefilter_owns_fast_area("1", fi::choose("auto", nullptr, true)));
+    CHECK(!fi::prefilter_owns_fast_area("2", fi::choose("settle", nullptr, false)));
+    // The helper path with the pre-filter requested: the pre-filter owns it.
+    CHECK(fi::prefilter_owns_fast_area("2", fi::choose("helper", nullptr, true)));
+    CHECK(fi::prefilter_owns_fast_area("1", fi::choose(nullptr, "hbm_cache", true)));
+    CHECK(fi::prefilter_owns_fast_area("2", fi::choose(nullptr, nullptr, false)));
+    // No pre-filter requested (unset, empty, other values): never.
+    CHECK(!fi::prefilter_owns_fast_area(nullptr, fi::choose("helper", nullptr, true)));
+    CHECK(!fi::prefilter_owns_fast_area("", fi::choose("helper", nullptr, true)));
+    CHECK(!fi::prefilter_owns_fast_area("0", fi::choose("helper", nullptr, true)));
+    std::puts("fast_impl_choice: all checks passed");
+    return 0;
+}

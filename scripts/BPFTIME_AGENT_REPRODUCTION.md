@@ -7,7 +7,7 @@ bpftime commit `ec26daecc8e787fb80fd95dd596a576404a5e36e` and applies
 It then applies `patches/bpftime/0003-supported-weights-ptx-compatibility.patch`
 for target/PTX version compatibility and complete compiler diagnostics. The
 script verifies both patch hashes and records their order and the resulting
-source inputs. Do not first apply the ordinary `0001` patch. The script clones all recursively
+source inputs. Do not first apply the archived `0001` patch. The script clones all recursively
 pinned submodule commits from a local, populated bpftime source and rejects
 missing, dirty, or mismatched submodule objects. It does not modify that source.
 
@@ -40,12 +40,12 @@ header referenced by the lock are included under
 them to their pinned paths if absent and refuses to replace different files.
 On a host with different absolute toolchain paths, create and validate a new
 lock profile first; changing the paths is not equivalent to this tested build.
-The older `scripts/build_patched_bpftime.sh`
-belongs to the pre-integration patch profile and is not this build entry.
-
-That ordinary builder has its own ordered `0001` plus
-`0002-ptx-target-compatibility-and-diagnostics.patch` profile. The two profiles
-preserve different binding implementations and must not be combined. Both use
+`scripts/build_patched_bpftime.sh` is not this build entry: it applies every
+`patches/bpftime/*.patch` in name order, which starts with the same two patches
+and continues with any later ones.
+The former ordinary profile (`0001` plus
+`0002-ptx-target-compatibility-and-diagnostics.patch`) is kept unapplied in
+`patches/bpftime/archive/`; it must not be combined with this series. Both use
 the same PTX metadata rules. The compatibility fix preserves higher PTX versions
 and required target suffixes; it does not rewrite kernel instructions.
 

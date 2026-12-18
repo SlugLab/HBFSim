@@ -23,7 +23,9 @@ from run_manifest import artifact_inventory, atomic_json, environment_snapshot, 
 from run_matrix import FailedRun, InterruptedRun, run_child
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-GPU_UUID = "GPU-f07ea2df-1b6f-9a02-b534-5090abf3c174"
+# UUID of the GPU the diagnostic was reviewed on (nvidia-smi -L); the run is
+# pinned to it through CUDA_VISIBLE_DEVICES.
+GPU_UUID = os.environ.get("HBFSIM_ABBA_GPU_UUID", "")
 SEQUENCE = ((0, "A_D0", 2), (500, "B_D500", 3),
             (500, "B_D500", 4), (0, "A_D0", 5))
 PAIRS = ((0, 1), (3, 2))  # Each tuple is (zero launch, adjacent target launch).
@@ -258,6 +260,9 @@ def execute(out: pathlib.Path, build: pathlib.Path, profile: pathlib.Path,
             gpu_uuid: str, expected_head: str, diagnostic_blocks: int = 1) -> dict:
     diagnostic_geometry(diagnostic_blocks)
     require_source_state(expected_head)
+    if not GPU_UUID:
+        raise ValueError("ABBA diagnostic requires the reviewed GPU UUID; "
+                         "set HBFSIM_ABBA_GPU_UUID")
     if gpu_uuid != GPU_UUID:
         raise ValueError("ABBA diagnostic requires the reviewed GPU UUID")
     out = out.resolve()

@@ -1,4 +1,57 @@
-# Optional recovered-kernel runtime
+# SASS recovery and instrumentation
+
+## Compile a PTX or mixed kernel
+
+Run from the repository root. The example reads a word with SASS, increments it in PTX and writes it back with SASS. Each memory operation goes through the synchronous HBF pass.
+
+```sh
+python3 tools/sass_runtime/instrument.py tools/sass_runtime/examples/mixed-increment.ptx -o increment-out
+```
+
+The new output directory contains `stitched.ptx` for inspection, `instrumented.ptx` with the real device helper and `instrumented.cubin` for the selected GPU architecture. `manifest.json` records native and recovered entries, inline blocks, rewritten access sites and binary ABI checks. The command runs on a CPU host with the CUDA compilation tools. GPU execution, binding an HBF control block and serving a registered range are runtime steps. A successful assembly checks syntax and linkage. Recovered code still requires a numerical comparison on the target GPU.
+
+| Input | Handling |
+| --- | --- |
+| Native PTX module | All supported explicit global loads and stores in entries and device functions go through the same pass. |
+| PTX with inline SASS | Each block is lifted at its original position with explicit live-in and live-out registers. |
+| Headerless PTX or mixed body | Use `--format ptx-body --sm sm_120`. The tool wraps a self-contained body in a parameterless entry. Use a complete PTX entry for a kernel that takes arguments. |
+| Headerless SASS body | Use `--format sass-body --sm sm_120 --entry name` with one instruction per line. Supply the whole kernel when its recovered parameters are inferred from constant-bank loads. |
+| Single-image `cuobjdump --dump-sass` text | Each named function is recovered as an entry. Text alone carries insufficient metadata to check the original binary launch ABI. |
+| CUDA cubin | The tool disassembles the binary and checks launch symbols and parameter layouts against the assembled output. |
+| CUDA fatbin | For the exact selected SM, the tool keeps the available PTX and recovers missing kernel entries from cubin. Specify `--sm` for multi-architecture containers. Multiple PTX members for the selected SM can be joined when their headers match and they contain only self-contained, uniquely named kernel entries. Multiple modules with cross-member references, file-level data, device functions or debug directives require separate linking. Duplicate cubin entries are rejected. |
+
+Inline blocks start with `.sass_begin` and end with `.sass_end` on their own lines. Bindings refer to already declared PTX registers. For instance, `in(R2:R3=%rdAddr) out(R4=%word)` splits a 64-bit input across two SASS registers and returns one 32-bit result to PTX. List one SASS instruction per line. cuobjdump PCs and encodings may be retained. Direct branches can target instructions within the same block. Each block has private registers and labels, so consecutive blocks can reuse the same SASS PCs. A branch leaving a block or a missing live-in produces an error. Physical register numbers alone cannot identify the surrounding PTX virtual registers. [Complete mixed kernel](examples/mixed-increment.ptx)
+
+The pass covers supported scalar and vector `ld.global` and `st.global` forms. The tool rejects unsupported accesses such as global atomics and uncovered async copies, as well as SASS forms that the current lifter cannot represent. Explicit parameter, local, shared and constant-space accesses stay outside the HBF site count. Final artifacts appear together after assembly and the applicable ABI checks succeed.
+
+### Build the host tools
+
+With the project's CUDA build dependencies and a CUDA toolkit for the selected SM installed, build the pass with its device helper. Set `HBFSIM_CUDA_ROOT` to that toolkit. Build the lifter in `sass/lifter/` with the same configuration.
+
+```sh
+HBFSIM_ENABLE_CUDA=ON HBFSIM_ENABLE_MQSIM=OFF HBFSIM_ENABLE_SASS_LIFTER=ON HBFSIM_CUDA_ARCHITECTURES=120 ./scripts/bootstrap.sh
+cmake --build build --target ptxpass_hbf ptxpass_hbf_plugin hbfsim_sass_lifter
+export PATH="$HBFSIM_CUDA_ROOT/bin:$PATH"
+```
+
+The CLI accepts explicit tool paths via `--ptxpass`, `--lifter`, `--ptxas` and `--cuobjdump`. Native PTX needs only the pass and assembler. Use `-` as the input filename to read from stdin. Select the exact target when the fatbin contains several architectures.
+
+```sh
+python3 tools/sass_runtime/instrument.py kernels.fatbin --sm sm_120 -o recovered-out
+```
+
+To run the integration checks against those tools, execute the command below. Add `--gpu` on an `sm_120` GPU with CuPy to load and launch the copy kernels and check their output on ordinary device memory.
+
+```sh
+python3 tests/integration/test_mixed_instrument.py \
+    --ptxpass build/src/ptxpass_hbf/ptxpass_hbf \
+    --lifter build/sass-lifter/release/hbfsim_sass_recovery_diagnostic \
+    --ptxas "$HBFSIM_CUDA_ROOT/bin/ptxas" --cuobjdump "$HBFSIM_CUDA_ROOT/bin/cuobjdump"
+```
+
+To write the files a run needs to bind recovered kernels, add `--runtime-out DIR`; see [SASS recovery](../../docs/reference/sass-recovery.md#runtime-files).
+
+## Optional recovered-kernel runtime
 
 Ordinary runs default to `HBFSIM_ENABLE_SASS_LIFTER=0`. This leaves native PTX
 instrumentation available. The research entry `scripts/run_with_sass_research.sh`

@@ -7,7 +7,7 @@ They were moved out of the README so that the README keeps only the option table
 
 `bootstrap.sh` directly forwards three of the options in the README table: CUDA, MQSim, and LLM tests; the other options are configured through `cmake -D...`. There are also test and diagnostic switches; see [CMakeLists.txt](../../CMakeLists.txt).
 
-**SASS recovery** is a runtime choice: the ordinary entry point defaults to `HBFSIM_ENABLE_SASS_LIFTER=0`, and the research entry point `scripts/run_with_sass_research.sh` enables SASS recovery by default. [Usage notes](../../tools/sass_runtime/README.md). **EQ3** is likewise an optional module; for how to enable EQ3, see the [module documentation](../eq3_thermal/README.md).
+**SASS recovery** is a runtime choice: the ordinary entry point defaults to `HBFSIM_ENABLE_SASS_LIFTER=0`, and the research entry point `scripts/run_with_sass_research.sh` enables SASS recovery by default. [Usage notes](../../tools/sass_runtime/README.md). **EQ3** is likewise an optional module; for how to enable EQ3, see the [module documentation](../eq3_thermal/README.md). The thermal interface that the daemon links by default, and its default implementation, are described in [Thermal interface in the daemon](thermal.md).
 
 ## Profiles
 

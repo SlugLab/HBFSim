@@ -3,6 +3,9 @@
 #endif
 #include "control_layout.hpp"
 #include "request_dispatcher.hpp"
+#if defined(HBFSIM_ENABLE_THERMAL_HOOK)
+#include "thermal_hook.hpp"
+#endif
 
 #if defined(HBFSIM_ENABLE_UCIE_BACKEND)
 #include "ucie_backend_adapter.hpp"
@@ -46,6 +49,7 @@ struct Arguments {
     std::string ucie_placement_manifest;
     std::string ucie_wait_mode;
     int control_fd{-1};
+    int capacity_program_fd{-1};
 };
 
 Arguments parse_arguments(int argc, char** argv)
@@ -70,6 +74,14 @@ Arguments parse_arguments(int argc, char** argv)
             result.ucie_placement_manifest = argv[index + 1];
         } else if (option == "--ucie-wait-mode") {
             result.ucie_wait_mode = argv[index + 1];
+        } else if (option == "--capacity-program-fd") {
+            std::size_t consumed=0;
+            const auto value=std::stoll(argv[index+1], &consumed, 10);
+            if (result.capacity_program_fd >= 0 ||
+                consumed != std::string(argv[index+1]).size() ||
+                value < 0 || value > std::numeric_limits<int>::max())
+                throw std::invalid_argument("invalid capacity Program fd");
+            result.capacity_program_fd=static_cast<int>(value);
         } else if (option == "--control-fd") {
             std::size_t consumed = 0;
             const auto value = std::stoll(argv[index + 1], &consumed, 10);
@@ -135,6 +147,9 @@ int main(int argc, char** argv)
 {
     void* mapping = MAP_FAILED;
     std::size_t mapping_bytes = 0;
+    void* program_mapping=MAP_FAILED;
+    std::size_t program_bytes=0;
+    int program_fd=-1;
     try {
         const auto arguments = parse_arguments(argc, argv);
         const auto profile = hbfsim::load_profile(arguments.profile);
@@ -167,6 +182,30 @@ int main(int argc, char** argv)
         if (!control.valid()) {
             throw std::runtime_error("invalid control region ABI");
         }
+        hbfsim::host_service::CapacityProgramObligationTable program_table;
+        auto* programs=static_cast<hbfsim::host_service::CapacityProgramObligationTable*>(nullptr);
+        if (arguments.capacity_program_fd >= 0) {
+#if !defined(HBFSIM_ENABLE_MQSIM_RUNTIME)
+            throw std::invalid_argument("capacity Program protocol requires MQSim");
+#endif
+            if (arguments.backend != "legacy-hbf" || !control.header()->request_timeout_ns)
+                throw std::invalid_argument("unsupported capacity Program backend/deadline");
+            program_fd=arguments.capacity_program_fd;
+            struct stat program_stat{};
+            program_bytes=hbfsim::host_service::CapacityProgramObligationTable::region_bytes(
+                control.header()->page_capacity);
+            const auto program_seals=::fcntl(program_fd,F_GET_SEALS);
+            if (::fstat(program_fd,&program_stat) || !S_ISREG(program_stat.st_mode) ||
+                program_stat.st_size!=static_cast<off_t>(program_bytes) ||
+                program_seals<0 || (program_seals&required_seals)!=required_seals)
+                throw std::invalid_argument("invalid capacity Program mapping");
+            program_mapping=::mmap(nullptr,program_bytes,PROT_READ|PROT_WRITE,MAP_SHARED,program_fd,0);
+            if (program_mapping==MAP_FAILED) throw std::runtime_error("capacity Program mmap failed");
+            program_table={program_mapping,program_bytes};
+            if (!program_table.valid() || program_table.capacity()!=control.header()->page_capacity)
+                throw std::invalid_argument("capacity Program version/session mismatch");
+            programs=&program_table;
+        }
 
 #if defined(HBFSIM_ENABLE_MQSIM_RUNTIME)
         std::unique_ptr<hbfsim::MqsimOnlineEngine> engine;
@@ -176,6 +215,25 @@ int main(int argc, char** argv)
 #endif
         std::unique_ptr<hbfsim::host_service::RequestDispatcher> dispatcher;
         std::function<bool()> poll_once;
+        // HBFSIM_THERMAL_CONFIG selects the thermal hook of the MQSim reference
+        // path. A daemon that cannot honour it refuses to start rather than
+        // running without the thermal model.
+        const char* thermal_config = std::getenv("HBFSIM_THERMAL_CONFIG");
+        const bool thermal_requested =
+            thermal_config != nullptr && *thermal_config != '\0';
+#if defined(HBFSIM_ENABLE_THERMAL_HOOK)
+        std::unique_ptr<hbfsim::host_service::ThermalHook> thermal;
+#else
+        if (thermal_requested) {
+            throw std::invalid_argument(
+                "HBFSIM_THERMAL_CONFIG needs a daemon built with "
+                "HBFSIM_ENABLE_THERMAL and MQSim");
+        }
+#endif
+        if (thermal_requested && arguments.backend != "legacy-hbf") {
+            throw std::invalid_argument(
+                "HBFSIM_THERMAL_CONFIG is supported on the MQSim backend only");
+        }
 #if defined(HBFSIM_ENABLE_UCIE_BACKEND)
         std::unique_ptr<hbfsim::host_service::UcieBackendAdapter> ucie;
 #endif
@@ -212,38 +270,60 @@ int main(int argc, char** argv)
             throw std::invalid_argument("UCIe backend unavailable in this daemon");
 #endif
         } else {
-            if ((hbfsim::host_service::atomic_load(
-                     control.header()->reserved0, std::memory_order_acquire) &
-                 hbfsim::host_service::kControlZeroInjectedWait) != 0) {
-                throw std::invalid_argument("zero wait requires UCIe backend");
+            // Outside UCIe, zero wait is the FAST path's matched control: the
+            // device skips its own wait. Reference and hybrid requests wait
+            // here, so the bit is not accepted for them.
+            const auto requested_flags = hbfsim::host_service::atomic_load(
+                control.header()->reserved0, std::memory_order_acquire);
+            const auto zero_wait_flag =
+                requested_flags & hbfsim::host_service::kControlZeroInjectedWait;
+            if (zero_wait_flag != 0 &&
+                control.header()->timing_model != HBFSIM_MODEL_FAST) {
+                throw std::invalid_argument(
+                    "zero wait requires UCIe backend or FAST timing");
             }
 #if defined(HBFSIM_ENABLE_MQSIM_RUNTIME)
         engine = std::make_unique<hbfsim::MqsimOnlineEngine>(profile);
+#if defined(HBFSIM_ENABLE_THERMAL_HOOK)
+        thermal = hbfsim::host_service::ThermalHook::from_environment(*engine);
+#endif
         hbfsim::host_service::atomic_store(
             control.header()->reserved0,
-            hbfsim::host_service::kControlCapabilityCapacityMedia,
+            hbfsim::host_service::kControlCapabilityCapacityMedia |
+                zero_wait_flag,
             std::memory_order_release);
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
             control, hbfsim::host_service::RequestDispatcher::Engine{
-                         .prepare = [&control](
+                         .prepare = [&control,programs](
                                         const hbfsim::HbfRequest& request) {
                              return hbfsim::host_service::prepare_host_dispatch(
                                  control, request, monotonic_ns, [] {
                                      std::this_thread::sleep_for(
                                          std::chrono::microseconds(50));
-                                 });
+                                 }, true, programs);
                          },
-                         .submit = [&engine](const hbfsim::HbfRequest& request) {
+                         .submit = [&](const hbfsim::HbfRequest& request) {
                              auto scheduled = request;
                              scheduled.arrival_ns = std::max(
                                  scheduled.arrival_ns,
                                  engine->current_time_ns());
+#if defined(HBFSIM_ENABLE_THERMAL_HOOK)
+                             if (thermal) {
+                                 scheduled = thermal->before_submit(scheduled);
+                             }
+#endif
                              engine->submit(scheduled);
                          },
-                         .run_next_completion = [&engine] {
-                             return engine->run_next_completion();
+                         .run_next_completion = [&] {
+                             auto completion = engine->run_next_completion();
+#if defined(HBFSIM_ENABLE_THERMAL_HOOK)
+                             if (thermal) {
+                                 thermal->after_completion();
+                             }
+#endif
+                             return completion;
                          },
-            });
+            }, programs);
 #else
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
             control, hbfsim::host_service::RequestDispatcher::Engine{
@@ -283,6 +363,11 @@ int main(int argc, char** argv)
         hbfsim::host_service::atomic_store(
             control.header()->daemon_pid,
             static_cast<std::uint64_t>(::getpid()), std::memory_order_release);
+        if (programs) {
+            programs->header()->peer_version.store(programs->version);
+            programs->header()->peer_session.store(programs->header()->session);
+            programs->header()->peer_ready.store(1,std::memory_order_release);
+        }
         // The first heartbeat is also the startup-ready publication, so it
         // must remain after timing-engine and dispatcher construction.
         std::jthread heartbeat([&control](std::stop_token stop) {
@@ -329,6 +414,12 @@ int main(int argc, char** argv)
 
         heartbeat.request_stop();
         heartbeat.join();
+#if defined(HBFSIM_ENABLE_THERMAL_HOOK)
+        if (thermal) {
+            thermal->write_report(std::filesystem::path(arguments.report_dir) /
+                                  "thermal-report.json");
+        }
+#endif
 #if defined(HBFSIM_ENABLE_UCIE_BACKEND)
         if (ucie) {
             if(private_gate.exported()) {
@@ -340,8 +431,12 @@ int main(int argc, char** argv)
 #endif
         ::munmap(mapping, mapping_bytes);
         ::close(arguments.control_fd);
+        if(program_mapping!=MAP_FAILED)::munmap(program_mapping,program_bytes);
+        if(program_fd>=0)::close(program_fd);
         return 0;
     } catch (const std::exception& error) {
+        if(program_mapping!=MAP_FAILED)::munmap(program_mapping,program_bytes);
+        if(program_fd>=0)::close(program_fd);
         std::cerr << "hbfsimd: " << error.what() << '\n';
         if (mapping != MAP_FAILED) {
             ::munmap(mapping, mapping_bytes);

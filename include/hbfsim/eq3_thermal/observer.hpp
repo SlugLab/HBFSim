@@ -61,6 +61,7 @@ class ActivityObserver {
   std::map<std::string,std::size_t> indices_;
   std::map<std::string,ObservedEvent> seen_, active_;
   std::vector<ObservedEvent> pending_, journal_, terminals_;
+  std::set<std::string> started_operations_, terminal_operations_;
   std::map<std::string,double> energy_j_;
   double external_energy_j_{};
   std::uint64_t time_ns_{}, next_energy_id_{1};

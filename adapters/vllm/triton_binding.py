@@ -18,6 +18,15 @@ class TritonBindingError(RuntimeError):
 
 NativeBinder = Callable[[int, bytes, str], int]
 
+# Return codes of bpftime_nv_bind_ptx_variant.
+_LABELS = {
+    0: "bound",
+    1: "bootstrap_pending",
+    2: "variant_not_found",
+    3: "ambiguous",
+    4: "launch_gate_rejected",
+}
+
 
 def load_native_binder() -> NativeBinder:
     library = ctypes.CDLL(None)
@@ -83,6 +92,10 @@ class TritonVariantBinder:
         self.retries = retries
         self.retry_seconds = retry_seconds
         self.bound_count = 0
+        # Bindings the launch gate refused (4): it accepts a binding only while
+        # a timing session is active, so kernels loaded before the ranges are
+        # registered (run.py --warmup-native) are bound by retry_gate_rejected().
+        self._gate_rejected: list[dict[str, Any]] = []
         self._hook_chain: Any = None
         self._hook_callback: Any = None
         self._owns_direct_hook = False
@@ -135,13 +148,6 @@ class TritonVariantBinder:
             if result == 1 and attempts < self.retries:
                 time.sleep(self.retry_seconds)
             attempts += 1
-        labels = {
-            0: "bound",
-            1: "bootstrap_pending",
-            2: "variant_not_found",
-            3: "ambiguous",
-            4: "launch_gate_rejected",
-        }
         record = {
             "schema_version": 1,
             "kernel_name": name,
@@ -149,7 +155,7 @@ class TritonVariantBinder:
             "ptx_path": str(path),
             "ptx_sha256": hashlib.sha256(payload).hexdigest(),
             "original_function": hex(original),
-            "result": labels.get(result, f"native_error_{result}"),
+            "result": _LABELS.get(result, f"native_error_{result}"),
             "native_result": result,
             "attempts": attempts,
             "required": self._is_required(name),
@@ -158,11 +164,33 @@ class TritonVariantBinder:
         if result == 0:
             self.bound_count += 1
             return
+        if result == 4:
+            self._gate_rejected.append({"original": original, "payload": payload,
+                                        "record": record})
         if self._is_required(name):
             raise TritonBindingError(
                 f"exact PTX variant binding failed for {name}: "
                 f"{record['result']}"
             )
+
+
+    def retry_gate_rejected(self) -> tuple[int, int]:
+        """Bind again every kernel the launch gate refused; call it after the
+        timing session is armed.  Returns (bound now, still refused)."""
+        pending, self._gate_rejected = self._gate_rejected, []
+        bound = 0
+        for item in pending:
+            earlier = item["record"]
+            result = self.native(item["original"], item["payload"], earlier["kernel_name"])
+            record = dict(earlier)
+            record.update({"result": _LABELS.get(result, f"native_error_{result}"),
+                           "native_result": result, "attempts": 1,
+                           "retry_after_arming": True})
+            self._write(record)
+            if result == 0:
+                self.bound_count += 1
+                bound += 1
+        return bound, len(pending) - bound
 
 
 def install_triton_binding(report_dir: pathlib.Path, *, required: bool = True,

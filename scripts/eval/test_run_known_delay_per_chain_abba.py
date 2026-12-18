@@ -284,5 +284,31 @@ class KnownDelayPerChainAbbaTests(unittest.TestCase):
                 abba.analyze_abba(raw)
 
 
+class GpuUuidSourceTests(unittest.TestCase):
+    """The GPU the diagnostic runs on is named by the caller, not by the source."""
+
+    def test_reviewed_gpu_uuid_comes_from_the_environment(self):
+        import importlib
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"HBFSIM_ABBA_GPU_UUID": "GPU-test"}):
+            module = importlib.reload(abba)
+            self.assertEqual(module.GPU_UUID, "GPU-test")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            module = importlib.reload(abba)
+            self.assertEqual(module.GPU_UUID, "")
+        importlib.reload(abba)
+
+    def test_execute_refuses_to_run_without_a_reviewed_gpu_uuid(self):
+        from unittest import mock
+
+        with mock.patch.object(abba, "GPU_UUID", ""), \
+                mock.patch.object(abba, "require_source_state"):
+            with self.assertRaisesRegex(ValueError, "HBFSIM_ABBA_GPU_UUID"):
+                abba.execute(pathlib.Path("out"), pathlib.Path("build"),
+                             pathlib.Path("profile"), "", "head")
+
+
 if __name__ == "__main__":
     unittest.main()

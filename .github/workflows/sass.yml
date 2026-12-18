@@ -20,13 +20,13 @@ jobs:
         with:
           submodules: false
 
-      - name: Install ptxas from the CUDA 13.0 repository
+      - name: Install ptxas and cuobjdump from the CUDA 13.0 repository
         # The lifter's unit tests assemble their PTX with ptxas; no GPU is used.
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-0
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-0 cuda-cuobjdump-13-0
 
       - name: Build the lifter
         run: cargo build --locked --release --manifest-path sass/lifter/Cargo.toml --target-dir build/sass-lifter

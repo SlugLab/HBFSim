@@ -153,7 +153,10 @@ struct alignas(64) Totals {
     std::uint64_t consume_base_ns;
     std::uint64_t shared_mailboxes; // mapped LinkMailbox[kLaunchSlots] or 0
     std::uint64_t busiest_stack_pages;  // sum of per-launch maxima
-    std::uint64_t reserved[5];
+    std::uint64_t serial_start_ns;
+    std::uint64_t serial_grid;
+    std::uint64_t serial_launches;
+    std::uint64_t reserved[2];
 };
 static_assert(sizeof(Totals) == 128);
 
@@ -596,6 +599,26 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t settle_delay_overlap_ns(
     }
     const auto transfer = transfer_ns(d, pages, busiest);
     return arch::max_u64(latency, transfer > elapsed_ns ? transfer - elapsed_ns : 0);
+}
+
+// Only the explicitly selected serial entry can consume the marker.
+HBFSIM_SETTLE_HD constexpr bool serial_match(std::uint64_t preceding,
+    std::uint64_t grid, std::uint64_t threads, std::uint64_t pages,
+    std::uint64_t chain) noexcept
+{
+    return preceding && grid > preceding && grid - preceding == 1 &&
+           threads <= 32 && pages && pages == chain;
+}
+
+// A serial memory stream has one service interval. Dispatch, page tracking
+// and data movement run inside the interval. Only the remainder is injected.
+HBFSIM_SETTLE_HD constexpr std::uint64_t serial_remaining_ns(
+    std::uint64_t service, std::uint64_t transfer, std::uint64_t start,
+    std::uint64_t now) noexcept
+{
+    const auto elapsed = start && now > start ? now - start : 0;
+    const auto target = arch::max_u64(service, transfer);
+    return target > elapsed ? target - elapsed : 0;
 }
 
 // The fixed-latency form: chain first touches of one page service each.

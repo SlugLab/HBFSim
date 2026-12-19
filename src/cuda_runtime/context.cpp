@@ -674,6 +674,7 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
             << "  \"wait_cap_ns\": " << d.wait_cap_ns << ",\n"
             << "  \"stacks\": " << d.stacks << ",\n"
             << "  \"busiest_stack_pages\": " << t.busiest_stack_pages << ",\n"
+            << "  \"serial_launches\": " << t.serial_launches << ",\n"
             << "  \"sm_count\": " << d.sm_count << ",\n"
             << "  \"max_threads_per_sm\": " << d.max_threads_per_sm << ",\n"
             << "  \"max_blocks_per_sm\": " << d.max_blocks_per_sm << ",\n"

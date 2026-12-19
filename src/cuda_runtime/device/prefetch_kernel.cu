@@ -14,3 +14,18 @@ extern "C" __global__ void __hbfsim_prefetch_kernel_v1(std::uint64_t address,
         (void)__hbfsim_arch_prefetch_v1(address, bytes);
     }
 }
+
+// Stream-ordered origin for opt-in serial memory service. Use the same
+// generation-checked binding as the other internal kernels.
+extern "C" __global__ void __hbfsim_serial_clock_v1()
+{
+    const auto start = gpu_time_ns();
+    const auto control = module_constant(&__hbfsim_control);
+    const auto generation = module_constant(&__hbfsim_control_generation);
+    if (!control || !generation) return;
+    auto* state = settle_timing_state(control, generation);
+    auto* area = state ? settle_area_of(state, generation) : nullptr;
+    if (!area) return;
+    area->totals.serial_start_ns = start;
+    area->totals.serial_grid = grid_epoch();
+}

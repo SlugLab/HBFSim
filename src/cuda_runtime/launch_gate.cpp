@@ -1771,9 +1771,13 @@ load_prefetch_module(const CudaDomain& domain) noexcept
             (void)unload(module);
             return std::nullopt;
         }
+        CUfunction clock = nullptr;
+        if (std::getenv("HBFSIM_FAST_SERIAL_KERNEL"))
+            (void)get_function(&clock, module, "__hbfsim_serial_clock_v1");
         const hbfsim::prefetch::LoadedModule loaded{
             .module = reinterpret_cast<std::uintptr_t>(module),
-            .function = reinterpret_cast<std::uintptr_t>(function)};
+            .function = reinterpret_cast<std::uintptr_t>(function),
+            .clock = reinterpret_cast<std::uintptr_t>(clock)};
         prefetch_modules().insert(domain.context, loaded);
         return loaded;
     } catch (...) {
@@ -2942,7 +2946,36 @@ CUresult driver_launch(const char* symbol, CUfunction function,
                                block_y, block_z, shared_memory, stream,
                                parameters, extra));
     }
+    // Mark the stream before inspecting the launch. Only the direct
+    // driver's legacy stream is eligible for serial service.
+    static const std::string serial =
+        std::strcmp(environment_or("HBFSIM_FAST_CONSUME", ""), "settle") == 0
+            ? environment_or("HBFSIM_FAST_SERIAL_KERNEL", "") : "";
+    static std::mutex serial_submissions;
+    std::unique_lock<std::mutex> serial_guard;
+    std::optional<hbfsim::prefetch::LoadedModule> marker;
+    std::optional<CudaDomain> domain;
+    if (!serial.empty() && function_name(function) == serial) {
+        if (stream || std::strcmp(symbol, "cuLaunchKernel") != 0 ||
+            grid_x != 1 || grid_y != 1 || grid_z != 1 ||
+            block_x > 32 || block_y != 1 || block_z != 1)
+            return finish(CUDA_ERROR_NOT_SUPPORTED);
+        serial_guard = std::unique_lock<std::mutex>(serial_submissions);
+        domain = current_cuda_domain();
+        if (!domain) return finish(CUDA_ERROR_INVALID_CONTEXT);
+        marker = prefetch_modules().find(domain->context);
+        if (!marker) marker = load_prefetch_module(*domain);
+        if (!marker || !marker->clock) return finish(CUDA_ERROR_NOT_SUPPORTED);
+    }
     auto launch_guard = runtime_gate().launch_guard();
+    if (marker) {
+        if (!timing_bindings().ready_for_active(marker->module, domain->context, domain->device))
+            return finish(CUDA_ERROR_NOT_SUPPORTED);
+        static auto submit = reinterpret_cast<driver_launch_type>(driver_symbol("cuLaunchKernel"));
+        if (!submit || submit(reinterpret_cast<CUfunction>(marker->clock),
+                1, 1, 1, 1, 1, 1, 0, stream, nullptr, nullptr) != CUDA_SUCCESS)
+            return finish(CUDA_ERROR_LAUNCH_FAILED);
+    }
     FutureGeometryScope geometry(
         {{grid_x, grid_y, grid_z}, {block_x, block_y, block_z}});
     const auto decision = inspect_function_launch(function, parameters, extra);

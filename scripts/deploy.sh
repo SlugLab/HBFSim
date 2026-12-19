@@ -7,15 +7,17 @@ placement=${HBFSIM_PLACEMENT:-all}
 reuse=0
 smoke_only=0
 model=()
+paired=()
 while (( $# )); do
     case $1 in
         --help|-h)
             cat <<'HELP'
 Usage: scripts/deploy.sh [--placement NAME|all] [--qwen LOCAL_MODEL_DIR]
-                         [--reuse-bpftime] [--smoke-only]
+                         [--qwen-wait-blocks N] [--reuse-bpftime] [--smoke-only]
 Default: build patched bpftime and HBFSim (CUDA + MQSim), run CTest,
 then compare fused_moe with native for all five placements.
 --qwen also checks one 2+2 request against native and zero-injected controls.
+--qwen-wait-blocks N adds balanced comparisons with DRAM logging for one local placement.
 --reuse-bpftime uses an existing build subject to the usual provenance check.
 --smoke-only skips builds and CTest. See docs/perf/deploy.md for prerequisites.
 HELP
@@ -26,6 +28,9 @@ HELP
         --qwen)
             [[ -r ${2:-}/config.json ]] || fail "--qwen requires a local model with config.json"
             model=(--qwen "$(realpath "$2")"); shift 2 ;;
+        --qwen-wait-blocks)
+            [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || fail "expected a positive block count"
+            paired=(--qwen-wait-blocks "$2"); shift 2 ;;
         --reuse-bpftime) reuse=1; shift ;;
         --smoke-only) smoke_only=1; shift ;;
         *) fail "unknown option $1" ;;
@@ -33,6 +38,9 @@ HELP
 done
 if [[ $placement != all ]]; then
     placement=$(python3 "$root/scripts/placement.py" --name --placement "$placement")
+fi
+if (( ${#paired[@]} )) && [[ ${#model[@]} == 0 || $placement == all || $placement == hbf-pool ]]; then
+    fail "--qwen-wait-blocks requires --qwen and a single local placement"
 fi
 unset HBFSIM_PLACEMENT HBFSIM_SHARED_POOL HBFSIM_ARCH_CONFIG
 export HBFSIM_CUDA_ROOT=${HBFSIM_CUDA_ROOT:-/usr/local/cuda-13.0}
@@ -75,4 +83,4 @@ if (( ! smoke_only )); then
     # GPU CTests acquire HBFSIM_GPU_LOCK themselves.
     ctest --test-dir "$HBFSIM_BUILD_DIR" --output-on-failure --no-tests=error
 fi
-exec python3 "$root/scripts/placement_smoke.py" --placement "$placement" "${model[@]}"
+exec python3 "$root/scripts/placement_smoke.py" --placement "$placement" "${model[@]}" "${paired[@]}"

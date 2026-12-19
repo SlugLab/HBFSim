@@ -153,6 +153,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
     )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--paired-wait-blocks", type=int, default=0,
+                        help="run additional balanced cold-cache FAST comparisons")
     parser.add_argument("--warmup-requests", type=int, default=0)
     parser.add_argument(
         "--warmup-native", action="store_true",
@@ -595,6 +597,15 @@ def main() -> int:
     phases.add("process_start", process_age_seconds())
     args = parse_args()
     validate_args(args)
+    if args.paired_wait_blocks and (
+            args.paired_wait_blocks < 0 or args.mode != "timing" or
+            args.hbf_timing_model != "fast" or not args.warmup_native or
+            not args.warmup_requests or args.request_accounting or
+            os.environ.get("HBFSIM_FAST_IMPL") != "settle" or
+            os.environ.get("HBFSIM_FAST_SETTLE_MODE") == "accumulate" or
+            args.placement not in ("daisy-chain", "side-by-side", "interleaved", "hbf-only")):
+        raise SystemExit("--paired-wait-blocks requires a local FAST settle placement, "
+                         "native warmup and no request accounting")
     if args.placement:
         os.environ["HBFSIM_PLACEMENT"] = args.placement
         os.environ["HBFSIM_FAST_PROFILE"] = args.profile
@@ -766,6 +777,10 @@ def main() -> int:
         (args.eval_delay_ns < 0 or eval_status == "COMPLETE")
     )
     manifest["scientific_status"] = "COMPLETE" if complete else "INCOMPLETE"
+    if args.paired_wait_blocks:
+        from paired_wait import run_blocks
+        manifest["paired_wait"] = run_blocks(
+            llm, prompts, sampling, token_ids, report, args.paired_wait_blocks)
     phases.add("warmup", warmup_seconds)
     phases.add("request", generation_seconds)
     manifest["phases"] = phases.as_dict()

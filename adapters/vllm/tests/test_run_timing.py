@@ -110,3 +110,14 @@ def test_placement_is_canonical_without_evaluation_scripts(tmp_path):
     seen = _run(tree, "--placement", "d", HBFSIM_PLACEMENT="c")
     assert seen["HBFSIM_PLACEMENT"] == "daisy-chain"
     assert seen["HBFSIM_FAST_PROFILE"] == str(profiles / "a1.json")
+
+
+def test_coverage_tmpfs_is_published_after_validation(tmp_path):
+    tree = _tree(tmp_path)
+    wrapper = tree["root"] / "scripts" / "run_with_bpftime.sh"
+    with wrapper.open("a") as script:
+        script.write('printf "checked\\n" > "$HBFSIM_COVERAGE_PATH"\n')
+    seen = _run(tree, "--coverage-tmpfs")
+    path = pathlib.Path(seen["HBFSIM_COVERAGE_PATH"])
+    assert path.is_relative_to("/dev/shm") and not path.exists()
+    assert (tmp_path / "coverage.jsonl").read_text() == "checked\n"

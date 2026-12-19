@@ -338,6 +338,13 @@ _WAIT_FIELDS = ("wait_events", "charged_wait_ns", "realized_wait_ns", "critical_
 _OPEN_SESSIONS: "weakref.WeakSet[NativeTimingSession]" = weakref.WeakSet()
 
 
+def single_timing_session() -> "NativeTimingSession":
+    sessions = [s for s in list(_OPEN_SESSIONS) if s.is_open()]
+    if len(sessions) != 1:
+        raise HbfSimError("paired timing requires exactly one open session")
+    return sessions[0]
+
+
 def wait_stats_snapshot() -> dict[str, Any]:
     """Sum of the on-device wait counters of every open timing session.
 
@@ -389,6 +396,8 @@ class NativeTimingSession:
                 "HBFSim timing session creation failed: "
                 f"{self._status(status)} ({status})"
             )
+        self._config = config
+        self._ranges = []
         _OPEN_SESSIONS.add(self)
 
     def is_open(self) -> bool:
@@ -450,6 +459,21 @@ class NativeTimingSession:
                 f"storage 0x{address:x}+{size} registration failed: "
                 f"{self._status(status)} ({status})"
             )
+
+        self._ranges.append((address, size))
+
+    def cold_copy(self, report_dir: str) -> "NativeTimingSession":
+        """Rebind the live model's exact ranges to a new, empty simulator."""
+        if self.is_open() or not self._ranges:
+            raise HbfSimError("close a registered session before rebinding")
+        other = NativeTimingSession(dataclasses.replace(self._config, report_dir=report_dir))
+        try:
+            for address, size in self._ranges:
+                other.register_storage(address, size)
+        except BaseException:
+            other.close()
+            raise
+        return other
 
     def close(self) -> None:
         if not getattr(self, "_handle", None) or not self._handle.value:

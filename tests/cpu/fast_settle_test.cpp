@@ -491,6 +491,15 @@ void refetch_scales_the_transfer_pages()
 
 int main()
 {
+    CHECK(fs::serial_match(7, 8, 32, 20, 20));
+    CHECK(!fs::serial_match(7, 9, 32, 20, 20));
+    CHECK(!fs::serial_match(7, 8, 64, 20, 20));
+    CHECK(!fs::serial_match(7, 8, 32, 20, 5));
+    // A serialized memory stream already spent part of its service
+    // interval in dispatch and instrumentation.
+    CHECK(fs::serial_remaining_ns(100, 60, 1000, 1030) == 70);
+    CHECK(fs::serial_remaining_ns(40, 90, 1000, 1100) == 0);
+    CHECK(fs::serial_remaining_ns(40, 90, 0, 1100) == 90);
     refetch_scales_the_transfer_pages();
     wait_cap_comes_from_the_environment_value();
     settle_delay_overlaps_the_transfer_with_the_kernel();

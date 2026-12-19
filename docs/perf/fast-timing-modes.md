@@ -135,6 +135,37 @@ event interval also includes launch overhead and instructions between
 a use and the next issue stamp. These costs matter most at sub-microsecond
 tier latencies.
 
+### Serialized page reads
+
+An application can declare a memory-bound kernel whose page reads form one
+dependent chain. Set the following before starting the application and keep the settings fixed for the process lifetime.
+
+```sh
+export HBFSIM_FAST_IMPL=settle
+export HBFSIM_FAST_CONSUME=settle
+export HBFSIM_FAST_SERIAL_KERNEL=my_pointer_chase
+```
+
+Use the exact PTX entry name. Submit the kernel with `cuLaunchKernel` on
+the legacy default stream, in one block with at most 32 threads along x.
+Use an isolated stream of work, with one first touch per dependent read
+and no independent compute phase. A single warp alone does not establish
+a dependency chain. The caller is responsible for that property.
+
+A stream marker starts the service interval at submission. Fast charges
+the larger of the serialized first-touch latency and the page transfer
+time. Dispatch and instrumentation occupy part of this interval. The last
+warp waits for the remainder, if any. This models completion time. For a
+wait at each consumer, choose `HBFSIM_FAST_CONSUME=wait` instead.
+
+The driver rejects an unsupported stream or launch shape for the selected
+entry. The device uses the ordinary settle rule if the marker is not
+adjacent or the first-touch count differs from the chain length. The
+serial rule excludes re-fetch, cache, interleaved and linked profiles.
+Check `serial_launches` in `fast-settle-report.json` to count launches
+that actually used the rule. Leave `HBFSIM_FAST_SERIAL_KERNEL` unset for
+ordinary workloads.
+
 ## Read latency of a page (latency provider)
 
 The thread that claims a page looks the page's service time up in a table

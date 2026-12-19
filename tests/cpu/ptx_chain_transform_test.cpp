@@ -169,6 +169,12 @@ int main()
     std::puts("ptx_chain_transform: no device helper in this build; skipped");
     return 0;
 #else
+    setenv("HBFSIM_FAST_SERIAL_KERNEL", "chain_kernel", 1);
+    const auto serial = transformed(kChain, "settle");
+    CHECK(entry_body(serial.output_ptx, "chain_kernel").find("call __hbfsim_serial_exit,") != std::string::npos);
+    CHECK(entry_body(transformed(kChain, "wait").output_ptx, "chain_kernel").find("call __hbfsim_settle_exit,") != std::string::npos);
+    unsetenv("HBFSIM_FAST_SERIAL_KERNEL");
+    assemble(serial.output_ptx, "serial");
     const std::vector<std::string> loads = {"ld.global.u32 \t%r1, [%rd3];", "ld.global.u32 \t%r3, [%rd5+4096];",
                                             "ld.global.u64 \t%rd6, [%rd5+8192];", "ld.global.f32 \t%f1, [%rd5+12288];",
                                             "ld.global.u16 \t%rs1, [%rd5+16384];"};

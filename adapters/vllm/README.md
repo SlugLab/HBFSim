@@ -83,6 +83,32 @@ instrumented access. This is an evidence gate, not a workload failure. The
 result, storage-registration manifest, and coverage log remain available in
 the report directory for diagnosis.
 
+## Comparing short FAST requests
+
+For a deployed build and a local placement, run
+
+```bash
+scripts/deploy.sh --smoke-only --placement daisy-chain --qwen "$MODEL" --qwen-wait-blocks 3
+```
+
+The smoke test keeps the two original first-request timings and adds three
+blocks of four requests to the nominal run. It alternates ZNNZ and NZZN,
+where Z skips injection and N applies the modeled wait. Each request runs
+on the same warmed vLLM engine with a new FAST context and the original
+registered ranges. Context creation, registration and teardown are outside
+the measured interval. Each timed generation ends with GPU synchronization.
+The runner checks output tokens, cold pages, launches and wait counters.
+See `paired-*/sample.json` and `paired_wait` in `result.json` for raw
+samples and the median of the per-block mean nominal minus mean zero times.
+A negative difference is retained. Host work can overlap device waits.
+
+For direct adapter use, pass `--paired-wait-blocks N` to `run_timing.sh`
+with FAST settle, native warmup and one local placement. The separate
+`--coverage-tmpfs` flag records coverage in a private directory under
+`/dev/shm` and publishes it after activation checks. The smoke option
+uses this for both instrumented runs. Size tmpfs for the entire coverage
+log. A crash before publication can leave only the volatile copy.
+
 ## Current real-GPU result
 
 On an NVIDIA RTX PRO 6000 Blackwell Server Edition, Qwen3-30B-A3B completed in

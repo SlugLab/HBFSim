@@ -2723,6 +2723,7 @@ __device__ __noinline__ std::uint64_t settle_transfer_delay(
 
 // Runs in one thread: the last warp of a launch to finish.
 // registers: the native kernel's registers per thread (0 = unknown).
+template<bool serial>
 __device__ __noinline__ void settle_launch(settle::Area* area,
                                            settle::LaunchSlot* slot,
                                            std::uint64_t grid,
@@ -2904,6 +2905,18 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
         // In wait mode the kernel already paid its local page service.
         // In computed-stall/settle mode the link overlaps the local term.
         delay = consume ? remaining : hbfsim::arch::max_u64(delay, remaining);
+    }
+    // The serial entry is separate so ordinary launches retain their
+    // register footprint, including 1,024-thread blocks.
+    if constexpr (serial) {
+        if (!consume && !slack && !cached && !mailboxes && !descriptor.interleaved &&
+            !descriptor.has_link &&
+            settle::serial_match(area->totals.serial_grid, grid, threads, pages, chain)) {
+            const auto origin = area->totals.serial_start_ns;
+            const auto transfer = settle_transfer_delay(area, grid, request_word, pages, 0, 0);
+            (void)device_fetch_add(&area->totals.serial_launches, 1);
+            delay = settle::serial_remaining_ns(latency, transfer, origin, gpu_time_ns());
+        }
     }
     const bool apply = !zero && (!consume || mailboxes) && delay != 0 &&
                        descriptor.mode == static_cast<std::uint32_t>(settle::Mode::Apply);
@@ -3137,7 +3150,10 @@ __device__ __noinline__ std::uint64_t* settle_arena_entry(settle::Area* area, se
 // registers: the native kernel's registers per thread, an immediate the pass
 // read with ptxas (0 = unknown: the waves ignore the register limit).
 // wave: this block's wave (fast_settle::block_wave), from the entry call.
-extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
+// Keep the ordinary exit free of serial-path live registers. A 1024-thread
+// block has at most 64 registers per thread on devices with 64K registers.
+template<bool serial>
+__device__ __forceinline__ void settle_exit_impl(
     std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
     std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
     std::uint32_t wave)
@@ -3231,7 +3247,23 @@ extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
         }
     }
     __threadfence();
-    settle_launch(area, slot, grid, threads, registers);
+    settle_launch<serial>(area, slot, grid, threads, registers);
+}
+
+extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
+    std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
+    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
+    std::uint32_t wave)
+{
+    settle_exit_impl<false>(acc, pages, accesses, access_bytes, registers, area_address, wave);
+}
+
+extern "C" __device__ __noinline__ void __hbfsim_serial_exit(
+    std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
+    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
+    std::uint32_t wave)
+{
+    settle_exit_impl<true>(acc, pages, accesses, access_bytes, registers, area_address, wave);
 }
 
 

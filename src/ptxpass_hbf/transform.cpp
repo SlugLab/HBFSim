@@ -1334,7 +1334,8 @@ std::string l2_split(const PtxMemoryOp& op, const std::string& line, std::uint64
 std::string settle_exit(const std::string& predicate, const std::string& opcode,
                         std::uint64_t id, int registers, bool consume = false,
                         bool slack = false, const std::string& drain = {},
-                        const std::string& refetch_entry = {}, bool cache = false)
+                        const std::string& refetch_entry = {}, bool cache = false,
+                        bool serial = false)
 {
     const bool refetch = !refetch_entry.empty();
     const std::uint32_t exit_registers =
@@ -1393,7 +1394,8 @@ std::string settle_exit(const std::string& predicate, const std::string& opcode,
         << "    st.param.b32 [%hbfsim_sl_xr_" << n << "], " << exit_registers << ";\n"
         << "    st.param.b64 [%hbfsim_sl_xa_" << n << "], %hbfsim_sl_area;\n"
         << "    st.param.b32 [%hbfsim_sl_xw_" << n << "], %hbfsim_sl_wave;\n"
-        << "    call __hbfsim_settle_exit, (%hbfsim_sl_xc_" << n << ", %hbfsim_sl_xp_"
+        << (serial ? "    call __hbfsim_serial_exit, " : "    call __hbfsim_settle_exit, ")
+        << "(%hbfsim_sl_xc_" << n << ", %hbfsim_sl_xp_"
         << n << ", %hbfsim_sl_xh_" << n << ", %hbfsim_sl_xb_" << n << ", %hbfsim_sl_xr_"
         << n << ", %hbfsim_sl_xa_" << n << ", %hbfsim_sl_xw_" << n << ");\n"
         << "    } // HBFSim FAST settle exit " << n << "\n"
@@ -1508,6 +1510,7 @@ TransformResult transform_ptx(const TransformRequest& request)
     std::string pending_statement;
     bool inside_block_comment = false;
     std::map<std::string, std::string> tma_reasons;
+    const char* serial_kernel = std::getenv("HBFSIM_FAST_SERIAL_KERNEL");
     const auto settle_kernels = request.fast_settle
                                     ? settle_entries(request)
                                     : std::set<std::string>{};
@@ -1632,7 +1635,10 @@ TransformResult transform_ptx(const TransformRequest& request)
                                           ++scratch_id, function_registers,
                                           request.fast_consume, request.fast_consume_slack,
                                           drain, request.fast_refetch ? function_name : std::string{},
-                                          request.fast_cache || request.fast_interleaved);
+                                          request.fast_cache || request.fast_interleaved,
+                                          !request.fast_consume && !request.fast_refetch &&
+                                          !request.fast_cache && !request.fast_interleaved &&
+                                          serial_kernel && function_name == serial_kernel);
                     continue;
                 }
                 if (const auto operation = parse_memory_op(line); operation) {

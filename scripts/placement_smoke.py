@@ -93,15 +93,18 @@ def check_qwen(native, zero, nominal, profile):
         if run is not native:
             require(run["mode"] == "timing", "missing timing run")
             check_wait(run, run["wait_stats"], profile, run is zero)
-    return dict(output_token_ids=native["output_token_ids"],
+    result = dict(output_token_ids=native["output_token_ids"],
                 critical_wait_ns=nominal["wait_stats"]["critical_wait_ns"],
                 realized_wait_ns=nominal["wait_stats"]["realized_wait_ns"],
                 nominal_minus_zero_ms=(nominal["generation_seconds"] -
                                        zero["generation_seconds"]) * 1000,
                 native_ms=native["generation_seconds"] * 1000)
+    if "paired_wait" in nominal:
+        result["paired_wait"] = nominal["paired_wait"]
+    return result
 
 
-def run_cell(out, kind, mode, name, model):
+def run_cell(out, kind, mode, name, model, wait_blocks=0):
     work = out / kind / (f"{name}-{mode}" if name else "native")
     work.mkdir(parents=True)
     cache = work / "cache"
@@ -139,6 +142,10 @@ def run_cell(out, kind, mode, name, model):
                    "fast", "--hbf-instrumentation-policy", "partial", "--warmup-native"]
         else:
             cmd = [sys.executable, VLLM / "run.py", "--mode", "baseline"]
+        if name and wait_blocks:
+            cmd += ["--coverage-tmpfs"]
+            if mode == "nominal":
+                cmd += ["--paired-wait-blocks", str(wait_blocks)]
         cmd += ["--report-dir", result.parent, "--model", model, "--num-prompts", "1",
                 "--input-len", "2", "--output-len", "2", "--max-model-len", "256",
                 "--max-num-batched-tokens", "256", "--seed", "0", "--warmup-requests", "1"]
@@ -173,7 +180,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_argument(parser, allow_all=True)
     parser.add_argument("--qwen", type=Path)
+    parser.add_argument("--qwen-wait-blocks", type=int, default=0)
     args = parser.parse_args()
+    if args.qwen_wait_blocks and (args.qwen_wait_blocks < 0 or not args.qwen
+                                  or args.placement in ("hbf-pool", "all")):
+        parser.error("--qwen-wait-blocks needs --qwen and one local placement")
     names = list(PROFILES) if args.placement == "all" else [args.placement]
     out = Path(tempfile.mkdtemp(prefix="smoke-", dir=os.environ["HBFSIM_BUILD_DIR"]))
     print(f"Results in {out}", flush=True)
@@ -187,11 +198,15 @@ def main():
                 profile = Path(resolve_profile(name, launch=False))
                 cells = []
                 for mode in ("zero_injected", "nominal"):
-                    cells.append(run_cell(out, kind, mode, name, args.qwen))
+                    cells.append(run_cell(out, kind, mode, name, args.qwen, args.qwen_wait_blocks))
                     if kind == "qwen":
                         receipt = out / kind / f"{name}-{mode}/report/arch-placement.json"
                         check_binding(PROFILES[name], json.loads(receipt.read_text()))
                 validate = check_k0 if kind == "k0" else check_qwen
+                if kind == "qwen" and args.qwen_wait_blocks:
+                    pairs = cells[-1].get("paired_wait", {})
+                    require(len(pairs.get("block_deltas_ms", [])) == args.qwen_wait_blocks,
+                            "incomplete paired wait comparison")
                 results[key] = dict(status="PASS", profile=str(profile),
                                     **validate(native, *cells, profile))
             except (OSError, ValueError, KeyError, TypeError, IndexError,
@@ -203,6 +218,8 @@ def main():
     for key, row in results.items():
         print(f"{key:18} {row['status']:6} {row.get('critical_wait_ns', '-'):>13} "
               f"{row.get('realized_wait_ns', '-'):>14} {row.get('nominal_minus_zero_ms', '-'):>19}")
+        if "paired_wait" in row:
+            print(f'  paired median (nominal - zero): {row["paired_wait"]["median_delta_ms"]:.3f} ms')
     return int(any(row["status"] != "PASS" for row in results.values()))
 
 

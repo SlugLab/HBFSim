@@ -33,7 +33,7 @@ def _tree(tmp_path: pathlib.Path) -> dict[str, pathlib.Path]:
     return {"root": root, "seen": seen, "cache": cache, "build": build}
 
 
-def _run(tree: dict[str, pathlib.Path], **env: str | None) -> dict[str, str]:
+def _run(tree: dict[str, pathlib.Path], *args: str, **env: str | None) -> dict[str, str]:
     environment = {k: v for k, v in os.environ.items()
                    if not k.startswith("HBFSIM_")}
     environment.update({"HBFSIM_BUILD_DIR": str(tree["build"]),
@@ -45,7 +45,7 @@ def _run(tree: dict[str, pathlib.Path], **env: str | None) -> dict[str, str]:
         else:
             environment[name] = value
     proc = subprocess.run(["bash", str(tree["root"] / "adapters" / "vllm" / "run_timing.sh"),
-                           "--model", "m"], env=environment, text=True,
+                           "--model", "m", *args], env=environment, text=True,
                           capture_output=True, check=False, cwd=tree["root"].parent)
     assert proc.returncode == 0, proc.stderr
     seen = dict(line.split("=", 1) for line in tree["seen"].read_text().splitlines()
@@ -97,3 +97,16 @@ def test_a_relative_vllm_cache_gives_no_module_cache(tmp_path):
     (tmp_path / "relative-cache" / "triton").mkdir(parents=True)
     seen = _run(tree, HBFSIM_MODULE_CACHE_DIR=None, HBFSIM_VLLM_CACHE="relative-cache")
     assert "HBFSIM_MODULE_CACHE_DIR" not in seen
+
+
+def test_placement_is_canonical_without_evaluation_scripts(tmp_path):
+    tree = _tree(tmp_path)
+    root = tree["root"]
+    shutil.copy2(HERE.parents[2] / "scripts/placement.py", root / "scripts")
+    shutil.copy2(HERE.parent / "hbfsim_placement.py", root / "adapters/vllm")
+    profiles = root / "configs/profiles/arch"
+    profiles.mkdir(parents=True)
+    shutil.copy2(HERE.parents[2] / "configs/profiles/arch/a1.json", profiles)
+    seen = _run(tree, "--placement", "d", HBFSIM_PLACEMENT="c")
+    assert seen["HBFSIM_PLACEMENT"] == "daisy-chain"
+    assert seen["HBFSIM_FAST_PROFILE"] == str(profiles / "a1.json")

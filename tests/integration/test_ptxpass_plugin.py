@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import ctypes
+import errno
 import json
 import os
 import pathlib
@@ -67,6 +68,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="hbfsim-pass-") as directory:
         manifest_path = pathlib.Path(directory) / "manifests.jsonl"
         os.environ["HBFSIM_PASS_MANIFEST_PATH"] = str(manifest_path)
+        require(plugin.process_input(request, 64, output) == -errno.ENOSPC,
+                "short output must request a larger buffer")
+        require(not manifest_path.exists(), "unreturned PTX published a manifest")
         status = plugin.process_input(request, len(output), output)
         require(status == 0, f"plugin failed with status {status}")
         response = json.loads(output.value)

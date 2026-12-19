@@ -2,7 +2,7 @@
 
 **一个在真实 GPU 上运行真实 LLM 负载的快速 HBF 模拟器。**
 
-**HBFSim v1.0：**详见[版本说明](docs/releases/v1.0.0.md)。
+**HBFSim v1.1：**详见[版本说明](docs/releases/v1.1.0.md)。
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -18,6 +18,23 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 ⚙️ [工作原理](#mechanisms) \
 📄 [我们的论文](https://arxiv.org/abs/2609.09800) \
 📝 [TODO.md 里还没做完的工作](TODO.md)
+
+## v1.1 新增内容
+
+用 `--placement` 选择 HBF 的放置方式，可以输入全名、短名或单个字母。默认快速路径在首次使用数据时计算还需等待多久，在 GPU 上补足延迟。缓存状态跨内核保留，两个进程还可以共享同一条 CXL.mem 链路的带宽。
+
+| 放置方式 | 短名 | 数据如何存放 |
+|---|---|---|
+| `daisy-chain` | `daisy`、`d` | HBM 和 HBF 串接，HBM 缓存 HBF 页。 |
+| `side-by-side` | `side`、`s` | HBM 和 HBF 并排，分别存放不同权重。 |
+| `hbf-only` | `hbf`、`h` | 选中的权重全部放在封装内的 HBF。 |
+| `cxl-direct` | `direct`、`c` | HBM 未命中时访问直连的 CXL.mem 池。 |
+| `cxl-pool` | `pool`、`p` | 多个客户端经交换机访问同一 CXL.mem 池。 |
+
+详见[放置方式](docs/reference/placements.md)和[计时模式](docs/perf/fast-timing-modes.md)。上一版的功能和测量记录见 [v1.0 发布说明](docs/releases/v1.0.0.md)。
+
+<details>
+<summary>上一版 v1.0 的测量记录与适用范围</summary>
 
 ## v1.0 新增内容
 
@@ -40,6 +57,8 @@ v1.0 已知限制:
 - TMA kernel 运行时仍会被拒绝:主机侧 TensorMap 库与 PTX 变换已有,设备侧未实现。
 - `wait_stats_live_test`:T2 的墙钟时间正好落在 0.5 ms 上限附近(多次运行在 0.498 到 0.511 ms 之间),时过时不过;它和 T1、T3、T3b、T3c、T4、T5b 一起放在预期失败的测试 wait_stats_synthetic_open 里,后面这几个用例的 helper 路径计数器定义还没有定。
 - 本版本未测试 OLMoE 规模与 CUDA graph 捕获。
+
+</details>
 
 <a id="question"></a>
 ## 为什么是 HBFSim？设计目标是什么？
@@ -107,6 +126,14 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 
 <a id="quickstart"></a>
 ## 快速开始
+
+在[已装好依赖的 GPU 机器](docs/perf/deploy.md)上，可以一键编译并验证一种放置，也可以指定本地模型，逐一比对五种放置生成的 token。第一条命令列出全部可选名称，无需 GPU。
+
+```bash
+python3 scripts/placement.py --list
+./scripts/deploy.sh --placement daisy-chain
+./scripts/deploy.sh --qwen /models/Qwen3-30B-A3B
+```
 
 研究中记录下来的环境配置见 [RTX 5090 构建环境与完整构建命令](docs/build/rtx-5090-environment.md)。遇到构建或运行问题时，请使用[排错指南与问题报告表](docs/troubleshooting.md)。
 
@@ -226,15 +253,15 @@ HBFSim 使用派生自 **bpftime / eGPU** 的拦截路径，自动改写受支�
 | Capacity 地址可能进入无法证明安全的代码 | 拒绝 kernel 启动 |
 | Timing 地址进入无法证明安全的代码 | 默认允许执行，但记为 `opaque_unmodeled_timing`，不计入建模覆盖；`strict` 策略下拒绝启动 |
 
-受支持的基础访问包括标量与向量 global load/store；atomic、`cp.async`、texture 等未覆盖访问会被报告。详见 [PTX 插桩](docs/skills/02-ptx-instrumentation.md)、[CUDA 内存语义](docs/skills/03-cuda-memory-semantics.md)和 [SASS 恢复](tools/sass_runtime/README.md)。
+受支持的基础访问包括标量与向量 global load/store；未覆盖的原子操作和纹理访问会被报告。详见 [PTX 插桩](docs/skills/02-ptx-instrumentation.md)、[CUDA 内存语义](docs/skills/03-cuda-memory-semantics.md)和 [SASS 恢复](tools/sass_runtime/README.md)。
 
 ### 2. GPU 执行与等待：不能把可隐藏的延迟全部变成停顿
 
 真实 GPU 发出 load 后，可以继续执行不依赖该结果的指令，直到消费者需要数据时才等待。若在 load 发射点同步等完整段模拟延迟，就会阻止这些独立指令提前执行，改变原本的计算与访存重叠。
 
-HBFSim 的**依赖点等待实验路径**将发射与消费分开：发射时记录 device future，遇到第一条使用结果的指令时，再等待尚未完成的模拟服务。
+在五种放置中，默认快速路径记录数据的预计就绪时间，在首次使用时计算剩余停顿。假设一次 HBF 读取需要 10 µs，独立计算已用掉 4 µs，首次使用时还差 6 µs。默认路径记下这 6 µs，在内核退出时结算。对 `side-by-side` 和 `hbf-only`，还可以设置 `HBFSIM_FAST_CONSUME=wait`，让当前 warp 在首次使用时等待，其他 warp 继续执行。`cp.async` 分组和逐次访存路径见[计时指南](docs/perf/fast-timing-modes.md)。
 
-**默认构建仍使用发射点等待；依赖点等待是需要显式启用的实验路径。** 依赖点等待需要 `HBFSIM_ENABLE_TIMING_FUTURES=ON`、CUDA 13 与 `sm_120`，目前覆盖 Timing 区间中的 load 和 `fast` 标量模型。RTX 5090 上已通过 6 个等待语义用例；配套 profile 的准入条件和现有配置限制见[实现与验证说明](docs/52-main-gpu-thermal-integration/README.md)及[缺陷复核](docs/51-defect-review-and-fixes.md)。
+另有一条使用 device future 的实验路径，需要 `HBFSIM_ENABLE_TIMING_FUTURES=ON`、CUDA 13 和 `sm_120`。详见[实现说明](docs/52-main-gpu-thermal-integration/README.md)。
 
 ### 3. 显存与容量服务：分开研究“更慢的内存”和“更大的内存”
 
@@ -311,7 +338,7 @@ HBFSIM_CUDA_ROOT=/usr/local/cuda-12.8 \
 cmake --build build-gpu -j"$(nproc)"
 ```
 
-实验性的依赖点等待路径需要 CUDA 13 与 `sm_120`：在同一个构建目录上执行 `cmake -S . -B build-gpu -DHBFSIM_ENABLE_TIMING_FUTURES=ON` 重新配置后再构建。[`scripts/ci/check_clean_build.sh`](scripts/ci/check_clean_build.sh) 会在某个提交的全新克隆上依次运行快速开始、上面的构建和这个重新配置后的构建。
+独立的 device future 实验路径需要 CUDA 13 与 `sm_120`：在同一个构建目录上执行 `cmake -S . -B build-gpu -DHBFSIM_ENABLE_TIMING_FUTURES=ON` 重新配置后再构建。[`scripts/ci/check_clean_build.sh`](scripts/ci/check_clean_build.sh) 会在某个提交的全新克隆上依次运行快速开始、上面的构建和这个重新配置后的构建。
 
 应用通过 [C API](include/hbfsim/api.h)注册需要建模的地址，例如将一段已分配显存注册为 Timing 区间：
 
@@ -395,7 +422,7 @@ HBFSim 的公开验证覆盖真实推理框架接入、权重注册与消费者�
 | 理解内部实现 | [文档索引](docs/README.md) · [子系统阅读指南](docs/skills/) |
 | 运行与复现实验 | [实验记录](docs/proofs/) · [评估 runbook](docs/eval/) · [复现包](reproduction/) |
 | 使用扩展模块 | [UCIe / 多 HBF device](docs/ucie/README.md) · [EQ3](docs/eq3_thermal/README.md) · [SASS 恢复](tools/sass_runtime/README.md) |
-| 查看计划和版本 | [TODO](TODO.md) · [v1.0.0](docs/releases/v1.0.0.md) · [v0.1.1](docs/releases/v0.1.1.md) |
+| 查看计划和版本 | [TODO](TODO.md) · [v1.1](docs/releases/v1.1.0.md) · [v1.0.0](docs/releases/v1.0.0.md) · [v0.1.1](docs/releases/v0.1.1.md) |
 
 历史文档、日志与输入示例使用路径归一化的公开副本，填写路径和校验副本的方法见 [PUBLIC_COPY_NOTICE.md](PUBLIC_COPY_NOTICE.md)。
 

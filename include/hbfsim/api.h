@@ -121,6 +121,17 @@ int hbfsim_get_wait_stats(hbfsim_context* context, hbfsim_wait_stats* out);
 int hbfsim_get_capacity_stats_v1(hbfsim_context* context,
                                  hbfsim_capacity_stats_v1* out);
 int hbfsim_unregister(hbfsim_context* context, void* range_base);
+/* FAST settle read-latency provider (include/hbfsim/fast_latency.hpp):
+ * publishes a new per-class read-latency table (nanoseconds, before
+ * time_scale; classes a power of two <= 256, class_shift <= 31; a page's
+ * class is (page index in the settle hull >> class_shift) & (classes - 1)).
+ * Launches that start after the call use it; running launches keep their
+ * table. For an external model (MQSim per-channel latencies, a thermal
+ * model). HBFSIM_UNSUPPORTED when no settle area exists yet or the build has
+ * no CUDA runtime; HBFSIM_INVALID_ARGUMENT for a bad table. */
+int hbfsim_fast_latency_publish(hbfsim_context* context,
+                                const uint64_t* read_latency_ns, uint32_t classes,
+                                uint32_t class_shift);
 void hbfsim_context_destroy(hbfsim_context* context);
 
 #ifdef __cplusplus

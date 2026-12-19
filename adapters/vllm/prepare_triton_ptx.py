@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -106,7 +107,7 @@ def transform_one(plugin_path: pathlib.Path, payload: bytes,
     for size in (1 << 20, 4 << 20, 16 << 20, 64 << 20):
         output = ctypes.create_string_buffer(size)
         status = plugin.process_input(request, size, output)
-        if status == 66:
+        if status in (-errno.ENOSPC, 66):  # Older passes used 66 for short output.
             continue
         if status != 0:
             raise RuntimeError(

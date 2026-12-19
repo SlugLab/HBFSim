@@ -12,6 +12,7 @@
 
 #include <hbfsim/arch_pool.hpp>
 #include <hbfsim/control_flags.hpp>
+#include <hbfsim/fast_latency.hpp>
 #include <hbfsim/fast_settle.hpp>
 
 #include <cuda.h>
@@ -28,312 +29,14 @@
 #include <string>
 #include <vector>
 
+#include "settle_live_fixture.hpp"
+#include <hbfsim/profile.hpp>
+
 namespace {
 
+using namespace settle_live;
 using hbfsim::device::DeviceTimingState;
-using hbfsim::device::PageEntry;
-using hbfsim::device::SharedCompletionSlot;
-using hbfsim::device::SharedControlHeader;
-using hbfsim::device::SharedRangeRecord;
-using hbfsim::device::SharedRequestSlot;
 namespace fs = hbfsim::fast_settle;
-
-constexpr std::uint32_t kRing = 2;
-constexpr std::uint64_t kGeneration = 21;
-constexpr std::uint32_t kPage = 4096;
-constexpr std::uint32_t kDataPages = 4096;  // pages the cases register by default
-constexpr std::uint32_t kAllocatedPages = 16384;  // 64 MiB
-
-void ck(CUresult status, const char* what)
-{
-    if (status == CUDA_SUCCESS) return;
-    const char* text = "CUDA error";
-    cuGetErrorString(status, &text);
-    throw std::runtime_error(std::string(what) + ": " + text);
-}
-
-std::string read_file(const char* path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error(std::string("open ") + path);
-    return {std::istreambuf_iterator<char>(input), {}};
-}
-
-std::size_t control_bytes()
-{
-    return sizeof(SharedControlHeader) +
-           sizeof(SharedRangeRecord) * hbfsim::device::kRangeCapacity +
-           sizeof(SharedRequestSlot) * kRing +
-           sizeof(SharedCompletionSlot) * kRing + sizeof(PageEntry) * kRing;
-}
-
-struct Pool {
-    std::uint64_t latency_ns;
-    std::uint64_t bandwidth;
-};
-
-enum class RunMode { Native, Zero, Apply, Accumulate };
-const char* name_of(RunMode m)
-{
-    switch (m) {
-    case RunMode::Native: return "native";
-    case RunMode::Zero: return "zero_injected";
-    case RunMode::Apply: return "apply";
-    case RunMode::Accumulate: return "accumulate";
-    }
-    return "?";
-}
-
-struct Launch {
-    double gpu_ms{0};
-    std::vector<unsigned> out;
-    fs::LaunchRecord record{};
-    DeviceTimingState state{};
-    // Request accounting of the settled module over this launch.
-    hbfsim::device::AccessAccountingCounters accounting{};
-};
-
-struct Fixture {
-    CUmodule native{}, settled{};
-    CUdeviceptr control{}, state{}, table{}, area{}, states{}, data{}, out{};
-    std::size_t out_threads{1u << 20};
-    std::uint64_t states_capacity{0};
-
-    Fixture(const std::string& ptx)
-    {
-        ck(cuModuleLoadData(&native, ptx.c_str()), "load native PTX");
-        hbfsim::ptx::TransformRequest request{};
-        request.full_ptx = ptx;
-        request.fast_settle = true;
-#if defined(HBFSIM_SETTLE_LIVE_PTXAS)
-        request.ptxas = HBFSIM_SETTLE_LIVE_PTXAS;
-#endif
-        const auto result = hbfsim::ptx::transform_ptx(request);
-        if (!result.modified) throw std::runtime_error("pass did not modify the module");
-        char log[16384] = {};
-        CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
-        void* values[] = {log, reinterpret_cast<void*>(sizeof(log))};
-        const auto status = cuModuleLoadDataEx(&settled, result.output_ptx.c_str(), 2, options, values);
-        if (status != CUDA_SUCCESS) {
-            std::fprintf(stderr, "%s\n", log);
-            ck(status, "load settle PTX");
-        }
-        ck(cuMemAlloc(&control, control_bytes()), "alloc control");
-        ck(cuMemAlloc(&state, hbfsim::device::kDeviceStateBytes), "alloc state");
-        ck(cuMemAlloc(&table, sizeof(hbfsim::arch::ArchPoolTable)), "alloc table");
-        ck(cuMemAlloc(&area, sizeof(fs::Area)), "alloc area");
-        ck(cuMemAlloc(&data, std::size_t{kAllocatedPages} * kPage), "alloc data");
-        ck(cuMemAlloc(&out, out_threads * sizeof(unsigned)), "alloc out");
-        std::vector<std::uint32_t> pattern(std::size_t{kAllocatedPages} * kPage / 4);
-        for (std::size_t i = 0; i < pattern.size(); ++i)
-            pattern[i] = static_cast<std::uint32_t>(i * 2654435761u + 12345u);
-        ck(cuMemcpyHtoD(data, pattern.data(), pattern.size() * 4), "fill data");
-    }
-    ~Fixture()
-    {
-        for (auto p : {out, data, states, area, table, state, control})
-            if (p) cuMemFree(p);
-        if (settled) cuModuleUnload(settled);
-        if (native) cuModuleUnload(native);
-    }
-
-    // ranges: (first page, pages) of data registered as FAST ranges.
-    fs::Descriptor configure(const Pool& pool, bool zero, fs::Mode mode,
-                             const std::vector<std::pair<std::uint32_t, std::uint32_t>>& ranges)
-    {
-        hbfsim::arch::ArchPoolTable t{};
-        t.magic = hbfsim::arch::kTableMagic;
-        t.version = hbfsim::arch::kTableVersion;
-        t.table_bytes = sizeof(t);
-        t.generation = kGeneration;
-        t.pool_count = 1;
-        t.flags = hbfsim::arch::kTableFilterEnabled;
-        t.pools[0].read_latency_ns = pool.latency_ns;
-        t.pools[0].program_latency_ns = pool.latency_ns;
-        t.pools[0].bandwidth_bytes_per_s = pool.bandwidth;
-        t.pools[0].stacks = 1;
-        t.pools[0].page_bytes = kPage;
-        t.pools[0].kind = static_cast<std::uint32_t>(hbfsim::arch::PoolKind::Hbf);
-        t.pools[0].flags = hbfsim::arch::kPoolPresent;
-        ck(cuMemcpyHtoD(table, &t, sizeof(t)), "write table");
-
-        std::vector<std::byte> bytes(control_bytes());
-        auto* h = reinterpret_cast<SharedControlHeader*>(bytes.data());
-        h->magic = hbfsim::device::kControlMagic;
-        h->abi_version = hbfsim::device::kControlAbiVersion;
-        h->header_bytes = sizeof(*h);
-        h->region_bytes = bytes.size();
-        h->ring_capacity = kRing;
-        h->range_capacity = hbfsim::device::kRangeCapacity;
-        h->page_capacity = kRing;
-        h->range_count = static_cast<std::uint32_t>(ranges.size());
-        h->range_offset = sizeof(*h);
-        h->request_offset = h->range_offset + sizeof(SharedRangeRecord) * hbfsim::device::kRangeCapacity;
-        h->completion_offset = h->request_offset + sizeof(SharedRequestSlot) * kRing;
-        h->page_offset = h->completion_offset + sizeof(SharedCompletionSlot) * kRing;
-        h->heartbeat_ns = 1;
-        h->request_timeout_ns = 30'000'000'000ULL;
-        h->heartbeat_timeout_ns = 30'000'000'000ULL;
-        h->time_scale = 1;
-        h->reserved0 = zero ? hbfsim::control_flags::kZeroInjectedWait : 0U;
-        h->control_generation = kGeneration;
-        h->read_latency_ns = pool.latency_ns;
-        h->program_latency_ns = pool.latency_ns;
-        h->aggregate_bandwidth_bytes_per_s = pool.bandwidth;
-        h->timing_model = 1;
-        h->device_state_address = state;
-        h->device_state_bytes = hbfsim::device::kDeviceStateBytes;
-        h->producer_mode = hbfsim::device::kProducerModeGpuExclusive;
-        h->device_state_generation = kGeneration;
-        h->reserved_device_state[hbfsim::arch::kHeaderTableAddressSlot] = table;
-        h->reserved_device_state[hbfsim::arch::kHeaderTableBytesSlot] = sizeof(t);
-        auto* records = reinterpret_cast<SharedRangeRecord*>(bytes.data() + h->range_offset);
-        std::vector<fs::RangeSpan> spans;
-        for (std::size_t i = 0; i < ranges.size(); ++i) {
-            auto& r = records[i];
-            r = {};
-            r.base = data + std::uint64_t{ranges[i].first} * kPage;
-            r.length = std::uint64_t{ranges[i].second} * kPage;
-            r.file_offset = std::uint64_t{ranges[i].first} * kPage;
-            r.range_id = static_cast<std::uint32_t>(i + 1);
-            r.mode = 1;
-            r.permissions = 1;
-            r.page_bytes = kPage;
-            spans.push_back({r.base, r.length, r.mode, r.page_bytes, r.reserved1});
-        }
-        ck(cuMemcpyHtoD(control, bytes.data(), bytes.size()), "write control");
-
-        const auto plan = fs::plan_page_states(spans.data(), spans.size(), t, fs::kMaxStatePages);
-        if (!plan.ok) throw std::runtime_error(std::string("plan: ") + plan.reason);
-        if (plan.pages > states_capacity) {
-            if (states) cuMemFree(states);
-            ck(cuMemAlloc(&states, plan.pages * 4), "alloc states");
-            states_capacity = plan.pages;
-        }
-        std::vector<std::uint32_t> image(plan.pages, fs::kNever);
-        for (const auto& [first, n] : plan.registered)
-            for (std::uint64_t p = first; p < first + n; ++p) image[p] = 0;
-        ck(cuMemcpyHtoD(states, image.data(), image.size() * 4), "write states");
-        fs::Descriptor d{};
-        CUdevice device{};
-        int sms = 0, sm_threads = 0, sm_blocks = 0, sm_smem = 0, block_reserved = 0, sm_regs = 0;
-        ck(cuCtxGetDevice(&device), "device");
-        ck(cuDeviceGetAttribute(&sm_smem, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, device), "smem");
-        ck(cuDeviceGetAttribute(&block_reserved, CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK, device), "reserved smem");
-        ck(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "sms");
-        ck(cuDeviceGetAttribute(&sm_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, device), "threads");
-        ck(cuDeviceGetAttribute(&sm_blocks, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR, device), "blocks");
-        ck(cuDeviceGetAttribute(&sm_regs, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR, device), "regs");
-        fs::DeviceLimits limits{static_cast<std::uint32_t>(sms),
-                                static_cast<std::uint32_t>(sm_threads),
-                                static_cast<std::uint32_t>(sm_blocks),
-                                static_cast<std::uint32_t>(sm_smem),
-                                static_cast<std::uint32_t>(block_reserved)};
-        limits.max_regs_per_sm = static_cast<std::uint32_t>(sm_regs);
-        if (!fs::describe(d, plan, t, 1, h->request_timeout_ns, mode, kGeneration, states, limits))
-            throw std::runtime_error("describe");
-        std::vector<std::byte> area_image(sizeof(fs::Area));
-        std::memcpy(area_image.data(), &d, sizeof(d));
-        ck(cuMemcpyHtoD(area, area_image.data(), area_image.size()), "write area");
-
-        // Device timing state with the snapshot (range copy, header copy,
-        // settle area in head.fast_area_address).
-        std::vector<std::byte> s(hbfsim::device::kDeviceStateBytes);
-        auto* initial = reinterpret_cast<DeviceTimingState*>(s.data());
-        initial->magic = hbfsim::device::kDeviceTimingStateMagic;
-        initial->generation = kGeneration;
-        auto* snapshot = reinterpret_cast<hbfsim::device::ControlSnapshot*>(
-            s.data() + sizeof(DeviceTimingState) + sizeof(hbfsim::device::DeviceWaitTrack));
-        hbfsim::device::ControlSnapshotHead head{};
-        snapshot->header = *h;
-        for (std::size_t i = 0; i < ranges.size(); ++i) snapshot->ranges[i] = records[i];
-        head.magic = hbfsim::device::kControlSnapshotMagic;
-        head.sequence = 2;
-        head.control_address = control;
-        head.generation = kGeneration;
-        head.range_count = static_cast<std::uint32_t>(ranges.size());
-        head.envelope_begin = records[0].base;
-        head.envelope_end = records[ranges.size() - 1].base + records[ranges.size() - 1].length;
-        head.fast_area_address = area;
-        snapshot->head = head;
-        ck(cuMemcpyHtoD(state, s.data(), s.size()), "write state");
-        put(settled, "__hbfsim_control", static_cast<unsigned long long>(control));
-        put(settled, "__hbfsim_control_generation", static_cast<unsigned long long>(kGeneration));
-        // Request accounting on (as the vLLM driver's --request-accounting).
-        hbfsim::device::AccessAccountingConfig accounting{};
-        accounting.magic = hbfsim::device::kAccessAccountingMagic;
-        accounting.version = hbfsim::device::kAccessAccountingVersion;
-        accounting.struct_bytes = sizeof(accounting);
-        accounting.enabled = 1;
-        accounting.request_epoch = 1;
-        put(settled, "__hbfsim_access_accounting_config", accounting);
-        // Drop the helper's cached timing-state pointer.
-        const unsigned long long cache[3] = {0, 0, 0};
-        put(settled, "__hbfsim_device_state_cache", cache);
-        return d;
-    }
-
-    template <class T> void put(CUmodule module, const char* name, const T& value)
-    {
-        CUdeviceptr pointer{};
-        std::size_t size{};
-        ck(cuModuleGetGlobal(&pointer, &size, module, name), name);
-        if (size != sizeof(value)) throw std::runtime_error(std::string("size ") + name);
-        ck(cuMemcpyHtoD(pointer, &value, sizeof(value)), name);
-    }
-
-    Launch launch(RunMode mode, const char* kernel_name, std::uint32_t blocks,
-                  std::uint32_t threads, std::vector<void*> args, std::uint32_t smem = 0)
-    {
-        CUfunction kernel{};
-        ck(cuModuleGetFunction(&kernel, mode == RunMode::Native ? native : settled, kernel_name), kernel_name);
-        ck(cuMemsetD32(out, 0, out_threads), "clear out");
-        hbfsim::device::AccessAccountingCounters counters_before{};
-        if (mode != RunMode::Native) counters_before = counters();
-        CUevent begin{}, end{};
-        ck(cuEventCreate(&begin, CU_EVENT_DEFAULT), "event");
-        ck(cuEventCreate(&end, CU_EVENT_DEFAULT), "event");
-        ck(cuEventRecord(begin, nullptr), "record");
-        ck(cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, smem, nullptr, args.data(), nullptr), "launch");
-        ck(cuEventRecord(end, nullptr), "record");
-        ck(cuCtxSynchronize(), "synchronize");
-        Launch result{};
-        float ms = 0;
-        ck(cuEventElapsedTime(&ms, begin, end), "elapsed");
-        result.gpu_ms = ms;
-        cuEventDestroy(begin);
-        cuEventDestroy(end);
-        result.out.resize(std::size_t{blocks} * threads);
-        ck(cuMemcpyDtoH(result.out.data(), out, result.out.size() * sizeof(unsigned)), "read out");
-        if (mode != RunMode::Native) {
-            fs::Totals totals{};
-            ck(cuMemcpyDtoH(&totals, area + offsetof(fs::Area, totals), sizeof(totals)), "read totals");
-            if (totals.launches == 0) throw std::runtime_error("no launch settled");
-            const auto index = (totals.launches - 1) % fs::kRecordSlots;
-            ck(cuMemcpyDtoH(&result.record,
-                            area + offsetof(fs::Area, records) + index * sizeof(fs::LaunchRecord),
-                            sizeof(fs::LaunchRecord)), "read record");
-            ck(cuMemcpyDtoH(&result.state, state, sizeof(result.state)), "read state");
-            const auto after = counters();
-            const auto* a = reinterpret_cast<const std::uint64_t*>(&after);
-            const auto* b = reinterpret_cast<const std::uint64_t*>(&counters_before);
-            auto* d = reinterpret_cast<std::uint64_t*>(&result.accounting);
-            for (std::size_t i = 0; i < sizeof(after) / 8; ++i) d[i] = a[i] - b[i];
-        }
-        return result;
-    }
-
-    hbfsim::device::AccessAccountingCounters counters()
-    {
-        hbfsim::device::AccessAccountingCounters value{};
-        CUdeviceptr pointer{};
-        std::size_t size{};
-        ck(cuModuleGetGlobal(&pointer, &size, settled, "__hbfsim_access_accounting_counters"),
-           "accounting counters");
-        ck(cuMemcpyDtoH(&value, pointer, sizeof(value)), "read accounting");
-        return value;
-    }
-};
 
 struct Case {
     const char* name;
@@ -346,6 +49,10 @@ struct Case {
     // even split (the block scheduler need not spread blocks evenly).
     std::uint64_t chain_max{0};
     std::uint32_t smem{0};  // dynamic shared memory per block, bytes
+    // Model provider: the table, and the launch's expected latency term (the
+    // largest warp sum of first-touch latencies times the waves).
+    LatencyTable latency{};
+    std::uint64_t latency_ns{0};
 };
 
 int failures = 0;
@@ -401,9 +108,18 @@ void run_case(Fixture& f, const Case& c)
     for (auto mode : {RunMode::Zero, RunMode::Apply, RunMode::Accumulate}) {
         const auto d = f.configure(c.pool, mode == RunMode::Zero,
                                    mode == RunMode::Accumulate ? fs::Mode::Accumulate : fs::Mode::Apply,
-                                   c.ranges);
-        expect(fs::settle_delay_ns(d, c.pages, c.chain) == c.delay_ns,
+                                   c.ranges, c.latency);
+        const bool model = !c.latency.read_latency_ns.empty();
+        expect((model ? fs::settle_delay_latency_ns(d, c.pages, c.latency_ns)
+                      : fs::settle_delay_ns(d, c.pages, c.chain)) == c.delay_ns,
                std::string(c.name) + ": analytic delay of the descriptor");
+        // The settle step overlaps the transfer with the kernel's own run
+        // (delay = max(latency, transfer - elapsed)): a bandwidth-bound case
+        // is charged the transfer less the elapsed kernel time, so the
+        // record lies between the rule at the zero run's GPU time + 50 us
+        // and the rule at 0.
+        const auto elapsed_bound =
+            static_cast<std::uint64_t>((gpu[1] > 0 ? gpu[1] : 1.0) * 1e6) + 50'000;
         DeviceTimingState before{};
         Launch last{};
         for (int repeat = 0; repeat < 3; ++repeat) {
@@ -418,9 +134,13 @@ void run_case(Fixture& f, const Case& c)
                    tag + ": chain " + std::to_string(last.record.chain) + " (waves " +
                        std::to_string(last.record.waves) + ") not in [" +
                        std::to_string(c.chain) + ", " + std::to_string(chain_max) + "]");
-            const auto delay = fs::settle_delay_ns(d, c.pages, last.record.chain);
-            expect(last.record.delay_ns == delay && (c.chain_max != 0 || delay == c.delay_ns),
-                   tag + ": delay " + std::to_string(last.record.delay_ns) + " != " + std::to_string(delay));
+            const auto latency = model ? c.latency_ns : last.record.chain * d.page_service_ns;
+            const auto high = fs::settle_delay_overlap_ns(d, c.pages, latency, 0);
+            const auto low = fs::settle_delay_overlap_ns(d, c.pages, latency, elapsed_bound);
+            expect(last.record.delay_ns <= high && last.record.delay_ns >= low &&
+                       (c.chain_max != 0 || high == c.delay_ns),
+                   tag + ": delay " + std::to_string(last.record.delay_ns) + " not in [" +
+                       std::to_string(low) + ", " + std::to_string(high) + "]");
             expect(last.record.applied == (mode == RunMode::Apply ? 1U : 0U), tag + ": applied flag");
             expect(last.state.critical_wait_ns - before.critical_wait_ns == last.record.delay_ns,
                    tag + ": critical_wait_ns grew by the delay");
@@ -470,6 +190,293 @@ void run_case(Fixture& f, const Case& c)
     json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"" << c.name << "\",\"native_ms\":" << gpu[0]
          << ",\"zero_ms\":" << gpu[1] << ",\"apply_ms\":" << gpu[2] << ",\"accumulate_ms\":" << gpu[3]
          << ",\"delay_ns\":" << c.delay_ns << ",\"pages\":" << c.pages << ",\"chain\":" << c.chain << "}";
+}
+
+// Every block reads the same 8 pages; 4,096 blocks of 256 threads are
+// several waves. Only the first wave fetches the pages, so the launch is
+// charged one wave's latency, not one per wave (access-cost K1/K4).
+void run_reread(Fixture& f)
+{
+    const Pool slow{200'000, 1'536'000'000'000ULL};
+    CUfunction kernel{};
+    ck(cuModuleGetFunction(&kernel, f.native, "settle_reread"), "settle_reread");
+    int per_sm = 0, sms = 0;
+    CUdevice device{};
+    ck(cuCtxGetDevice(&device), "device");
+    ck(cuOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, 256, 0), "occupancy");
+    ck(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "sms");
+    const std::uint64_t blocks = 4096, resident = static_cast<std::uint64_t>(per_sm) * sms;
+    const auto waves = (blocks + resident - 1) / resident;
+    expect(waves >= 3, "reread: the launch must span at least 3 waves");
+    std::vector<void*> args{&f.data, &f.out};
+    const auto native = f.launch(RunMode::Native, "settle_reread", 4096, 256, args);
+    (void)f.configure(slow, false, fs::Mode::Apply, {{0, kDataPages}});
+    for (int r = 0; r < 3; ++r) {
+        const auto last = f.launch(RunMode::Apply, "settle_reread", 4096, 256, args);
+        const auto tag = "reread/" + std::to_string(r);
+        expect(last.out == native.out, tag + ": output equals native");
+        expect(last.record.pages == 8, tag + ": pages " + std::to_string(last.record.pages));
+        expect(last.record.delay_ns >= 200'000 && last.record.delay_ns <= 300'000,
+               tag + ": delay " + std::to_string(last.record.delay_ns) + " ns over " +
+                   std::to_string(waves) + " waves, expected one wave's 200,000 ns");
+        if (r == 2) {
+            std::printf("reread: %llu waves, delay %.4f ms, GPU %.4f ms\n",
+                        static_cast<unsigned long long>(waves), last.record.delay_ns / 1e6, last.gpu_ms);
+            json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"reread\",\"waves\":" << waves
+                 << ",\"delay_ns\":" << last.record.delay_ns << ",\"gpu_ms\":" << last.gpu_ms << "}";
+        }
+    }
+}
+
+// A kernel whose own run covers (or not) the transfer of its pages: 512
+// warps read one page each on a 1 GB/s pool (2.097 ms of transfer), then
+// spin. The settle step charges max(latency, transfer - elapsed): about
+// transfer - 1 ms after a 1 ms spin, about the latency after a 3 ms spin.
+void run_overlap_bandwidth(Fixture& f);
+
+// Pool bandwidth by request size: a kernel whose loads read 128 bytes of
+// each page per instruction, 1,024 pages on a 1 GB/s pool whose table gives
+// 0.5 GB/s at 128-byte requests: the bandwidth term is 1,024 x 8,192 ns
+// (8.389 ms), not the pool's 1,024 x 4,096 ns (4.194 ms). Without the table
+// (same measuring module) the pool's bandwidth.
+void run_request_bandwidth(const std::string& ptx)
+{
+    Fixture f(ptx, false, false, {}, false, true);
+    const Pool pool{20'000, 1'000'000'000ULL};
+    std::vector<void*> args{&f.data, &f.out};
+    const auto native = f.launch(RunMode::Native, "settle_request", 32, 256, args);
+    const std::vector<hbfsim::RequestBandwidthPoint> points{
+        {16, 250'000'000ULL}, {128, 500'000'000ULL}, {512, 1'000'000'000ULL}};
+    for (const bool with_table : {false, true}) {
+        f.request_table = {};
+        if (with_table && !fs::request_bandwidth_table(f.request_table, points, 4096, 1, 1))
+            throw std::runtime_error("request table");
+        (void)f.configure(pool, false, fs::Mode::Apply, {{0, kDataPages}});
+        const auto last = f.launch(RunMode::Apply, "settle_request", 32, 256, args);
+        const auto tag = std::string("request/") + (with_table ? "table" : "pool");
+        expect(last.out == native.out, tag + ": output equals native");
+        expect(last.record.pages == 1024, tag + ": pages " + std::to_string(last.record.pages));
+        const double want = with_table ? 8.388608 : 4.194304;
+        const double got = last.record.delay_ns / 1e6;
+        expect(got >= want - 0.1 && got <= want + 0.01,
+               tag + ": delay " + std::to_string(got) + " ms, expected about " + std::to_string(want) + " ms");
+        std::printf("request: %s delay %.4f ms (transfer %.4f ms)\n", with_table ? "table" : "pool", got, want);
+        json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"request_bandwidth\",\"table\":"
+             << (with_table ? "true" : "false") << ",\"delay_ns\":" << last.record.delay_ns << "}";
+    }
+    // Two 64-byte rows per page and instruction: the request size is 64
+    // bytes (bytes in one 128-byte line), not the 128 bytes the instruction
+    // reads from the page. Table point 64 B at 0.4 GB/s: 1,024 x 10,240 ns.
+    {
+        const std::vector<hbfsim::RequestBandwidthPoint> rows{
+            {16, 250'000'000ULL}, {64, 400'000'000ULL}, {128, 500'000'000ULL}};
+        const auto native_rows = f.launch(RunMode::Native, "settle_request_rows", 32, 256, args);
+        f.request_table = {};
+        if (!fs::request_bandwidth_table(f.request_table, rows, 4096, 1, 1)) throw std::runtime_error("table");
+        (void)f.configure(pool, false, fs::Mode::Apply, {{0, kDataPages}});
+        const auto last = f.launch(RunMode::Apply, "settle_request_rows", 32, 256, args);
+        expect(last.out == native_rows.out, "request/rows: output equals native");
+        const double got = last.record.delay_ns / 1e6, want = 10.48576;
+        expect(got >= want - 0.1 && got <= want + 0.01,
+               "request/rows: delay " + std::to_string(got) + " ms, expected about 10.486 ms (64-byte requests)");
+        std::printf("request: rows delay %.4f ms (transfer %.4f ms)\n", got, want);
+        json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"request_rows\",\"delay_ns\":" << last.record.delay_ns << "}";
+    }
+}
+
+// Many waves (40 or 70), every wave busy, two claim pages: the first wave
+// (8 shared pages) and one late wave (35, 8 more pages). The launch is
+// charged two latencies (400 us), not the late wave's once per wave from the
+// 32nd on (the shared last bucket gave 2 ms at 40 waves).
+void run_late_wave(Fixture& f)
+{
+    const Pool slow{200'000, 1'536'000'000'000ULL};
+    CUfunction kernel{};
+    ck(cuModuleGetFunction(&kernel, f.native, "settle_late_wave"), "settle_late_wave");
+    int per_sm = 0, sms = 0;
+    CUdevice device{};
+    ck(cuCtxGetDevice(&device), "device");
+    ck(cuOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, 256, 0), "occupancy");
+    ck(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "sms");
+    const std::uint64_t resident = static_cast<std::uint64_t>(per_sm) * sms;
+    for (const std::uint64_t waves : {40ULL, 70ULL}) {
+        const auto blocks = static_cast<std::uint32_t>(resident * waves);
+        if ((1u << 19) + resident * 256 > f.out_threads) throw std::runtime_error("late_wave: output buffer too small");
+        unsigned first = static_cast<unsigned>(resident * 35), end = static_cast<unsigned>(resident * 36);
+        std::vector<void*> args{&f.data, &first, &end, &f.out};
+        const auto native = f.launch(RunMode::Native, "settle_late_wave", blocks, 256, args);
+        (void)f.configure(slow, false, fs::Mode::Apply, {{0, kDataPages}});
+        const auto last = f.launch(RunMode::Apply, "settle_late_wave", blocks, 256, args);
+        const auto tag = "late_wave/" + std::to_string(waves);
+        expect(last.out == native.out, tag + ": output equals native");
+        expect(last.record.pages == 16, tag + ": pages " + std::to_string(last.record.pages));
+        expect(last.record.delay_ns >= 400'000 && last.record.delay_ns <= 500'000,
+               tag + ": delay " + std::to_string(last.record.delay_ns) +
+                   " ns, expected two waves' 400,000 ns");
+        // A second launch reuses the arena: no value left from the first.
+        const auto again = f.launch(RunMode::Apply, "settle_late_wave", blocks, 256, args);
+        expect(again.record.delay_ns >= 400'000 && again.record.delay_ns <= 500'000,
+               tag + ": second launch delay " + std::to_string(again.record.delay_ns));
+        std::printf("late_wave: %llu waves (resident %llu), delay %.4f / %.4f ms\n",
+                    static_cast<unsigned long long>(waves), static_cast<unsigned long long>(resident),
+                    last.record.delay_ns / 1e6, again.record.delay_ns / 1e6);
+        json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"late_wave\",\"waves\":" << waves
+             << ",\"delay_ns\":" << last.record.delay_ns << "}";
+    }
+}
+
+void run_overlap_bandwidth(Fixture& f)
+{
+    const Pool narrow{1'000, 1'000'000'000ULL};
+    const std::uint64_t transfer = 512ULL * 4'096;
+    for (unsigned spin : {1'000'000u, 3'000'000u}) {
+        std::vector<void*> args{&f.data, &spin, &f.out};
+        const auto native = f.launch(RunMode::Native, "settle_spin", 64, 256, args);
+        (void)f.configure(narrow, true, fs::Mode::Apply, {{0, kDataPages}});
+        const auto zero = f.launch(RunMode::Zero, "settle_spin", 64, 256, args);
+        (void)f.configure(narrow, false, fs::Mode::Apply, {{0, kDataPages}});
+        const auto last = f.launch(RunMode::Apply, "settle_spin", 64, 256, args);
+        const auto tag = "overlap_bw/" + std::to_string(spin);
+        expect(last.out == native.out, tag + ": output equals native");
+        expect(last.record.pages == 512, tag + ": pages");
+        const auto elapsed = static_cast<std::uint64_t>(zero.gpu_ms * 1e6);
+        if (spin < transfer) {
+            expect(last.record.delay_ns + spin <= transfer &&
+                       last.record.delay_ns + elapsed + 100'000 >= transfer,
+                   tag + ": delay " + std::to_string(last.record.delay_ns) +
+                       " not transfer - elapsed (transfer " + std::to_string(transfer) +
+                       ", zero-run GPU time " + std::to_string(elapsed) + ")");
+        } else {
+            expect(last.record.delay_ns <= 50'000,
+                   tag + ": delay " + std::to_string(last.record.delay_ns) +
+                       " although the kernel ran longer than the transfer");
+        }
+        std::printf("overlap_bw: spin %.1f ms, zero %.4f ms, apply %.4f ms, delay %.4f ms (transfer %.4f ms)\n",
+                    spin / 1e6, zero.gpu_ms, last.gpu_ms, last.record.delay_ns / 1e6, transfer / 1e6);
+        json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"overlap_bw\",\"spin_ns\":" << spin
+             << ",\"zero_ms\":" << zero.gpu_ms << ",\"apply_ms\":" << last.gpu_ms
+             << ",\"delay_ns\":" << last.record.delay_ns << "}";
+    }
+}
+
+// The settle wait lasts the modeled time even past the run's request
+// timeout (on a slow NVMe tier, delays of 1.65 s were cut at 1.0006 s), and stops
+// early only at a cap the run sets, which is counted in the totals.
+void run_wait_cap(Fixture& f)
+{
+    const Pool five_ms{5'000'000, 1'536'000'000'000ULL};
+    unsigned k = 1;
+    std::vector<void*> args{&f.data, &k, &f.out};
+    auto timeouts = [&] {
+        fs::Totals t{};
+        ck(cuMemcpyDtoH(&t, f.area + offsetof(fs::Area, totals), sizeof(t)), "totals");
+        return t.timeouts;
+    };
+    f.request_timeout_ns = 1'000'000;
+    for (std::uint64_t cap : {0ULL, 2'000'000ULL}) {
+        f.wait_cap_ns = cap;
+        (void)f.configure(five_ms, false, fs::Mode::Apply, {{0, kDataPages}});
+        DeviceTimingState before{};
+        ck(cuMemcpyDtoH(&before, f.state, sizeof(before)), "read state");
+        const auto t0 = timeouts();
+        const auto last = f.launch(RunMode::Apply, "settle_chain", 64, 256, args);
+        const auto realized = last.state.realized_wait_ns - before.realized_wait_ns;
+        const auto tag = std::string(cap == 0 ? "no_cap" : "cap");
+        expect(last.record.delay_ns == 5'000'000, tag + ": delay " + std::to_string(last.record.delay_ns));
+        if (cap == 0) {
+            expect(realized >= 5'000'000 && realized < 5'100'000,
+                   tag + ": realized " + std::to_string(realized) +
+                       " with a 1 ms request timeout and no cap, expected the 5 ms delay");
+            expect(timeouts() == t0, tag + ": no cap hit counted");
+        } else {
+            expect(realized >= cap && realized < cap + 100'000,
+                   tag + ": realized " + std::to_string(realized) + " with a 2 ms cap");
+            expect(timeouts() == t0 + 1, tag + ": the cap hit is counted");
+        }
+        std::printf("%s: request timeout 1 ms, delay %.3f ms, realized %.3f ms, GPU %.3f ms\n", tag.c_str(),
+                    last.record.delay_ns / 1e6, realized / 1e6, last.gpu_ms);
+    }
+    f.request_timeout_ns = 30'000'000'000ULL;
+    f.wait_cap_ns = 0;
+}
+
+// Re-fetch option: a launch whose pages were read by more than one block
+// takes its bandwidth term from the measured weight bytes of its (kernel,
+// grid) signature; one whose pages were each read by one block keeps P; an
+// unmeasured signature keeps P and is listed for the offline measurement.
+void run_refetch()
+{
+    Fixture f(read_file(HBFSIM_SETTLE_LIVE_PTX), false, false, "", true);
+    const Pool narrow{1'000, 1'000'000'000ULL};  // 4,096 ns per page
+    f.refetch_entries = {{"settle_reread", 4096, 1, 1, 800ULL * 4096, 0},
+                         {"settle_chain", 64, 1, 1, 51'200ULL * 4096, 0}};
+    std::vector<void*> reread_args{&f.data, &f.out};
+    unsigned k = 1;
+    std::vector<void*> chain_args{&f.data, &k, &f.out};
+    const auto native = f.launch(RunMode::Native, "settle_reread", 4096, 256, reread_args);
+    (void)f.configure(narrow, true, fs::Mode::Apply, {{0, kDataPages}});
+    const auto zero = f.launch(RunMode::Zero, "settle_reread", 4096, 256, reread_args);
+    (void)f.configure(narrow, false, fs::Mode::Apply, {{0, kDataPages}});
+    // 8 pages, each read by every block: measured 800 pages of weight bytes.
+    const auto a = f.launch(RunMode::Apply, "settle_reread", 4096, 256, reread_args);
+    const std::uint64_t t800 = 800ULL * 4096;
+    const auto bound = static_cast<std::uint64_t>(zero.gpu_ms * 1e6) + 100'000;
+    expect(a.out == native.out, "refetch/reread: output equals native");
+    expect(a.record.pages == 8, "refetch/reread: pages");
+    expect(a.record.delay_ns <= t800 && a.record.delay_ns + bound >= t800,
+           "refetch/reread: delay " + std::to_string(a.record.delay_ns) + ", expected about " +
+               std::to_string(t800) + " less the kernel's run");
+    // One block per page: the measured entry (100 x) is not used.
+    const auto b = f.launch(RunMode::Apply, "settle_chain", 64, 256, chain_args);
+    expect(b.record.pages == 512, "refetch/chain: pages");
+    expect(b.record.delay_ns <= 512ULL * 4096,
+           "refetch/chain: delay " + std::to_string(b.record.delay_ns) +
+               " although every page was read by one block");
+    // Unmeasured signature (grid 2048): P is kept and the signature listed.
+    const auto c = f.launch(RunMode::Apply, "settle_reread", 2048, 256, reread_args);
+    expect(c.record.delay_ns <= 8ULL * 4096 + 50'000, "refetch/missing: delay " + std::to_string(c.record.delay_ns));
+    fs::RefetchTable table{};
+    ck(cuMemcpyDtoH(&table, f.area + offsetof(fs::Area, refetch), sizeof(table)), "read refetch table");
+    bool listed = false;
+    for (std::uint32_t i = 0; i < table.missing_count && i < fs::kRefetchMissing; ++i)
+        listed = listed || (table.missing[i].hash == fs::refetch_kernel_hash("settle_reread") &&
+                             table.missing[i].grid_x == 2048);
+    expect(listed, "refetch/missing: signature listed");
+    std::printf("refetch: reread delay %.4f ms (800-page transfer %.4f ms), chain %.4f ms, missing %u\n",
+                a.record.delay_ns / 1e6, t800 / 1e6, b.record.delay_ns / 1e6, table.missing_count);
+}
+
+// The model provider's table changes between launches (a new epoch): the
+// next launch's delay follows the new latencies, the configuration and the
+// page states stay. 512 warps, 4 first touches each.
+void run_epoch(Fixture& f)
+{
+    const Pool slow{200'000, 1'536'000'000'000ULL};
+    const auto d = f.configure(slow, false, fs::Mode::Apply, {{0, kDataPages}},
+                               LatencyTable{0, {5'000}});
+    unsigned k = 4;
+    std::vector<void*> args{&f.data, &k, &f.out};
+    const std::uint64_t pages = 2048;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> steps{
+        {5'000, 20'000}, {20'000, 80'000}, {200'000, 800'000}, {5'000, 20'000}};
+    std::uint64_t epoch = 1;
+    for (const auto& [read_latency, expected_latency] : steps) {
+        if (epoch > 1) f.publish(LatencyTable{0, {read_latency}});
+        const auto launch = f.launch(RunMode::Apply, "settle_chain", 64, 256, args);
+        const auto want = fs::settle_delay_latency_ns(d, pages, expected_latency);
+        const auto tag = "epoch/" + std::to_string(epoch);
+        expect(want == expected_latency, tag + ": latency-bound by construction");
+        expect(launch.record.delay_ns == want,
+               tag + ": delay " + std::to_string(launch.record.delay_ns) + " != " + std::to_string(want));
+        expect(launch.record.pages == pages && launch.record.chain == 4, tag + ": pages and chain");
+        std::printf("epoch %llu: read latency %llu ns -> delay %llu ns (GPU %.4f ms)\n",
+                    static_cast<unsigned long long>(epoch), static_cast<unsigned long long>(read_latency),
+                    static_cast<unsigned long long>(launch.record.delay_ns), launch.gpu_ms);
+        json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"epoch\",\"epoch\":" << epoch
+             << ",\"read_latency_ns\":" << read_latency << ",\"delay_ns\":" << launch.record.delay_ns
+             << ",\"gpu_ms\":" << launch.gpu_ms << "}";
+        ++epoch;
+    }
 }
 
 // Which overlap the settle wait allows (apply mode). The settling thread of
@@ -582,6 +589,11 @@ int main(int argc, char** argv)
                 // thread limit the settle rule uses.
                 ck(cuOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, waves, 1024, 0), "occupancy");
                 ck(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "sms");
+                int settled_regs = 0;
+                ck(cuFuncGetAttribute(&settled_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, waves), "regs");
+                std::printf("waves: settled kernel %d registers\n", settled_regs);
+                std::fflush(stdout);
+                if (per_sm == 0) throw std::runtime_error("settle_waves: no 1,024-thread block fits an SM");
                 const std::uint64_t blocks = 512;
                 const std::uint64_t resident = static_cast<std::uint64_t>(per_sm) * sms;
                 const std::uint64_t waves_n = (blocks + resident - 1) / resident;
@@ -667,9 +679,51 @@ int main(int argc, char** argv)
             // Pages in the hull that belong to no range are not counted.
             run_case(f, {"gap", slow, {{0, 1024}, {2048, 1024}}, "settle_chain", 64, 256, 4,
                          1024, 4, 800'000});
+            // Model provider, latency per page: pages alternate 5 / 20 us
+            // (2 classes, shift 0); each warp claims 4 consecutive pages, so
+            // every warp sums 5 + 20 + 5 + 20 = 50 us (the fixed rule would
+            // charge 4 x the pool's 200 us).
+            {
+                Case c{"per_page", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
+                       2048, 4, 50'000};
+                c.latency = LatencyTable{0, {5'000, 20'000}};
+                c.latency_ns = 50'000;
+                run_case(f, c);
+            }
+            // Classes in blocks of 4 pages (shift 2): warp w's 4 pages are
+            // all of class w & 1, so even warps sum 20 us and odd warps 80 us;
+            // the launch charges the largest warp, 80 us.
+            {
+                Case c{"class_blocks", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
+                       2048, 4, 80'000};
+                c.latency = LatencyTable{2, {5'000, 20'000}};
+                c.latency_ns = 80'000;
+                run_case(f, c);
+            }
+            run_epoch(f);
+            run_reread(f);
+            run_late_wave(f);
+            run_overlap_bandwidth(f);
+            run_wait_cap(f);
             run_overlap(f);
-            json << "]";
         }
+        {
+            // L2 eviction priority of HBF reads (TransformRequest::l2_priority
+            // "last"): the hinted loads give the native output and the same
+            // delays (the hint changes caching, not the model).
+            Fixture f(read_file(HBFSIM_SETTLE_LIVE_PTX), false, false, "last");
+            const Pool slow{200'000, 1'536'000'000'000ULL};
+            const Pool narrow{20'000, 1'000'000'000ULL};
+            run_case(f, {"l2last_chain4", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
+                         2048, 4, 800'000});
+            run_case(f, {"l2last_bandwidth", narrow, {{0, kDataPages}}, "settle_chain", 128, 256, 1,
+                         1024, 1, 1024ULL * 4096});
+            run_case(f, {"l2last_gap", slow, {{0, 1024}, {2048, 1024}}, "settle_chain", 64, 256, 4,
+                         1024, 4, 800'000});
+        }
+        run_refetch();
+        run_request_bandwidth(read_file(HBFSIM_SETTLE_LIVE_PTX));
+        json << "]";
         cuCtxDestroy(context);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "ERROR: %s\n", error.what());

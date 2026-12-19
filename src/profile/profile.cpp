@@ -1,5 +1,6 @@
 #include <hbfsim/profile.hpp>
 
+#include <hbfsim/fast_latency_config.hpp>
 #include <json.hpp>
 
 #include <algorithm>
@@ -274,7 +275,8 @@ namespace hbfsim
                                 {"id", "kind", "read_latency_ns",
                                  "program_latency_ns", "bandwidth_bytes_per_s",
                                  "stacks", "page_bytes", "capacity_bytes",
-                                 "hbm_cached", "link"},
+                                 "hbm_cached", "link", "read_latency_provider",
+                                 "bandwidth_by_request_bytes"},
                                 "pool");
             const auto &id = entry.at("id");
             if (!id.is_number_integer() || id.get<std::int64_t>() < 0 ||
@@ -295,6 +297,49 @@ namespace hbfsim
             pool.capacity_bytes =
                 entry.value("capacity_bytes", profile.capacity_bytes);
             pool.hbm_cached = entry.value("hbm_cached", true);
+            if (const auto provider = entry.find("read_latency_provider");
+                provider != entry.end())
+            {
+                try
+                {
+                    (void)fast_latency::parse_config_json(*provider);
+                }
+                catch (const std::exception &error)
+                {
+                    throw ProfileError(std::string("pool ") + error.what());
+                }
+                pool.read_latency_provider = provider->dump();
+            }
+            if (const auto points = entry.find("bandwidth_by_request_bytes");
+                points != entry.end())
+            {
+                if (!points->is_array() || points->empty() || points->size() > 8)
+                {
+                    throw ProfileError("pool bandwidth_by_request_bytes must be an array of 1 to 8 points");
+                }
+                for (const auto &point : *points)
+                {
+                    if (!point.is_object())
+                    {
+                        throw ProfileError("pool bandwidth_by_request_bytes point must be a JSON object");
+                    }
+                    reject_unknown_keys(point, {"bytes", "bandwidth_bytes_per_s"},
+                                        "pool bandwidth_by_request_bytes point");
+                    RequestBandwidthPoint p{};
+                    p.bytes = point.at("bytes").get<std::uint32_t>();
+                    p.bandwidth_bytes_per_s = point.at("bandwidth_bytes_per_s").get<std::uint64_t>();
+                    if (p.bytes == 0 || p.bandwidth_bytes_per_s == 0)
+                    {
+                        throw ProfileError("pool bandwidth_by_request_bytes needs bytes and bandwidth above 0");
+                    }
+                    if (!pool.bandwidth_by_request_bytes.empty() &&
+                        p.bytes <= pool.bandwidth_by_request_bytes.back().bytes)
+                    {
+                        throw ProfileError("pool bandwidth_by_request_bytes sizes must increase");
+                    }
+                    pool.bandwidth_by_request_bytes.push_back(p);
+                }
+            }
             if (const auto link = entry.find("link"); link != entry.end())
             {
                 if (!link->is_object())
@@ -546,6 +591,11 @@ namespace hbfsim
 
     Profile load_profile(const std::filesystem::path &path)
     {
+        return load_profile(path, nullptr);
+    }
+
+    Profile load_profile(const std::filesystem::path &path, bool *shared_cxl)
+    {
         std::ifstream input(path);
         if (!input)
         {
@@ -620,8 +670,21 @@ namespace hbfsim
                 "page_program_latency_msb_ns", profile.program_latency_ns);
             profile.page_program_latency_tsb_ns = document.value(
                 "page_program_latency_tsb_ns", profile.program_latency_ns);
+            profile.hbf_l2_priority = document.value("hbf_l2_priority", std::string{"unchanged"});
+            if (profile.hbf_l2_priority != "unchanged" && profile.hbf_l2_priority != "normal" &&
+                profile.hbf_l2_priority != "first" && profile.hbf_l2_priority != "last")
+            {
+                throw ProfileError("hbf_l2_priority must be unchanged, normal, first or last");
+            }
             parse_arch_pools(document, profile);
             validate_profile(profile);
+            if (shared_cxl)
+            {
+                const auto arch = document.find("hbfsim_arch");
+                *shared_cxl = arch == document.end()
+                    ? profile.name == "arch-a5-cxl" || profile.name == "arch-a5-cxl-floor"
+                    : arch->contains("id") && arch->at("id") == "a5-cxl";
+            }
             return profile;
         }
         catch (const ProfileError &)

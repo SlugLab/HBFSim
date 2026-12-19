@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++-13 libssl-dev python3
+            cmake ninja-build g++ libssl-dev python3
 
       - name: Configure (CUDA off, MQSim on)
         env:
@@ -56,22 +56,11 @@ jobs:
         run: cmake --build build -j"$(nproc)"
 
       - name: Run the CPU test suite
-        # Three tests are excluded because they cannot pass on a stock runner,
-        # and each exclusion is tracked in TODO.md:
-        #   vmem_tuning        reads a CSV at an absolute path on one author's
-        #                      machine (/home/.../nvme-mem2nvm/...), so it can
-        #                      only pass there.
-        #   run_with_bpftime   requires an installed CUDA toolkit at
-        #                      /usr/local/cuda-12.8.
-        #   context_lifecycle  builds a context from the cd8p-vmem-p50
-        #                      profile (1.92 TB, 4 KiB pages); its MQSim
-        #                      engine peaks at about 15 GB resident, more than
-        #                      a hosted runner has (16 GB public, 8 GB private).
-        #                      It passes on a larger machine and stays in the
-        #                      local suite.
+        # context_lifecycle peaks at about 15 GB with the full MQSim profile.
+        # Keep it in the local suite until a smaller CI fixture is available.
         run: |
-          ctest --test-dir build --output-on-failure \
-            -E 'vmem_tuning|run_with_bpftime|context_lifecycle'
+          ctest --test-dir build --output-on-failure --no-tests=error \
+            -E '^context_lifecycle$'
 
   repository-hygiene:
     name: Repository hygiene

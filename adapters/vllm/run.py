@@ -122,6 +122,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", required=True)
     parser.add_argument("--tokenizer")
     parser.add_argument("--profile")
+    import hbfsim_placement as choice
+    choice.add_argument(parser)
     parser.add_argument("--report-dir", required=True)
     parser.add_argument("--num-prompts", type=int, default=4)
     parser.add_argument("--input-len", type=int, default=32)
@@ -148,7 +150,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--hbf-timing-model",
         choices=("reference", "fast", "hybrid"),
-        default="hybrid",
+        default=None,
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup-requests", type=int, default=0)
@@ -166,7 +168,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--accounting-epoch", type=int, default=1)
     parser.add_argument("--eval-trace-capacity", type=int, default=1_000_000)
     parser.add_argument("--dry-run", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.mode == "timing":
+        try:
+            args.placement = choice.selected(args.placement)
+            # Older matrices pass only the per-cell config and FAST profile.
+            # Split A2 tensors still need the gate to inspect indexed accesses.
+            if (args.placement is None and args.hbf_timing_model == "fast" and
+                    os.environ.get("HBFSIM_ARCH_CONFIG") and os.environ.get("HBFSIM_FAST_PROFILE")):
+                import arch_placement
+                config = arch_placement.load_config()
+                if config.get("arch") == "a2" and config["placement"]["policy"] == "static_hot":
+                    args.placement = "side-by-side"
+                    args.profile = args.profile or os.environ["HBFSIM_FAST_PROFILE"]
+            if args.placement:
+                args.profile = choice.resolve_profile(args.placement, args.profile)
+                if args.hbf_timing_model not in (None, "fast"):
+                    parser.error("--placement requires fast timing")
+                args.hbf_timing_model = "fast"
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+    elif args.placement:
+        parser.error("--placement requires --mode timing")
+    args.hbf_timing_model = args.hbf_timing_model or "hybrid"
+    return args
 
 
 def configure_environment(report: pathlib.Path) -> pathlib.Path:
@@ -267,6 +292,7 @@ def base_manifest(args: argparse.Namespace, cache: pathlib.Path) -> dict[str, An
         "mode": args.mode,
         "model": str(pathlib.Path(args.model).resolve()),
         "profile": args.profile,
+        "placement": args.placement,
         "num_prompts": args.num_prompts,
         "input_len": args.input_len,
         "output_len": args.output_len,
@@ -568,6 +594,9 @@ def main() -> int:
     phases.add("process_start", process_age_seconds())
     args = parse_args()
     validate_args(args)
+    if args.placement:
+        os.environ["HBFSIM_PLACEMENT"] = args.placement
+        os.environ["HBFSIM_FAST_PROFILE"] = args.profile
     weight_policy = resolve_weight_policy(args)
     if args.mode == "timing":
         configure_instrumentation_policy(weight_policy)

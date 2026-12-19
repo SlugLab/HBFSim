@@ -8,13 +8,17 @@
 
 #include <hbfsim/profile.hpp>
 #include <hbfsim/fast_impl.hpp>
+#include <hbfsim/fast_latency.hpp>
+#include <hbfsim/fast_latency_config.hpp>
 #include <hbfsim/fast_settle.hpp>
+#include <hbfsim/fast_refetch.hpp>
 #include <hbfsim/launch_gate_abi.hpp>
 #include <hbfsim/fast_prefilter.hpp>
 
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include "shared_pool_service.hpp"
 #endif
 
 #include <algorithm>
@@ -24,6 +28,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
@@ -48,6 +53,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/random.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
@@ -89,10 +97,33 @@ struct hbfsim_context {
     // replaced by a larger hull are kept until release, since a launch may
     // still read them.
     void* settle_area{nullptr};
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    std::string shared_pool_path;
+    std::unique_ptr<hbfsim::shared_pool::Service> shared_link;
+#endif
     void* settle_states{nullptr};
-    std::uint64_t settle_states_capacity{0};
+    hbfsim::fast_refetch::Storage settle_storage{};
     std::vector<void*> settle_retired_states;
     std::string settle_refusal;
+    bool settle_cache_note{false};  // printed: cached pool, settle without the profile
+    // Read-latency provider of settle mode (include/hbfsim/fast_latency.hpp):
+    // its configuration, the publisher of the area's latency tables, the
+    // pool and time scale the entries were computed for, and the updater
+    // thread of the time-varying model sources. latency_mutex serialises
+    // every publish (updater, hbfsim_fast_latency_publish, reconfiguration).
+    std::mutex latency_mutex;
+    std::condition_variable latency_wake;
+    hbfsim::fast_latency::Publisher latency_publisher;
+    hbfsim::fast_latency::Config latency_config;
+    hbfsim::arch::PoolParams latency_pool{};
+    std::uint32_t latency_time_scale{0};
+    bool latency_ready{false};
+    bool latency_stop{false};
+    std::thread latency_updater;
+    void* latency_stream{nullptr};  // cudaStream_t, non-blocking
+    std::chrono::steady_clock::time_point latency_start{};
+    std::vector<std::uint64_t> latency_entries;
+    std::string latency_error;
     std::string report_dir;
     const hbfsim::LaunchGateApiV2* launch_gate_api_v2{nullptr};
     const hbfsim::LaunchGateApiV3* launch_gate_api_v3{nullptr};
@@ -128,6 +159,165 @@ host_service::ControlSnapshot* control_snapshot_of(hbfsim_context* context) noex
         reinterpret_cast<std::byte*>(context->device_timing_state) +
         sizeof(host_service::DeviceTimingState) +
         sizeof(host_service::DeviceWaitTrack));
+}
+
+// ------------------------------------------------ settle read-latency provider
+// (include/hbfsim/fast_latency.hpp). Writes go to the area's latency tables
+// on a private non-blocking stream, each write synchronised before the next,
+// so the entries are on the device before the selector that names them.
+struct DeviceTableWriter final : hbfsim::fast_latency::TableWriter {
+    std::byte* tables{nullptr};
+    cudaStream_t stream{nullptr};
+    bool write(std::size_t offset, const void* data, std::size_t bytes) override
+    {
+        if (stream == nullptr) {
+            return ::cudaMemcpy(tables + offset, data, bytes, cudaMemcpyHostToDevice) ==
+                   cudaSuccess;
+        }
+        return ::cudaMemcpyAsync(tables + offset, data, bytes, cudaMemcpyHostToDevice,
+                                 stream) == cudaSuccess &&
+               ::cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+};
+
+DeviceTableWriter latency_writer(const hbfsim_context* context) noexcept
+{
+    DeviceTableWriter writer;
+    writer.tables = static_cast<std::byte*>(context->settle_area) +
+                    offsetof(hbfsim::fast_settle::Area, latency);
+    writer.stream = static_cast<cudaStream_t>(context->latency_stream);
+    return writer;
+}
+
+// The table entries of the configured provider at elapsed_ns after the start.
+std::vector<std::uint64_t> latency_entries_at(const hbfsim_context* context,
+                                              std::uint64_t elapsed_ns)
+{
+    namespace fl = hbfsim::fast_latency;
+    const auto& config = context->latency_config;
+    if (config.provider == fl::Provider::Fixed) {
+        return fl::fixed_entries(context->latency_pool, context->latency_time_scale);
+    }
+    const double temperature = config.source == fl::Source::Thermal
+                                   ? fl::read_temperature_k(config.temperature_file)
+                                   : 0.0;
+    return fl::service_entries(context->latency_pool, context->latency_time_scale,
+                               fl::model_read_latency(config, elapsed_ns, temperature));
+}
+
+// Thread of the schedule and thermal sources: every period it computes the
+// table and publishes it when it changed (a schedule step boundary, a new
+// derating level). Launches pick the new table up at their next start.
+void latency_updater_main(hbfsim_context* context, int device)
+{
+    if (device >= 0) (void)::cudaSetDevice(device);
+    std::unique_lock lock(context->latency_mutex);
+    const auto period = std::chrono::nanoseconds(context->latency_config.period_ns);
+    auto next = context->latency_start + period;
+    while (!context->latency_stop) {
+        if (context->latency_wake.wait_until(lock, next, [&] { return context->latency_stop; })) {
+            break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - context->latency_start)
+                .count());
+        try {
+            auto entries = latency_entries_at(context, elapsed);
+            if (entries != context->latency_entries) {
+                auto writer = latency_writer(context);
+                if (context->latency_publisher.publish(writer, entries,
+                                                       context->latency_config.class_shift)) {
+                    context->latency_entries = std::move(entries);
+                }
+            }
+        } catch (...) {
+        }
+        next += period;
+        if (next < now) next = now + period;
+    }
+}
+
+void stop_latency_updater(hbfsim_context* context) noexcept
+{
+    {
+        std::lock_guard lock(context->latency_mutex);
+        context->latency_stop = true;
+    }
+    context->latency_wake.notify_all();
+    if (context->latency_updater.joinable()) context->latency_updater.join();
+    std::lock_guard lock(context->latency_mutex);
+    context->latency_stop = false;
+}
+
+// Publishes the provider's first table for this pool and time scale (once;
+// again only when they change) and starts the updater of a time-varying
+// source. Returns null on success, else the refusal reason.
+const char* configure_fast_latency(hbfsim_context* context,
+                                   const hbfsim::arch::PoolParams& pool,
+                                   std::uint32_t pool_id, std::uint32_t time_scale)
+{
+    namespace fl = hbfsim::fast_latency;
+    {
+        std::lock_guard lock(context->latency_mutex);
+        if (context->latency_ready && context->latency_time_scale == time_scale &&
+            std::memcmp(&context->latency_pool, &pool, sizeof(pool)) == 0) {
+            return nullptr;
+        }
+    }
+    stop_latency_updater(context);
+    std::lock_guard lock(context->latency_mutex);
+    context->latency_ready = false;
+    std::string profile_json;
+    if (context->profile) {
+        for (const auto& p : context->profile->pools) {
+            if (p.id == pool_id) profile_json = p.read_latency_provider;
+        }
+    }
+    try {
+        context->latency_config = fl::choose_config(std::getenv("HBFSIM_FAST_LATENCY_PROVIDER"),
+                                                    std::getenv("HBFSIM_FAST_LATENCY_CONFIG"),
+                                                    profile_json);
+    } catch (const std::exception& error) {
+        if (context->latency_error != error.what()) {
+            std::fprintf(stderr, "HBFSim: FAST settle read-latency provider: %s\n", error.what());
+            context->latency_error = error.what();
+        }
+        return "latency_provider_config";
+    }
+    if (context->latency_stream == nullptr) {
+        cudaStream_t stream = nullptr;
+        if (::cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            return "latency_stream";
+        }
+        context->latency_stream = stream;
+    }
+    context->latency_pool = pool;
+    context->latency_time_scale = time_scale;
+    context->latency_start = std::chrono::steady_clock::now();
+    std::vector<std::uint64_t> entries;
+    try {
+        entries = latency_entries_at(context, 0);
+    } catch (const std::exception&) {
+        return "latency_provider_entries";
+    }
+    auto writer = latency_writer(context);
+    const std::uint32_t kind[2] = {static_cast<std::uint32_t>(context->latency_config.provider),
+                                   static_cast<std::uint32_t>(context->latency_config.source)};
+    if (!writer.write(offsetof(fl::Tables, provider), kind, sizeof(kind)) ||
+        !context->latency_publisher.publish(writer, entries, context->latency_config.class_shift)) {
+        return "latency_table_write";
+    }
+    context->latency_entries = std::move(entries);
+    context->latency_ready = true;
+    const auto source = context->latency_config.source;
+    if (context->latency_config.provider == fl::Provider::Model &&
+        (source == fl::Source::Schedule || source == fl::Source::Thermal)) {
+        int device = -1;
+        (void)::cudaGetDevice(&device);
+        context->latency_updater = std::thread(latency_updater_main, context, device);
+    }
+    return nullptr;
 }
 
 // FAST settle area for the current range table: the descriptor and the
@@ -185,19 +375,27 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
             }
             context->settle_area = area;
         }
-        if (plan.pages > context->settle_states_capacity) {
+        // Re-fetch option: the page-owner array (uint32 per page) follows the
+        // page states in the same allocation (fast_refetch.hpp).
+        auto& storage = context->settle_storage;
+        // Already rewritten modules still write owners after a range refresh.
+        const bool refetch = storage.owners ||
+            hbfsim::fast_refetch::enabled(std::getenv("HBFSIM_FAST_REFETCH"));
+        if (!storage.fits(plan.pages, refetch)) {
             void* states = nullptr;
-            const auto capacity = std::max<std::uint64_t>(
-                plan.pages, std::min<std::uint64_t>(context->settle_states_capacity * 2,
-                                                    hbfsim::fast_settle::kMaxStatePages));
-            if (::cudaMalloc(&states, capacity * sizeof(std::uint32_t)) != cudaSuccess) {
+            auto capacity = storage.pages;
+            if (plan.pages > capacity) {
+                capacity = std::max(plan.pages, std::min(capacity * 2, hbfsim::fast_settle::kMaxStatePages));
+            }
+            if (::cudaMalloc(&states, capacity * sizeof(std::uint32_t) * (refetch ? 2 : 1)) !=
+                cudaSuccess) {
                 return refuse("page_state_allocation");
             }
             if (context->settle_states != nullptr) {
                 context->settle_retired_states.push_back(context->settle_states);
             }
             context->settle_states = states;
-            context->settle_states_capacity = capacity;
+            storage = {capacity, refetch};
         }
         auto* states = static_cast<std::byte*>(context->settle_states);
         if (::cudaMemset(states, 0xff, plan.pages * sizeof(std::uint32_t)) != cudaSuccess) {
@@ -244,9 +442,97 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                 reinterpret_cast<std::uintptr_t>(context->settle_states), limits)) {
             return refuse("pool_service_invalid");
         }
+        if (!context->shared_pool_path.empty() && !context->shared_link) {
+            try {
+                const hbfsim::shared_pool::Link link{table.pools[plan.pool].page_bytes,
+                    descriptor.link_transfer_ps, descriptor.link_rtt_ns};
+                auto service = std::make_unique<hbfsim::shared_pool::Service>(
+                    context->shared_pool_path.c_str(), link);
+                if (!service->bind(reinterpret_cast<CUdeviceptr>(context->settle_area)))
+                    return refuse("shared_pool_bind");
+                context->shared_link = std::move(service);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "HBFSim: HBFSIM_SHARED_POOL: %s\n", e.what());
+                return refuse("shared_pool_setup");
+            }
+        }
+        // Pool behind the HBM cache: claims use this table's cache tag array
+        // (fast_settle_cache.hpp), the reference path's, kept for the context.
+        descriptor.arch_table = reinterpret_cast<std::uintptr_t>(context->arch_pool_table);
+        if (plan.cache) {
+            const auto choice = hbfsim::fast_impl::choose_from_environment();
+            if (choice.settle && !choice.cache && !context->settle_cache_note) {
+                context->settle_cache_note = true;
+                std::fprintf(stderr,
+                             "HBFSim: FAST settle: the pool is behind the HBM cache, but the PTX pass "
+                             "was not given the profile (HBFSIM_FAST_PROFILE); settle kernels built "
+                             "without the cache claim trap. Name the profile.\n");
+            }
+        }
+        // The settle wait lasts the modeled delay; a safety cap only when the
+        // run sets one (hits are counted in the report's "timeouts").
+        descriptor.wait_cap_ns =
+            hbfsim::fast_settle::wait_cap_from(std::getenv("HBFSIM_FAST_WAIT_CAP_NS"));
+        if (refetch) {
+            auto* owners = states + storage.pages * sizeof(std::uint32_t);
+            if (::cudaMemset(owners, 0, plan.pages * sizeof(std::uint32_t)) != cudaSuccess) {
+                return refuse("page_owner_write");
+            }
+            descriptor.refetch_owners = reinterpret_cast<std::uintptr_t>(owners);
+            hbfsim::fast_settle::RefetchTable refetch_table{};
+            refetch_table.enabled = 1;
+            if (const char* path = std::getenv("HBFSIM_FAST_REFETCH_TABLE"); path != nullptr && *path) {
+                if (const auto error = hbfsim::fast_refetch::load_table(path, refetch_table);
+                    !error.empty()) {
+                    std::fprintf(stderr, "hbfsim: FAST re-fetch table %s: %s (re-fetch r = 1)\n", path,
+                                 error.c_str());
+                    refetch_table = {};
+                    refetch_table.enabled = 1;
+                }
+            }
+            if (::cudaMemcpy(static_cast<std::byte*>(context->settle_area) +
+                                 offsetof(hbfsim::fast_settle::Area, refetch),
+                             &refetch_table, sizeof(refetch_table), cudaMemcpyHostToDevice) != cudaSuccess) {
+                return refuse("refetch_table_write");
+            }
+        }
+        // Pool bandwidth by request size (profile key bandwidth_by_request_bytes;
+        // count 0 when the pool has none).
+        {
+            hbfsim::fast_settle::RequestBandwidth request_table{};
+            if (context->profile) {
+                for (const auto& p : context->profile->pools) {
+                    if (p.id == plan.pool &&
+                        !hbfsim::fast_settle::request_bandwidth_table(
+                            request_table, p.bandwidth_by_request_bytes, table.pools[plan.pool].page_bytes,
+                            table.pools[plan.pool].stacks, header.time_scale)) {
+                        return refuse("request_bandwidth_table");
+                    }
+                }
+            }
+            if (::cudaMemcpy(static_cast<std::byte*>(context->settle_area) +
+                                 offsetof(hbfsim::fast_settle::Area, request_bandwidth),
+                             &request_table, sizeof(request_table), cudaMemcpyHostToDevice) != cudaSuccess) {
+                return refuse("request_bandwidth_write");
+            }
+        }
+        if (descriptor.wait_cap_ns != 0) {
+            static std::once_flag cap_note;
+            std::call_once(cap_note, [&] {
+                std::fprintf(stderr,
+                             "hbfsim: FAST settle wait capped at %llu ns (HBFSIM_FAST_WAIT_CAP_NS); "
+                             "longer delays are cut and counted as timeouts\n",
+                             static_cast<unsigned long long>(descriptor.wait_cap_ns));
+            });
+        }
         if (::cudaMemcpy(context->settle_area, &descriptor, sizeof(descriptor),
                          cudaMemcpyHostToDevice) != cudaSuccess) {
             return refuse("descriptor_write");
+        }
+        // The read-latency table every first touch looks up (fast_latency.hpp).
+        if (const char* reason = configure_fast_latency(context, table.pools[plan.pool], plan.pool,
+                                                        header.time_scale)) {
+            return refuse(reason);
         }
         context->settle_refusal.clear();
         return reinterpret_cast<std::uintptr_t>(context->settle_area);
@@ -370,6 +656,12 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
                          sizeof(t), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return;
         }
+        std::uint64_t updates = 0;
+        (void)::cudaMemcpy(&updates,
+                           static_cast<std::byte*>(context->settle_area) +
+                               offsetof(hbfsim::fast_settle::Area, latency) +
+                               offsetof(hbfsim::fast_latency::Tables, updates),
+                           sizeof(updates), cudaMemcpyDeviceToHost);
         std::ofstream out(std::filesystem::path(context->report_dir) / "fast-settle-report.json");
         out << "{\n  \"schema\": \"hbfsim-fast-settle-report-v1\",\n"
             << "  \"mode\": \"" << (d.mode == 1 ? "accumulate" : "apply") << "\",\n"
@@ -378,6 +670,8 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
             << "  \"misaligned_ranges\": " << d.misaligned_ranges << ",\n"
             << "  \"page_service_ns\": " << d.page_service_ns << ",\n"
             << "  \"stack_transfer_ns\": " << d.stack_transfer_ns << ",\n"
+            << "  \"stack_transfer_ps\": " << d.stack_transfer_ps << ",\n"
+            << "  \"wait_cap_ns\": " << d.wait_cap_ns << ",\n"
             << "  \"stacks\": " << d.stacks << ",\n"
             << "  \"sm_count\": " << d.sm_count << ",\n"
             << "  \"max_threads_per_sm\": " << d.max_threads_per_sm << ",\n"
@@ -390,20 +684,63 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
             << "  \"delay_ns\": " << t.delay_ns << ",\n"
             << "  \"realized_ns\": " << t.realized_ns << ",\n"
             << "  \"max_chain\": " << t.max_chain << ",\n"
-            << "  \"timeouts\": " << t.timeouts << "\n}\n";
+            << "  \"latency_ns\": " << t.latency_ns << ",\n"
+            << "  \"latency_provider\": \""
+            << (context->latency_config.provider == hbfsim::fast_latency::Provider::Model ? "model"
+                                                                                       : "fixed")
+            << "\",\n"
+            << "  \"latency_classes\": " << context->latency_config.classes << ",\n"
+            << "  \"latency_class_shift\": " << context->latency_config.class_shift << ",\n"
+            << "  \"latency_updates\": " << updates << ",\n"
+            << "  \"timeouts\": " << t.timeouts;
+        if (context->shared_link) {
+            out << ",\n  \"shared_link_launches\": " << context->shared_link->launches.load()
+                << ",\n  \"shared_link_queued_ns\": " << context->shared_link->queued_ns.load();
+        }
+        if (d.refetch_owners != 0) {
+            hbfsim::fast_settle::RefetchTable rt{};
+            (void)::cudaMemcpy(&rt, static_cast<std::byte*>(context->settle_area) +
+                                        offsetof(hbfsim::fast_settle::Area, refetch),
+                               sizeof(rt), cudaMemcpyDeviceToHost);
+            out << ",\n  \"refetch\": \"measure\",\n"
+                << "  \"refetch_scaled_launches\": " << rt.scaled_launches << ",\n"
+                << "  \"refetch_prefiltered_launches\": " << rt.prefiltered_launches << ",\n"
+                << "  \"refetch_missing\": " << hbfsim::fast_refetch::missing_json(rt);
+            if (rt.missing_count != 0) {
+                std::fprintf(stderr,
+                             "hbfsim: %u multi-block launch signatures have no measured DRAM bytes "
+                             "(re-fetch r = 1 for them); see refetch_missing in fast-settle-report.json\n",
+                             rt.missing_count);
+            }
+        }
+        out << "\n}\n";
+        if (t.timeouts != 0) {
+            std::fprintf(stderr,
+                         "hbfsim: %llu FAST settle waits ended before their modeled delay "
+                         "(wait cap %llu ns, or shutdown/fault); realized_ns < delay_ns\n",
+                         static_cast<unsigned long long>(t.timeouts),
+                         static_cast<unsigned long long>(d.wait_cap_ns));
+        }
     } catch (...) {
     }
 }
 
 void free_fast_settle(hbfsim_context* context) noexcept
 {
+    stop_latency_updater(context);
+    if (context->latency_stream != nullptr) {
+        (void)::cudaStreamDestroy(static_cast<cudaStream_t>(context->latency_stream));
+        context->latency_stream = nullptr;
+    }
+    context->latency_ready = false;
     for (auto* p : context->settle_retired_states) (void)::cudaFree(p);
     context->settle_retired_states.clear();
     if (context->settle_states != nullptr) (void)::cudaFree(context->settle_states);
     if (context->settle_area != nullptr) (void)::cudaFree(context->settle_area);
     context->settle_states = nullptr;
+    context->shared_link.reset();
     context->settle_area = nullptr;
-    context->settle_states_capacity = 0;
+    context->settle_storage = {};
 }
 
 // RangeTable snapshot writer (range_table.hpp): keeps the device copy of the
@@ -1584,8 +1921,9 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         return HBFSIM_INVALID_ARGUMENT;
     }
     hbfsim::Profile profile;
+    bool shared_cxl = false;
     try {
-        profile = hbfsim::load_profile(options->profile_path);
+        profile = hbfsim::load_profile(options->profile_path, &shared_cxl);
     } catch (const hbfsim::ProfileError&) {
         return HBFSIM_INVALID_ARGUMENT;
     }
@@ -1593,6 +1931,18 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
     // and hybrid paths time requests in the host MQSim service, which knows
     // one device only.
     if (!profile.pools.empty() && options->mode != HBFSIM_MODEL_FAST) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    const auto* shared = std::getenv("HBFSIM_SHARED_POOL");
+    if (shared_cxl) {
+        if (!shared || shared[0] != '/' || !register_with_cuda ||
+            hbfsim::fast_impl::profile_refusal(profile) || !profile.pools.front().link ||
+            !hbfsim::fast_impl::choose_from_environment().settle) {
+            std::fprintf(stderr, "HBFSim: a5-cxl requires FAST settle and an absolute HBFSIM_SHARED_POOL path\n");
+            return HBFSIM_INVALID_ARGUMENT;
+        }
+    } else if (shared && *shared) {
+        std::fprintf(stderr, "HBFSim: HBFSIM_SHARED_POOL requires a5-cxl\n");
         return HBFSIM_INVALID_ARGUMENT;
     }
     const auto executable = resolve_executable(daemon_path);
@@ -1766,7 +2116,10 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
             release_context(context.release(), false);
             return HBFSIM_CUDA_ERROR;
         }
-        if (host_native_atomic == 0) {
+        // A shared link requires the FAST launch snapshot even on hosts
+        // where native atomics would otherwise bypass device timing state.
+        if (shared && *shared) context->shared_pool_path = shared;
+        if (host_native_atomic == 0 || !context->shared_pool_path.empty()) {
             hbfsim::host_service::DeviceTimingState initial{};
             initial.magic = hbfsim::host_service::kDeviceTimingStateMagic;
             // The timing state is followed by the device-only wait track,
@@ -2828,6 +3181,39 @@ extern "C" int hbfsim_get_stats(hbfsim_context* context,
             header->fast_modeled_ns, std::memory_order_acquire),
     };
     return HBFSIM_OK;
+}
+
+extern "C" int hbfsim_fast_latency_publish(hbfsim_context* context,
+                                           const uint64_t* read_latency_ns,
+                                           uint32_t classes, uint32_t class_shift)
+{
+    if (context == nullptr || read_latency_ns == nullptr ||
+        !hbfsim::fast_latency::valid_classes(classes) ||
+        class_shift > hbfsim::fast_latency::kMaxClassShift) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    std::lock_guard lock(context->latency_mutex);
+    if (!context->latency_ready || context->settle_area == nullptr) {
+        return HBFSIM_UNSUPPORTED;
+    }
+    std::vector<std::uint64_t> entries;
+    try {
+        entries = hbfsim::fast_latency::service_entries(
+            context->latency_pool, context->latency_time_scale,
+            std::vector<std::uint64_t>(read_latency_ns, read_latency_ns + classes));
+    } catch (const std::exception&) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    auto writer = hbfsim::runtime::latency_writer(context);
+    if (!context->latency_publisher.publish(writer, entries, class_shift)) {
+        return HBFSIM_CUDA_ERROR;
+    }
+    context->latency_entries = std::move(entries);
+    return HBFSIM_OK;
+#else
+    return HBFSIM_UNSUPPORTED;
+#endif
 }
 
 extern "C" int hbfsim_get_wait_stats(hbfsim_context* context,

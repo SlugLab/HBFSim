@@ -611,7 +611,20 @@ GateDecision CoverageGate::check_launch(const KernelLaunch& launch) const
         launch_policy = stricter_policy(launch_policy, aggregate_policy);
     }
     if (!has_hbf && !(opaque_aggregate && !ranges_.empty())) {
-        if (strict_timing) {
+        // A split tensor can start in HBM while an indexed expert is in
+        // HBF. Let the transformed kernel classify each computed address.
+        // Preserve partial coverage for unrelated, uninstrumented modules.
+        // Native clients may set an alias without using a Python launcher.
+        const char* raw = std::getenv("HBFSIM_PLACEMENT");
+        const std::string_view placement = raw ? raw : "";
+        const bool split =
+            (placement == "side-by-side" || placement == "side" || placement == "s") &&
+            manifest && manifest->instrumented && !manifest->cubin_only &&
+            manifest->unsupported_parameters.empty() &&
+            std::ranges::any_of(ranges_, [](const AddressRange& range) {
+                return range.policy == RangePolicy::TimingBacked;
+            });
+        if (strict_timing || split) {
             if (launch.module_id.empty()) {
                 return rejected(launch, "strict_module_identity_required");
             }
@@ -654,7 +667,7 @@ GateDecision CoverageGate::check_launch(const KernelLaunch& launch) const
                                               : launch.kernel,
                 .ptx_target = manifest != nullptr ? manifest->ptx_target : "",
                 .inspected_parameters = launch.parameters.size(),
-                .requires_instrumented_execution = strict_timing};
+                .requires_instrumented_execution = strict_timing || split};
     }
 
     if (launch.module_id.empty()) {

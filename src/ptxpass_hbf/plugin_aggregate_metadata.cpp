@@ -12,6 +12,7 @@
 
 #include <array>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -693,10 +694,8 @@ void append_manifest(const nlohmann::json& manifest)
 
 int copy_output(const std::string& text, int length, char* output)
 {
-    if (length <= 0 || output == nullptr ||
-        text.size() + 1 > static_cast<std::size_t>(length)) {
-        return 66;
-    }
+    if (length <= 0 || output == nullptr) return 66;
+    if (text.size() >= static_cast<std::size_t>(length)) return -ENOSPC;
     std::memcpy(output, text.c_str(), text.size() + 1);
     return 0;
 }
@@ -748,6 +747,10 @@ extern "C" int process_input(const char* input, int length, char* output)
         if (mode=="synchronous") {
             const auto choice=hbfsim::fast_impl::choose_from_environment();
             request.fast_settle=choice.settle;
+            const auto consume=hbfsim::fast_impl::consume_from_environment();
+            request.fast_consume=choice.settle && consume.consume;
+            request.fast_consume_slack=request.fast_consume && consume.slack;
+            request.fast_cache=choice.settle && choice.cache;
             fast_impl_reason=choice.reason;
             if (request.fast_settle) {
                 // Native register counts for the settle waves: HBFSIM_PTXAS
@@ -888,6 +891,12 @@ extern "C" int process_input(const char* input, int length, char* output)
             manifest["fast_impl"]="helper";
             manifest["fast_impl_reason"]=fast_impl_reason;
         }
+        if (request.fast_consume) {
+            if (transformed.consume_refusal.empty())
+                manifest["fast_wait"]=request.fast_consume_slack ? "slack" : "consume";
+            else
+                manifest["fast_wait_reason"]=transformed.consume_refusal;
+        }
         manifest.update(future_fields);
         if(mode==hbfsim::timing_future::kMode) {
             manifest["ptx_target"]="sm_120";
@@ -904,8 +913,6 @@ extern "C" int process_input(const char* input, int length, char* output)
             }
             transformed.output_ptx.insert(identity_boundary,declarations.str());
         }
-        append_manifest(manifest);
-
         const auto response =
             nlohmann::json{
                 {"output_ptx", transformed.output_ptx},
@@ -924,6 +931,7 @@ extern "C" int process_input(const char* input, int length, char* output)
                 .dump();
         const auto status = copy_output(response, length, output);
         if (status == 0) {
+            append_manifest(manifest);
             trusted_modules().record(transformed.output_ptx, trusted_identity);
         }
         return status;

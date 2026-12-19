@@ -117,11 +117,16 @@ int main(int argc, char** argv)
     o = transform(process, nullptr, a3.c_str(), manifest);
     CHECK(settle_emitted(o));
     CHECK(o.manifest.value("fast_impl", "") == "settle");
-    // A profile it cannot model: the helper, with the reason recorded.
+    // A pool behind the HBM cache: settle with the cache claim.
     o = transform(process, nullptr, a1.c_str(), manifest);
-    CHECK(helper_emitted(o));
-    CHECK(o.manifest.value("fast_impl", "") == "helper");
-    CHECK(o.manifest.value("fast_impl_reason", "") == "hbm_cache");
+    CHECK(settle_emitted(o));
+    CHECK(o.manifest.value("fast_impl", "") == "settle");
+    CHECK(o.manifest.value("fast_cache", false));
+    CHECK(o.ptx.find("__hbfsim_settle_cache, (") != std::string::npos);
+    o = transform(process, nullptr, a3.c_str(), manifest);
+    CHECK(!o.manifest.contains("fast_cache"));
+    CHECK(o.ptx.find("__hbfsim_settle_cache, (") == std::string::npos);
+    // A profile it cannot model: the helper, with the reason recorded.
     o = transform(process, "auto", flash.c_str(), manifest);
     CHECK(helper_emitted(o));
     CHECK(o.manifest.value("fast_impl_reason", "") == "no_architecture_pools");
@@ -135,6 +140,34 @@ int main(int argc, char** argv)
     CHECK(o.manifest.value("fast_impl_reason", "") == "requested");
     o = transform(process, "settle", a1.c_str(), manifest);
     CHECK(settle_emitted(o));
+    // Default (HBFSIM_FAST_CONSUME unset): the computed-stall variant.
+    CHECK(o.ptx.find("call.uni (%hbfsim_sl_ret), __hbfsim_settle_enter2") != std::string::npos);
+    CHECK(o.manifest.value("fast_wait", "") == "slack");
+    // HBFSIM_FAST_CONSUME=settle: the settle rule after the kernel.
+    setenv("HBFSIM_FAST_CONSUME", "settle", 1);
+    o = transform(process, "settle", a1.c_str(), manifest);
+    CHECK(settle_emitted(o));
+    CHECK(o.ptx.find("call.uni (%hbfsim_sl_ret), __hbfsim_settle_enter2") == std::string::npos);
+    CHECK(!o.manifest.contains("fast_wait"));
+    // HBFSIM_FAST_CONSUME=1: settle with the consume-point wait.
+    setenv("HBFSIM_FAST_CONSUME", "1", 1);
+    o = transform(process, nullptr, a3.c_str(), manifest);
+    CHECK(settle_emitted(o));
+    CHECK(o.ptx.find("call.uni (%hbfsim_sl_ret), __hbfsim_settle_enter2") != std::string::npos);
+    CHECK(o.manifest.value("fast_wait", "") == "consume");
+    CHECK(o.ptx.find("%hbfsim_cw_stall") == std::string::npos);
+    // HBFSIM_FAST_CONSUME=slack: the computed-stall variant.
+    setenv("HBFSIM_FAST_CONSUME", "slack", 1);
+    o = transform(process, nullptr, a3.c_str(), manifest);
+    CHECK(settle_emitted(o));
+    CHECK(o.ptx.find("%hbfsim_cw_stall") != std::string::npos);
+    CHECK(o.manifest.value("fast_wait", "") == "slack");
+    setenv("HBFSIM_FAST_CONSUME", "1", 1);
+    // It has no meaning for the helper.
+    o = transform(process, "helper", a3.c_str(), manifest);
+    CHECK(helper_emitted(o));
+    CHECK(!o.manifest.contains("fast_wait"));
+    unsetenv("HBFSIM_FAST_CONSUME");
     std::remove(manifest.c_str());
     std::puts("fast_impl_plugin: all checks passed");
     return 0;

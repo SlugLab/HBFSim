@@ -2,7 +2,7 @@
 
 **A fast HBF simulator that runs real LLM workloads on a real GPU.**
 
-**HBFSim v1.0:** see the [release notes](docs/releases/v1.0.0.md).
+**HBFSim v1.1:** see the [release notes](docs/releases/v1.1.0.md).
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -18,6 +18,27 @@ HBFSim is a platform for comprehensively evaluating High-Bandwidth Flash (**HBF*
 ⚙️ [How it works](#mechanisms) \
 📄 [Our paper](https://arxiv.org/abs/2609.09800) \
 📝 [Open work in TODO.md](TODO.md)
+
+## What's new in v1.1
+
+Choose where HBF sits with `--placement`. Use a full name, a short word, or
+one letter. The default FAST path computes the stall at the first use of
+loaded data and applies the remaining delay on the GPU. Cached configurations
+track fills across launches. Two clients can share a CXL.mem link queue.
+
+| Placement | Aliases | How the application uses memory |
+|---|---|---|
+| `daisy-chain` | `daisy`, `d` | HBM caches HBF pages. |
+| `side-by-side` | `side`, `s` | HBM and HBF hold different weights. |
+| `hbf-only` | `hbf`, `h` | HBF serves all selected weights. |
+| `cxl-direct` | `direct`, `c` | HBM misses go to a dedicated CXL.mem pool. |
+| `cxl-pool` | `pool`, `p` | Multiple clients share one switched CXL.mem pool. |
+
+See the [placement guide](docs/reference/placements.md) and [timing modes](docs/perf/fast-timing-modes.md).
+The [v1.0 release notes](docs/releases/v1.0.0.md) preserve the earlier measurements.
+
+<details>
+<summary>Previous release · v1.0 results and limitations</summary>
 
 ## What's new in v1.0
 
@@ -40,6 +61,8 @@ Known limits in v1.0:
 - TMA kernels are still refused at run time. The host-side TensorMap libraries and the PTX transform exist; the device side is not implemented.
 - `wait_stats_live_test`: T2 sits at its 0.5 ms wall-time bound (0.498-0.511 ms across runs) and fails intermittently; it runs in the expected-failure test wait_stats_synthetic_open together with T1, T3, T3b, T3c, T4 and T5b, whose helper-path counter definitions are open.
 - OLMoE scale and CUDA-graph capture were not tested in this release.
+
+</details>
 
 <a id="question"></a>
 ## Why HBFSim? What are the design goals?
@@ -107,6 +130,16 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 
 <a id="quickstart"></a>
 ## Quick start
+
+On a [configured GPU host](docs/perf/deploy.md), build and check one placement
+or add a local model to compare output tokens across all five placements.
+The first command only lists the names and needs no GPU.
+
+```bash
+python3 scripts/placement.py --list
+./scripts/deploy.sh --placement daisy-chain
+./scripts/deploy.sh --qwen /models/Qwen3-30B-A3B
+```
 
 For the recorded research setup, see the [RTX 5090 build environment and full build
 commands](docs/build/rtx-5090-environment.md). For a build or runtime problem, use the
@@ -237,15 +270,15 @@ Before every kernel launch, the **coverage gate** checks whether that execution 
 | A Capacity address may reach code that cannot be proven safe | Rejects the kernel launch |
 | A Timing address reaches code that cannot be proven safe | Allowed to execute by default, but recorded as `opaque_unmodeled_timing` and not counted toward modeled coverage; the launch is rejected under the `strict` policy |
 
-The supported basic accesses include scalar and vector global loads/stores; uncovered accesses such as atomics, `cp.async`, and texture accesses are reported. For details, see [PTX instrumentation](docs/skills/02-ptx-instrumentation.md), [CUDA memory semantics](docs/skills/03-cuda-memory-semantics.md), and [SASS recovery](tools/sass_runtime/README.md).
+The supported basic accesses include scalar and vector global loads/stores; uncovered operations such as unsupported atomics and texture accesses are reported. For details, see [PTX instrumentation](docs/skills/02-ptx-instrumentation.md), [CUDA memory semantics](docs/skills/03-cuda-memory-semantics.md), and [SASS recovery](tools/sass_runtime/README.md).
 
 ### 2. GPU execution and waiting: hideable latency must not all become stalls
 
 After a real GPU issues a load, the GPU can keep executing instructions that do not depend on the load's result, and waits only when a consumer needs the data. If the simulator synchronously waits for the full simulated latency at the issue point of the load, the wait prevents the independent instructions after the load from executing early and changes the original overlap between computation and memory access.
 
-The **experimental dependency-point waiting path** of HBFSim separates issue from consumption: at issue, the path records a device future; at the first instruction that uses the result, the path waits for any simulated service that has not yet finished.
+On the five placement profiles, the default FAST path records a modeled ready time and computes the remaining stall at first use. If an HBF read takes 10 µs and independent instructions cover 4 µs, the consumer has 6 µs left to wait. The default path accounts for those 6 µs and settles the delay at kernel exit. With `HBFSIM_FAST_CONSUME=wait`, the warp waits at first use and other warps can run. Use this mode on `side-by-side` and `hbf-only`. The [timing guide](docs/perf/fast-timing-modes.md) also covers `cp.async` groups and the per-access helper.
 
-**The default build still uses issue-point waiting; dependency-point waiting is an experimental path that must be enabled explicitly.** Dependency-point waiting requires `HBFSIM_ENABLE_TIMING_FUTURES=ON`, CUDA 13, and `sm_120`, and currently covers loads in Timing ranges and the `fast` scalar model. On an RTX 5090, 6 wait-semantics cases have passed; for the admission conditions of the matching profiles and the limits of the existing configurations, see the [implementation and validation notes](docs/52-main-gpu-thermal-integration/README.md) and the [defect review](docs/51-defect-review-and-fixes.md).
+The separate experimental device-future path requires `HBFSIM_ENABLE_TIMING_FUTURES=ON`, CUDA 13 and `sm_120`. See the [implementation notes](docs/52-main-gpu-thermal-integration/README.md).
 
 ### 3. GPU memory and capacity service: studying "slower memory" and "larger memory" separately
 
@@ -324,7 +357,7 @@ HBFSIM_CUDA_ROOT=/usr/local/cuda-12.8 \
 cmake --build build-gpu -j"$(nproc)"
 ```
 
-The experimental dependency-point waiting path needs CUDA 13 and `sm_120`; enable it by reconfiguring the same directory with `cmake -S . -B build-gpu -DHBFSIM_ENABLE_TIMING_FUTURES=ON` and building again. [`scripts/ci/check_clean_build.sh`](scripts/ci/check_clean_build.sh) runs the Quick start, the build above and this reconfigured build on a fresh clone of one commit.
+The separate experimental device-future path needs CUDA 13 and `sm_120`; enable it by reconfiguring the same directory with `cmake -S . -B build-gpu -DHBFSIM_ENABLE_TIMING_FUTURES=ON` and building again. [`scripts/ci/check_clean_build.sh`](scripts/ci/check_clean_build.sh) runs the Quick start, the build above and this reconfigured build on a fresh clone of one commit.
 
 An application registers the addresses to be modeled through the [C API](include/hbfsim/api.h), for example registering a span of allocated GPU memory as a Timing range:
 
@@ -408,7 +441,7 @@ This section keeps only the feature milestones that affect usage and research ca
 | Understand the internal implementation | [Documentation index](docs/README.md) · [Subsystem reading guide](docs/skills/) |
 | Run and reproduce experiments | [Experiment records](docs/proofs/) · [Evaluation runbooks](docs/eval/) · [Reproduction packages](reproduction/) |
 | Use extension modules | [UCIe / multiple HBF devices](docs/ucie/README.md) · [EQ3](docs/eq3_thermal/README.md) · [SASS recovery](tools/sass_runtime/README.md) |
-| View plans and releases | [TODO](TODO.md) · [v1.0.0](docs/releases/v1.0.0.md) · [v0.1.1](docs/releases/v0.1.1.md) |
+| View plans and releases | [TODO](TODO.md) · [v1.1](docs/releases/v1.1.0.md) · [v1.0.0](docs/releases/v1.0.0.md) · [v0.1.1](docs/releases/v0.1.1.md) |
 
 Historical documents, logs, and input examples use public copies with normalized paths; for how to fill in paths and verify the copies, see [PUBLIC_COPY_NOTICE.md](PUBLIC_COPY_NOTICE.md).
 

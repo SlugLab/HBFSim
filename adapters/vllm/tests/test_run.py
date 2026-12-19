@@ -363,3 +363,32 @@ def test_warmup_native_fails_when_a_kernel_stays_unbound(monkeypatch):
         assert "1 Triton kernel" in str(error)
     else:
         raise AssertionError("an unbound kernel after arming was accepted")
+
+
+def test_placement_cli_defaults_to_fast(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["run.py", "--mode", "timing", "--placement", "d",
+                                     "--model", "m", "--report-dir", str(tmp_path)])
+    monkeypatch.delenv("HBFSIM_PLACEMENT", raising=False)
+    args = run_module.parse_args()
+    assert args.placement == "daisy-chain"
+    assert pathlib.Path(args.profile).name == "a1.json"
+    assert args.hbf_timing_model == "fast"
+
+
+def test_legacy_matrix_infers_only_split_a2(monkeypatch, tmp_path):
+    import json
+
+    config = tmp_path / "arch-config.json"
+    monkeypatch.delenv("HBFSIM_PLACEMENT", raising=False)
+    monkeypatch.setenv("HBFSIM_ARCH_CONFIG", str(config))
+    for arch, policy, expected in (("a2", "static_hot", "side-by-side"),
+                                   ("a2", "all", None), ("a1", "static_hot", None)):
+        profile = ADAPTER.parents[1] / f"configs/profiles/arch/{arch}.json"
+        config.write_text(json.dumps({"schema_version": 1, "arch": arch,
+                                      "placement": {"policy": policy}}))
+        monkeypatch.setenv("HBFSIM_FAST_PROFILE", str(profile))
+        monkeypatch.setattr(sys, "argv", ["run.py", "--mode", "timing", "--model", "m",
+                                         "--report-dir", str(tmp_path), "--profile", str(profile),
+                                         "--hbf-timing-model", "fast"])
+        assert run_module.parse_args().placement == expected
+        assert "HBFSIM_PLACEMENT" not in os.environ

@@ -28,6 +28,11 @@ std::string refusal(const char* relative)
     return reason == nullptr ? std::string{} : std::string{reason};
 }
 
+bool cache(const char* relative)
+{
+    return fi::profile_cache(hbfsim::load_profile(std::string(HBFSIM_SOURCE_DIR) + "/" + relative));
+}
+
 }  // namespace
 
 int main()
@@ -35,10 +40,32 @@ int main()
     // Profiles settle models: one pool, per-launch page filter, no HBM cache.
     CHECK(refusal("configs/profiles/arch/a3.json").empty());
     CHECK(refusal("configs/profiles/arch/a2.json").empty());
-    // Profiles it does not: an HBM cache in front of the pool, no pools
-    // (the legacy single channel of the flash profile), no charge filter.
-    CHECK(refusal("configs/profiles/arch/a1.json") == "hbm_cache");
-    CHECK(refusal("configs/profiles/arch/nvme-4x20.json") == "hbm_cache");
+    // Pools behind the HBM cache (daisy chain, off package, NVMe): settle
+    // models them too, with the cache claim (fast_settle_cache.hpp).
+    CHECK(refusal("configs/profiles/arch/a1.json").empty());
+    CHECK(refusal("configs/profiles/arch/a4-pcie.json").empty());
+    CHECK(refusal("configs/profiles/arch/a4-nvlink.json").empty());
+    CHECK(refusal("configs/profiles/arch/nvme-4x20.json").empty());
+    CHECK(refusal("configs/profiles/arch/nvme-1x20.json").empty());
+    CHECK(refusal("configs/profiles/arch/nvme-1x100.json").empty());
+    CHECK(cache("configs/profiles/arch/a1.json"));
+    CHECK(cache("configs/profiles/arch/a4-pcie.json"));
+    CHECK(cache("configs/profiles/arch/a4-nvlink.json"));
+    CHECK(cache("configs/profiles/arch/nvme-4x20.json"));
+    CHECK(!cache("configs/profiles/arch/a3.json"));
+    CHECK(!cache("configs/profiles/arch/a2.json"));
+    // The process's choice carries the cache flag of the named profile.
+    setenv("HBFSIM_FAST_PROFILE", (std::string(HBFSIM_SOURCE_DIR) + "/configs/profiles/arch/a1.json").c_str(), 1);
+    unsetenv("HBFSIM_FAST_IMPL");
+    CHECK(fi::choose_from_environment().settle && fi::choose_from_environment().cache);
+    setenv("HBFSIM_FAST_PROFILE", (std::string(HBFSIM_SOURCE_DIR) + "/configs/profiles/arch/a3.json").c_str(), 1);
+    CHECK(fi::choose_from_environment().settle && !fi::choose_from_environment().cache);
+    setenv("HBFSIM_FAST_IMPL", "per-access", 1);
+    CHECK(!fi::choose_from_environment().settle);
+    unsetenv("HBFSIM_FAST_IMPL");
+    unsetenv("HBFSIM_FAST_PROFILE");
+    // Profiles it does not model: no pools (the legacy single channel of the
+    // flash profile), no charge filter.
     CHECK(refusal("configs/profiles/hbf-flash-application16k-2tib.json") == "no_architecture_pools");
     CHECK(refusal("configs/profiles/arch/a0.json") == "no_architecture_pools");
 
@@ -46,6 +73,13 @@ int main()
     // means settle when HBFSIM_FAST_PROFILE names a profile settle models.
     CHECK(!fi::choose("helper", nullptr, true).settle);
     CHECK(fi::choose("helper", nullptr, true).reason == std::string{"requested"});
+    // "per-access" names the same path: the device helper at every access,
+    // waiting at the load (the comparison baseline of the timing modes).
+    CHECK(!fi::choose("per-access", nullptr, true).settle);
+    CHECK(fi::choose("per-access", nullptr, true).reason == std::string{"requested"});
+    CHECK(!fi::choose("per-access", nullptr, false).settle);
+    CHECK(!fi::settle_expected("per-access", "a3.json", "hbm_cache"));
+    CHECK(fi::prefilter_owns_fast_area("1", fi::choose("per-access", nullptr, true)));
     CHECK(fi::choose("settle", "hbm_cache", true).settle);
     CHECK(fi::choose("settle", nullptr, false).settle);
     CHECK(fi::choose(nullptr, nullptr, true).settle);

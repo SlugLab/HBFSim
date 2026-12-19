@@ -1,0 +1,92 @@
+#pragma once
+
+// The device a rewritten module will run on, for decisions the PTX pass makes
+// per device rather than per module .target (host only, no CUDA link: the
+// driver is reached through dlopen).
+
+#include <dlfcn.h>
+
+#include <cstdlib>
+#include <string_view>
+#include <vector>
+
+namespace hbfsim::fast_impl {
+
+// Whether cp.async may carry the L2 hint, from the device the module will run
+// on (compute capability major * 10 + minor, 0 unknown), never from the
+// module's .target: a module built for an older target is JIT-compiled for
+// the card in the machine. Empty: hint copies; else the manifest note.
+//   sm_12x  cp.async with .L2::cache_hint is an illegal instruction (measured
+//           on an RTX PRO 6000 Blackwell, sm_120a)
+//   0       the device is not known (no driver, no visible device)
+inline const char* copy_hint_note(int device_cc)
+{
+    if (device_cc <= 0) return "not_emitted_device_unknown";
+    if (device_cc / 10 == 12) return "not_emitted_sm_12x_cache_hint_fault";
+    return "";
+}
+
+// "major.minor" -> major * 10 + minor; anything else 0.
+inline int parse_device_cc(std::string_view text)
+{
+    const auto dot = text.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 2 != text.size()) return 0;
+    int major = 0;
+    for (char c : text.substr(0, dot)) {
+        if (c < '0' || c > '9') return 0;
+        major = major * 10 + (c - '0');
+    }
+    const char minor = text[dot + 1];
+    if (minor < '0' || minor > '9' || major == 0) return 0;
+    return major * 10 + (minor - '0');
+}
+
+// The device that decides for several visible devices: an sm_12x one if any
+// (the transformed module may be loaded on any of them), else the oldest.
+inline int copy_hint_device(const std::vector<int>& devices)
+{
+    int chosen = 0;
+    for (int cc : devices) {
+        if (cc / 10 == 12) return cc;
+        if (cc > 0 && (chosen == 0 || cc < chosen)) chosen = cc;
+    }
+    return chosen;
+}
+
+// HBFSIM_DEVICE_CC ("major.minor") if set; else the visible devices the CUDA
+// driver reports (libcuda.so.1 through dlopen, so the pass does not link the
+// driver); 0 when there is no driver or no device.
+inline int device_cc_from_environment()
+{
+    const char* forced = std::getenv("HBFSIM_DEVICE_CC");
+    if (forced != nullptr && *forced != '\0') return parse_device_cc(forced);
+    void* cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    if (cuda == nullptr) cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (cuda == nullptr) return 0;
+    using Init = int (*)(unsigned);
+    using Count = int (*)(int*);
+    using Get = int (*)(int*, int);
+    using Attribute = int (*)(int*, int, int);
+    const auto init = reinterpret_cast<Init>(dlsym(cuda, "cuInit"));
+    const auto count = reinterpret_cast<Count>(dlsym(cuda, "cuDeviceGetCount"));
+    const auto get = reinterpret_cast<Get>(dlsym(cuda, "cuDeviceGet"));
+    const auto attribute = reinterpret_cast<Attribute>(dlsym(cuda, "cuDeviceGetAttribute"));
+    std::vector<int> devices;
+    int n = 0;
+    if (init != nullptr && count != nullptr && get != nullptr && attribute != nullptr &&
+        init(0) == 0 && count(&n) == 0) {
+        constexpr int kMajor = 75;  // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+        constexpr int kMinor = 76;  // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR
+        for (int i = 0; i < n; ++i) {
+            int device = 0, major = 0, minor = 0;
+            if (get(&device, i) == 0 && attribute(&major, kMajor, device) == 0 &&
+                attribute(&minor, kMinor, device) == 0) {
+                devices.push_back(major * 10 + minor);
+            }
+        }
+    }
+    dlclose(cuda);
+    return copy_hint_device(devices);
+}
+
+}  // namespace hbfsim::fast_impl

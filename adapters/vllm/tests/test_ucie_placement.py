@@ -10,7 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ucie_placement as placement
 
 
-LAYOUT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "canonical-147.json"
+LAYOUT = Path(__file__).resolve().parents[1] / "canonical-147.json"
+if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+    LAYOUT = Path(sys.argv.pop(1))
 
 
 class PlacementTest(unittest.TestCase):

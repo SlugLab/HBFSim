@@ -42,6 +42,15 @@ order; a patch that does not apply stops the build. Current series:
 | `0003-supported-weights-ptx-compatibility.patch` | PTX target and version compatibility and full compiler diagnostics |
 | `0004-native-binding-caches.patch` | caches for native binding, see below |
 | `0005-compiled-module-disk-cache.patch` | optional on-disk cache of compiled modules, see below |
+| `0006-sass-discovery-and-recovered-binding.patch` | SASS discovery and binding for recovered kernels |
+| `0007-host-symbol-lookup-cache.patch` | caches host stub symbol lookups while the same object stays loaded |
+| `0008-retry-short-pass-output.patch` | retries a PTX transform when its serialized response needs a larger buffer |
+
+When the serialized result exceeds the initial 1 MiB, the pass returns
+`-ENOSPC`. The agent doubles the response buffer up to 64 MiB. A failed
+attempt publishes no manifest. Rebuild both the agent and the HBFSim
+pass after updating this series. The vLLM adapters also accept the older
+short-buffer status of 66.
 
 To add a change, add the next numbered patch made against the result of the previous
 ones. `patches/bpftime/archive/` holds superseded patches that are not applied (the

@@ -21,6 +21,7 @@
 // Profile keys, ABI, and what has not been run on a GPU:
 // docs/reference/arch-pools.md.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -118,7 +119,7 @@ struct alignas(16) TagSet {
     std::uint32_t lock;
     std::uint32_t hand;
     std::uint32_t ref_mask;
-    std::uint32_t reserved;
+    std::uint32_t sequence;  // odd while a cache entry is being replaced
 };
 
 // tag = logical page + 1 (0 = empty). epoch is 0 for the HBM cache and the
@@ -435,6 +436,37 @@ struct TagResult {
     bool evicted{false};
 };
 
+// Demand and prefetch writers both hold the set lock. Bracket a tag
+// replacement with a sequence change for FAST readers outside that lock.
+// A reader that observes any new field must also see the odd sequence
+// (or a later value) on its final check. Filter entries have no such readers.
+HBFSIM_HD inline void tag_release_fence()
+{
+#if defined(__CUDA_ARCH__)
+    cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_device);
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
+template <class Ops>
+HBFSIM_HD void install_tag(Ops& ops, TagSet& header, TagEntry& entry,
+                            std::uint64_t key, std::uint64_t ready, std::uint64_t epoch)
+{
+    const auto seq = epoch == 0 ? ops.load32(&header.sequence) : 0;
+    if (epoch == 0) {
+        ops.store32(&header.sequence, seq + 1);
+        tag_release_fence();
+    }
+    ops.store64(&entry.tag, key);
+    ops.store64(&entry.ready_ns, ready);
+    ops.store64(&entry.epoch, epoch);
+    if (epoch == 0) {
+        tag_release_fence();
+        ops.store32(&header.sequence, seq + 2);
+    }
+}
+
 // Look up (key, epoch) in a set-associative array under the set lock. A hit
 // returns the entry's ready_ns (a fill still in flight has ready_ns > now). A
 // miss calls fill() while holding the lock, so concurrent misses on the same
@@ -519,9 +551,7 @@ HBFSIM_HD TagResult tag_access(Ops& ops, const TagArrayDesc& desc,
     const auto old_tag = ops.load64(&entries[victim].tag);
     const bool evicted =
         old_tag != 0 && ops.load64(&entries[victim].epoch) == epoch;
-    ops.store64(&entries[victim].tag, key);
-    ops.store64(&entries[victim].ready_ns, filled.ready_ns);
-    ops.store64(&entries[victim].epoch, epoch);
+    install_tag(ops, header, entries[victim], key, filled.ready_ns, epoch);
     ops.store32(&header.ref_mask, ref_mask | (1U << victim));
     ops.unlock(&header.lock);
     return {TagOutcome::Miss, filled.ready_ns, evicted ? old_tag : 0, evicted};
@@ -835,6 +865,11 @@ struct DeviceArchOps {
     {
         cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device> value(*p);
         value.store(v, cuda::memory_order_relaxed);
+    }
+    __host__ __device__ void or32(std::uint32_t* p, std::uint32_t bits) const
+    {
+        cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device> word(*p);
+        (void)word.fetch_or(bits, cuda::memory_order_relaxed);
     }
     __host__ __device__ void lock(std::uint32_t* p) const
     {

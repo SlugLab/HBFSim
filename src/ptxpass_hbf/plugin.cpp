@@ -1,6 +1,7 @@
 #include "hbfsim/durable_append.hpp"
 #include "transform.hpp"
 #include <hbfsim/fast_impl.hpp>
+#include <hbfsim/fast_refetch.hpp>
 #include <hbfsim/timing_future_abi.hpp>
 #include <hbfsim/coverage.hpp>
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES)
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -386,10 +388,8 @@ void append_manifest(const nlohmann::json& manifest)
 
 int copy_output(const std::string& text, int length, char* output)
 {
-    if (length <= 0 || output == nullptr ||
-        text.size() + 1 > static_cast<std::size_t>(length)) {
-        return 66;
-    }
+    if (length <= 0 || output == nullptr) return 66;
+    if (text.size() >= static_cast<std::size_t>(length)) return -ENOSPC;
     std::memcpy(output, text.c_str(), text.size() + 1);
     return 0;
 }
@@ -450,10 +450,31 @@ extern "C" int process_input(const char* input, int length, char* output)
         // the helper when HBFSIM_FAST_IMPL=helper or when HBFSIM_FAST_PROFILE names
         // a profile settle mode cannot model (the manifest records the reason).
         const char* fast_impl_reason="";
+        std::string l2_priority_reason;
         if (mode=="synchronous") {
             const auto choice=hbfsim::fast_impl::choose_from_environment();
             request.fast_settle=choice.settle;
+            const auto consume=hbfsim::fast_impl::consume_from_environment();
+            request.fast_consume=choice.settle && consume.consume;
+            request.fast_consume_slack=request.fast_consume && consume.slack;
+            // A pool behind the HBM cache: the cache claim (fast_settle_cache.hpp).
+            request.fast_cache=choice.settle && choice.cache;
             fast_impl_reason=choice.reason;
+            if (request.fast_settle) {
+                // L2 eviction priority of HBF reads (HBFSIM_HBF_L2_PRIORITY or
+                // the profile key hbf_l2_priority; default unchanged).
+                const auto l2=hbfsim::fast_impl::l2_priority_from_environment();
+                request.l2_priority=l2.value;
+                l2_priority_reason=l2.reason;
+                // Whether copies may carry the hint depends on the device the
+                // module runs on (asked only when a priority is requested).
+                if (request.l2_priority!="unchanged" && !request.l2_priority.empty())
+                    request.device_compute_capability=hbfsim::fast_impl::device_cc_from_environment();
+                // Re-fetch option (include/hbfsim/fast_refetch.hpp).
+                request.fast_refetch=hbfsim::fast_refetch::enabled(std::getenv("HBFSIM_FAST_REFETCH"));
+                // Request sizes, for a pool with bandwidth_by_request_bytes.
+                request.request_bytes=hbfsim::fast_impl::request_bytes_from_environment();
+            }
             if (request.fast_settle) {
                 // The settle area and the pre-filter share one snapshot slot
                 // (ControlSnapshotHead::fast_area_address); settle owns it.
@@ -594,6 +615,26 @@ extern "C" int process_input(const char* input, int length, char* output)
             manifest["fast_impl"]="helper";
             manifest["fast_impl_reason"]=fast_impl_reason;
         }
+        if (request.fast_settle) {
+            manifest["l2_priority"]=request.l2_priority.empty() ? "unchanged" : request.l2_priority;
+            if (request.fast_refetch) manifest["fast_refetch"]="measure";
+            if (request.fast_cache) manifest["fast_cache"]=true;
+            if (request.request_bytes) manifest["request_bytes"]=true;
+            if (!l2_priority_reason.empty()) manifest["l2_priority_reason"]=l2_priority_reason;
+            if (request.l2_priority!="unchanged" && !request.l2_priority.empty()) {
+                manifest["l2_priority_loads"]=transformed.l2_priority_loads;
+                manifest["l2_priority_copies"]=transformed.l2_priority_copies;
+                manifest["l2_priority_device_cc"]=request.device_compute_capability;
+                if (!transformed.l2_priority_copy_note.empty())
+                    manifest["l2_priority_copy_note"]=transformed.l2_priority_copy_note;
+            }
+        }
+        if (request.fast_consume) {
+            if (transformed.consume_refusal.empty())
+                manifest["fast_wait"]=request.fast_consume_slack ? "slack" : "consume";
+            else
+                manifest["fast_wait_reason"]=transformed.consume_refusal;
+        }
         manifest.update(future_fields);
         if(mode==hbfsim::timing_future::kMode) {
             manifest["ptx_target"]="sm_120";
@@ -610,8 +651,6 @@ extern "C" int process_input(const char* input, int length, char* output)
             }
             transformed.output_ptx.insert(identity_boundary,declarations.str());
         }
-        append_manifest(manifest);
-
         const auto response =
             nlohmann::json{
                 {"output_ptx", transformed.output_ptx},
@@ -630,6 +669,7 @@ extern "C" int process_input(const char* input, int length, char* output)
                 .dump();
         const auto status = copy_output(response, length, output);
         if (status == 0) {
+            append_manifest(manifest);
             trusted_modules().record(transformed.output_ptx, trusted_identity);
         }
         return status;

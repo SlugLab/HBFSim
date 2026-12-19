@@ -553,3 +553,38 @@ def test_deferred_registration_refuses_the_strict_policy(tmp_path):
     with pytest.raises(ValueError, match="defer_registration requires"):
         _deferred_loader(tmp_path, defer_registration=True,
                          instrumentation_policy="strict")
+
+
+def test_placement_selects_profile_and_fast_timing(tmp_path, monkeypatch):
+    monkeypatch.setenv("HBFSIM_PLACEMENT", "c")
+    monkeypatch.setenv("HBFSIM_FAST_PROFILE", "")
+    chosen = loader_module.TimingConfig.from_mapping({"report_dir": str(tmp_path)})
+    assert pathlib.Path(chosen.profile_path).name == "a4-cxl.json"
+    assert loader_module.os.environ["HBFSIM_PLACEMENT"] == "cxl-direct"
+    assert chosen.timing_model == "fast"
+    assert loader_module.os.environ["HBFSIM_FAST_PROFILE"] == chosen.profile_path
+
+
+def test_side_by_side_keeps_registration_boundaries(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import arch_placement as ap
+    cfg = tmp_path / "placement.json"
+    cfg.write_text(json.dumps({"schema_version": 1, "arch": "a2",
+                               "placement": {"policy": "static_hot", "hbm_budget_bytes": 0}}))
+    monkeypatch.setenv(ap.ENV, str(cfg))
+    monkeypatch.setattr(ap, "_SESSION", None)
+    rows = [(SimpleNamespace(address=a, size=4096, tensors=[]), 4096) for a in (4096, 8192)]
+    assert ap.plan_ranges(rows, str(tmp_path))[0] == [(4096, 8192)]
+    assert ap.plan_registrations(rows, str(tmp_path))[0] == [(4096, 4096), (8192, 4096)]
+
+
+def test_static_hot_charges_only_selected_prefixes():
+    from types import SimpleNamespace
+    import arch_placement as ap
+    layers = [SimpleNamespace(address=i * 16384, size=16384, tensors=[{
+        "name": f"layers.{i}.experts.w2_weight", "shape": [4, 2048],
+        "stride": [2048, 1], "element_size": 2}]) for i in range(4)]
+    selected = [(layer.address, 8192) for layer in layers]
+    cold, record = ap.plan_static_hot(layers, selected, 16384, None)
+    assert cold == selected[2:]
+    assert record["resident_bytes"] == 16384

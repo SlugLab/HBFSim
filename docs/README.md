@@ -3,6 +3,12 @@
 Start here if you are new to HBFSim. The root [`README.md`](../README.md) says what HBFSim is;
 this file says where each kind of document lives.
 
+## Run a workload
+
+Start with the [GPU deployment guide](perf/deploy.md), choose a
+[placement](reference/placements.md) and select a [timing mode](perf/fast-timing-modes.md).
+The [shared CXL guide](perf/shared-cxl.md) covers two clients on one host.
+
 ## Read in this order
 
 1. [`skills/00-reading-order.md`](skills/00-reading-order.md) — a reading order through the code,

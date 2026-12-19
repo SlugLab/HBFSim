@@ -1,7 +1,7 @@
-"""Architecture placement and prefetch hooks for the HBF architecture evaluation.
+"""HBF placement and prefetch hooks for vLLM.
 
-Activated only when HBFSIM_ARCH_CONFIG names a JSON file (written per cell by
-scripts/eval/arch/run_matrix.py).  Without it every function here is a no-op
+Activated by HBFSIM_PLACEMENT or a per-cell HBFSIM_ARCH_CONFIG JSON file.
+Without either setting every function here is a no-op
 and hbfsim_loader registers exactly what it registered before.
 
 Config schema v1:
@@ -44,6 +44,8 @@ import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
+import hbfsim_placement as choice
+
 ENV = "HBFSIM_ARCH_CONFIG"
 PLACEMENTS = ("all", "static_hot")
 PREFETCH_POLICIES = ("none", "same_layer", "next_layer")
@@ -65,9 +67,21 @@ class Slice:
 def load_config(environ: dict | None = None) -> dict | None:
     environ = os.environ if environ is None else environ
     path = environ.get(ENV)
+    option = choice.selected(environ=environ)
     if not path:
-        return None
-    config = json.loads(pathlib.Path(path).read_text())
+        if not option:
+            return None
+        placement = {"policy": "all"}
+        if option == "side-by-side":
+            fraction = choice.hbm_budget_fraction(environ.get("HBFSIM_FAST_PROFILE"))
+            placement = {"policy": "static_hot", "hbm_budget_fraction": fraction}
+        config = {"schema_version": 1, "arch": choice.PROFILES[option],
+                  "placement": placement, "routing_hook": "none"}
+        path = "HBFSIM_PLACEMENT"
+    else:
+        config = json.loads(pathlib.Path(path).read_text())
+        if option and config.get("arch") != choice.PROFILES[option]:
+            raise ValueError("HBFSIM_ARCH_CONFIG does not match the requested placement")
     if config.get("schema_version") != 1:
         raise ValueError("arch config schema_version must be 1")
     placement = config.setdefault("placement", {"policy": "all"})
@@ -148,17 +162,29 @@ def _routing_counts(path: str | None) -> dict[tuple[int, int], int] | None:
 
 def plan_static_hot(storages: list[Any], selected: list[tuple[int, int]], budget: int,
                     counts: dict[tuple[int, int], int] | None) -> tuple[list[tuple[int, int]], dict]:
-    slices = expert_slices(storages)
-    expert_storage_ids = {id(s) for s in storages
-                          if any(_EXPERT_ALIAS.search(t["name"]) for t in s.tensors)}
+    # The loader can select only a prefix of each storage. Charge the same
+    # bytes that would otherwise be registered, even for a partial expert.
+    prefixes = dict(selected)
+    ordinary = []
+    units: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for storage in storages:
+        size = prefixes.get(storage.address, 0)
+        if not size:
+            continue
+        if not any(_EXPERT_ALIAS.search(t["name"]) for t in storage.tensors):
+            ordinary.append((size, storage.address))
+            continue
+        end = storage.address + size
+        for item in expert_slices([storage]):
+            length = min(item.size, end - item.address)
+            if length > 0:
+                units.setdefault((item.layer, item.expert), []).append((item.address, length))
     left = budget
     resident_ranges: list[tuple[int, int]] = []
-    for storage in sorted((s for s in storages if id(s) not in expert_storage_ids),
-                          key=lambda s: (s.size, s.address)):
-        if storage.size <= left:
-            resident_ranges.append((storage.address, storage.size))
-            left -= storage.size
-    units = prefetch_table(slices)
+    for size, address in sorted(ordinary):
+        if size <= left:
+            resident_ranges.append((address, size))
+            left -= size
     order = sorted(units, key=lambda key: (-(counts or {}).get(key, 0), key))
     resident_experts = []
     for key in order:
@@ -173,7 +199,9 @@ def plan_static_hot(storages: list[Any], selected: list[tuple[int, int]], budget
     record = {"budget_bytes": budget, "resident_bytes": budget - left,
               "resident_experts": sorted(resident_experts),
               "expert_units": len(units)}
-    return _merge(ranges), record
+    # cuMemGetAddressRange validates one allocation per registration.
+    # _subtract already joins contiguous bytes within each storage.
+    return sorted(ranges), record
 
 
 def _default_prefetch_api() -> Callable[[int, int, int], int] | None:
@@ -438,7 +466,16 @@ def reset_session() -> None:
 
 def plan_ranges(registered: list[tuple[Any, int]], report_dir: str,
                 default: list[tuple[int, int]] | None = None):
-    """Loader hook: (ranges to register, placement record or None)."""
+    """Logical HBF intervals. For CUDA registration use plan_registrations."""
+    ranges, record = plan_registrations(registered, report_dir, default)
+    if record and record["policy"] == "static_hot":
+        return _merge(ranges), record
+    return ranges, record
+
+
+def plan_registrations(registered: list[tuple[Any, int]], report_dir: str,
+                       default: list[tuple[int, int]] | None = None):
+    """Keep each registration within its CUDA storage, including adjacent ones."""
     current = session()
     if current is None:
         fallback = default if default is not None else [(s.address, n) for s, n in registered]

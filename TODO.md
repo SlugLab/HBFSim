@@ -42,9 +42,8 @@ Temperature does not yet reach the timing path. The six calibration breakpoints 
 and 512 contiguous 4 KiB pages match the measured device exactly, but all six breakpoints were used
 to fit the curve and none was held back, so the match is a deterministic calibration check rather
 than cross-validation. The formal EQ1 to EQ4 measurement campaign stands at 30 of 20,485 planned
-runs, with EQ1 blocked and EQ2, EQ3 and EQ4 partial. A CPU-only build registers 61 `ctest` tests,
-all 61 of which passed on a 64-core, 251 GB host; CI runs 58 of them, see
-[docs/build/cpu-build-and-tests.md](docs/build/cpu-build-and-tests.md).
+runs, with EQ1 blocked and EQ2, EQ3 and EQ4 partial. The [original CPU-only build](docs/build/cpu-build-and-tests.md)
+passed all 61 tests on a 64-core, 251 GB host. CPU CI now excludes only `context_lifecycle`.
 
 ## Correctness and fidelity
 
@@ -81,10 +80,8 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: a proof document reporting error at page counts that did not enter the fit.
 - [ ] Compare the fast path against the detailed MQSim path on the same input. Nothing in the code puts the two outputs side by side, and `tests/cpu/calibrator_test.cpp` is 63 lines, asserting nothing about the two paths together. Known defect, severity C, `14-C-no-consistency-check-between-paths.md`. One concrete symptom: in the three named profiles the channel fields give 25.6, 51.2 and 102.4 GB/s while `aggregate_bandwidth_bytes_per_s` declares 128, 512 and 1000 GB/s, factors of 5, 10 and 9.8 apart, so the two paths may not be modeling the same device. About one week for the harness. No GPU hardware.
   - Evidence that closes it: a test that runs one request stream through both paths and asserts a stated agreement bound.
-- [ ] Make `vmem_tuning` pass on a machine other than the calibration host. The test reads the absolute path `${NVME_MEM_SOURCE}/docs/superpowers/results/2026-07-30-vmem-sw-performance.csv`, which exists only on that host. No GPU hardware.
-  - Evidence that closes it: `ctest` green on a clean checkout, with the CSV either committed or fetched by a script.
-- [ ] Make `run_with_bpftime` skip cleanly instead of failing when `/usr/local/cuda-12.8` is absent. No GPU hardware.
-  - Evidence that closes it: `ctest` on a machine without CUDA reporting a skip rather than a failure.
+- [ ] Make the original calibration CSV available to a clean checkout. The `vmem_tuning` suite skips only the provenance check when the default CSV is missing and `HBFSIM_VMEM_SOURCE_CSV` is unset.
+  - Evidence that closes it: commit the CSV or provide a fetch script, then reproduce the committed artifacts with the SHA-256 check enabled.
 - [ ] Run `context_lifecycle` in CI again. The test builds a context from `cd8p-vmem-p50` (1.92 TB, 4 KiB pages), whose MQSim engine peaked at 15,117,000 kB resident, more than a hosted runner has (16 GB for a public repository, 8 GB for a private one), so CI excludes it. A variant of the tuned-profile step with a geometry whose mapping table fits in a few GB would let CI run it. No GPU hardware.
   - Evidence that closes it: `context_lifecycle` removed from the exclusion list in `.github/workflows/ci.yml` and a green hosted-runner job.
 - [ ] Run the two lifecycle cases `capacity` and `capacity-destroy-failure` with the fake CUDA driver reporting no host-native atomics. Seven of the nine lifecycle cases already run a second time in that mode (`public_cuda_lifecycle_device_state_*`, registered in `cmake/packages/mqfix.cmake`); these two submit requests from the host through `submit_for_test`, and that test helper returns `HBFSIM_UNSUPPORTED` when the GPU is the only producer. No GPU hardware.
@@ -158,6 +155,7 @@ Each entry below names the artifact inline, so the artifact is the evidence.
 - [x] Rename the default branch to `main`, from `eval_base`.
 - [x] Stop `git clone --recurse-submodules` from failing for outside users. The `paper` submodule pointed at a private Overleaf repository, so a clone with submodules failed on authentication; `.gitmodules` now marks the submodule `active = false` and `update = none`, and `scripts/bootstrap.sh` initializes only the two build dependencies.
 - [x] Add `.github/workflows/ci.yml`, a CPU-only build and test plus a repository hygiene check.
+- [x] Restore `vmem_tuning` and `run_with_bpftime` in [CPU CI](.github/workflows/ci.yml). The wrapper test uses a temporary CUDA directory and a mock loader, so it runs without a CUDA installation.
 - [x] Add `.github/ISSUE_TEMPLATE/` with bug report, feature request and config entries, and `.github/pull_request_template.md`.
 - [x] Add `scripts/check_doc_links.py`, which resolved all 710 in-repository Markdown links on the run recorded in this round.
 - [x] Add `docs/assets/hbfsim-architecture.png` and `docs/assets/hbfsim-architecture.svg`, the architecture figure from the paper.

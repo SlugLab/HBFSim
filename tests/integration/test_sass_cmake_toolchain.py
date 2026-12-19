@@ -56,7 +56,7 @@ class SassCmakeToolchain(unittest.TestCase):
             (crate / 'Cargo.lock').write_text('')
             (crate / 'src' / 'main.rs').write_text('fn main() {}\n')
             (src / 'CMakeLists.txt').write_text(
-                'cmake_minimum_required(VERSION 3.20)\nproject(sass_toolchain NONE)\n'
+                'cmake_minimum_required(VERSION 3.20)\nproject(sass_toolchain NONE)\nenable_testing()\n'
                 f'include("{ROOT / "cmake" / "packages" / "sass.cmake"}")\n')
             env = dict(os.environ)
             env['PATH'] = os.pathsep.join(p for p in env.get('PATH', '').split(os.pathsep)
@@ -66,7 +66,8 @@ class SassCmakeToolchain(unittest.TestCase):
             build = tmp / 'build'
             configure = subprocess.run(
                 [cmake, '-S', str(src), '-B', str(build), *generator,
-                 '-DHBFSIM_ENABLE_SASS_LIFTER=ON', f'-DHBFSIM_CARGO={tools / "cargo"}'],
+                 '-DHBFSIM_ENABLE_SASS_LIFTER=ON', f'-DHBFSIM_CARGO={tools / "cargo"}',
+                 f'-DHBFSIM_PTXAS={cmake}', f'-DHBFSIM_CUOBJDUMP={cmake}', f'-DHBFSIM_FATBINARY={cmake}'],
                 env=env, capture_output=True, text=True)
             self.assertEqual(configure.returncode, 0, configure.stdout + configure.stderr)
             result = subprocess.run([cmake, '--build', str(build), '--target', 'hbfsim_sass_lifter'],
@@ -74,8 +75,13 @@ class SassCmakeToolchain(unittest.TestCase):
             self.assertEqual(result.returncode, 0,
                              'lifter build failed without cargo on PATH:\n'
                              + result.stdout[-2000:] + result.stderr[-2000:])
-            self.assertTrue((build / 'sass-lifter' / 'release'
-                             / 'hbfsim_sass_recovery_diagnostic').is_file())
+            lifter = build / 'sass-lifter' / 'release' / 'hbfsim_sass_recovery_diagnostic'
+            self.assertTrue(lifter.is_file())
+            # Other CTests verify this exact binary against its recorded digest.
+            lifter.write_bytes(b'installed')
+            subprocess.run(['ctest', '--test-dir', str(build), '-R', '^sass_lifter_cargo_test$',
+                            '--no-tests=error', '--output-on-failure'], env=env, check=True)
+            self.assertEqual(lifter.read_bytes(), b'installed')
 
 
 if __name__ == '__main__':

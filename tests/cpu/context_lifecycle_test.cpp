@@ -237,6 +237,26 @@ int main(int argc, char** argv)
               &invalid_capacity, argv[1], &invalid) == HBFSIM_INVALID_ARGUMENT);
     CHECK(invalid == nullptr);
 
+    // Only Shared CXL requires a CUDA context and a shared pool. The
+    // architecture ID must win even if the display name suggests otherwise.
+    const auto renamed = report_dir / "renamed.json";
+    auto open_renamed = [&](const char* id, const char* name) {
+        std::ifstream input(std::string("configs/profiles/arch/") + id + ".json");
+        std::string json(std::istreambuf_iterator<char>(input), {});
+        const auto original = std::string("arch-") + id;
+        json.replace(json.find(original), original.size(), name);
+        std::ofstream(renamed) << json;
+        auto fast = test_options(renamed.c_str(), report_dir);
+        fast.mode = HBFSIM_MODEL_FAST;
+        hbfsim_context* ctx = nullptr;
+        const int status = hbfsim::runtime::create_cpu_test_context(&fast, argv[1], &ctx);
+        if (ctx) hbfsim_context_destroy(ctx);
+        return status;
+    };
+    CHECK(open_renamed("a5-cxl", "custom") == HBFSIM_INVALID_ARGUMENT);
+    CHECK(open_renamed("a4-cxl", "arch-a5-cxl") == HBFSIM_OK);
+    CHECK(std::filesystem::remove(renamed));
+
     auto options = test_options("configs/profiles/nominal.json", report_dir);
     const auto preload_marker = report_dir / "daemon-preload.marker";
     CHECK(::setenv("HBFSIM_PRELOAD_MARKER_PATH",

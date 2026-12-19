@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(HBFSim VERSION 1.0.0 LANGUAGES CXX)
+project(HBFSim VERSION 1.1.0 LANGUAGES CXX)
 
 # Optimised by default: with an empty build type nothing is compiled with -O,
 # and the launch gate, the vLLM extension and the PTX pass run on every kernel

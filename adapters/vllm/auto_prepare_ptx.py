@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import errno
 import fnmatch
 import hashlib
 import json
@@ -195,7 +196,7 @@ def _process_input(plugin: ctypes.CDLL, payload: bytes, kernel: str) -> dict[str
     for size in OUTPUT_SIZES:
         output = ctypes.create_string_buffer(size)
         status = int(plugin.process_input(request, size, output))
-        if status == 66:
+        if status in (-errno.ENOSPC, 66):  # Older passes used 66 for short output.
             continue
         response: dict[str, Any] = {}
         if output.value:

@@ -4,6 +4,27 @@ set -euo pipefail
 HBFSIM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 HBFSIM_VLLM_CACHE=${HBFSIM_VLLM_CACHE:-/dev/shm/hbfsim-vllm-live-cache}
 HBFSIM_TRITON_PTX_STAGE=${HBFSIM_TRITON_PTX_STAGE:-/dev/shm/hbfsim-vllm-ptx-stage}
+# Select the FAST implementation before preparing PTX, including per-cell
+# profile overrides supplied by run_matrix.py.
+profile=
+args=()
+while (( $# )); do
+    case $1 in
+        -h|--help) exec python3 "$HBFSIM_ROOT/adapters/vllm/run.py" --help ;;
+        --placement) HBFSIM_PLACEMENT=${2:?missing placement}; shift 2 ;;
+        --placement=*) HBFSIM_PLACEMENT=${1#*=}; shift ;;
+        --profile) profile=${2:?missing profile}; args+=("$1" "$2"); shift 2 ;;
+        --profile=*) profile=${1#*=}; args+=("$1"); shift ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+if [[ -v HBFSIM_PLACEMENT ]]; then
+    selector="$HBFSIM_ROOT/scripts/placement.py"
+    HBFSIM_PLACEMENT=$(python3 "$selector" --name --placement "$HBFSIM_PLACEMENT")
+    export HBFSIM_PLACEMENT
+    HBFSIM_FAST_PROFILE=$(python3 "$selector" --launch --profile "$profile")
+    export HBFSIM_FAST_PROFILE
+fi
 triton_cache="$HBFSIM_VLLM_CACHE/triton"
 pass_library="${HBFSIM_BUILD_DIR:?HBFSIM_BUILD_DIR is required}/libptxpass_hbf.so"
 prestaged_manifest="$HBFSIM_TRITON_PTX_STAGE/pass-manifests.jsonl"
@@ -50,4 +71,4 @@ export HBFSIM_PASS_MANIFEST_PATH="${HBFSIM_PASS_MANIFEST_PATH:-$PWD/pass-manifes
 export HBFSIM_PRESTAGED_PASS_MANIFEST_PATH="$prestaged_manifest"
 
 exec "$HBFSIM_ROOT/scripts/run_with_bpftime.sh" -- \
-    python3 "$HBFSIM_ROOT/adapters/vllm/run.py" --mode timing "$@"
+    python3 "$HBFSIM_ROOT/adapters/vllm/run.py" --mode timing "${args[@]}"

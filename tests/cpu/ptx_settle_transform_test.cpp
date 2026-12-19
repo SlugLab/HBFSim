@@ -80,11 +80,12 @@ const char* kModule = R"(.version 9.0
 }
 )";
 
-hbfsim::ptx::TransformResult transformed(bool settle)
+hbfsim::ptx::TransformResult transformed(bool settle, bool refetch = false)
 {
     hbfsim::ptx::TransformRequest request{};
     request.full_ptx = kModule;
     request.fast_settle = settle;
+    request.fast_refetch = refetch;
     return hbfsim::ptx::transform_ptx(request);
 }
 
@@ -127,6 +128,10 @@ int main()
     CHECK(settle.modified);
     const auto entry = entry_body(settle.output_ptx, "settle_kernel");
 
+    const auto measured = entry_body(transformed(true, true).output_ptx, "settle_kernel");
+    CHECK(count(measured, "@%hbfsim_rf_missing trap;") == 1);
+    CHECK(count(entry, "hbfsim_rf_missing") == 0);
+
     // No helper call for the three loads in the entry.
     CHECK(count(entry, "__hbfsim_resolve") == 0);
     // One inline claim per load (plain, predicated, asynchronous copy).
@@ -154,9 +159,21 @@ int main()
     CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hits, %hbfsim_sl_hits, 1;") == 3);
     CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, 16;") == 2);
     CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, 4;") == 1);
-    // The exit passes chain, pages, accesses, bytes, the native register count
-    // (0 here: no ptxas in the request) and the area.
+    // The thread that finds a page untouched in this launch looks the page's
+    // latency up in the launch's latency table (include/hbfsim/fast_latency.hpp)
+    // and adds it to its accumulator (chain and latency in one 64-bit
+    // register): one lookup and one add per claim site, no separate chain
+    // counter.
+    CHECK(count(entry, "add.u64 %hbfsim_sl_acc, %hbfsim_sl_acc, ") == 3);
+    CHECK(count(entry, "ld.relaxed.gpu.global.b64") == 3);
+    CHECK(count(entry, "%hbfsim_sl_chain") == 0);
+    // The enter view carries the launch's latency class word.
+    CHECK(count(entry, ".param .align 8 .b8 %hbfsim_sl_ret[48];") == 1);
+    CHECK(count(entry, "ld.param.b32 %hbfsim_sl_lword, [%hbfsim_sl_ret+40];") == 1);
+    // The exit passes the accumulator, pages, accesses, bytes, the native
+    // register count (0 here: no ptxas in the request) and the area.
     CHECK(count(entry, "call __hbfsim_settle_exit, (%hbfsim_sl_xc_") == 2);
+    CHECK(count(entry, "st.param.b64 [%hbfsim_sl_xc_") == 2);
     CHECK(count(entry, "st.param.b32 [%hbfsim_sl_xr_") == 2);
     CHECK(entry.find("], 0;") != std::string::npos);
     // The store is not instrumented: exactly one store line, no call around it.

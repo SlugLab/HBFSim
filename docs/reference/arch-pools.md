@@ -2,10 +2,10 @@
 
 This note describes the optional profile keys `pools`, `default_pool`,
 `hbm_cache`, `charge_filter` and `charge_filter_slots`, the device-side
-model behind them, and the shared-control ABI they use. They exist so that one
-HBFSim build can model several placements of HBF (High-Bandwidth Flash):
-stacks behind HBM that HBM caches, stacks beside HBM, HBF without HBM, an HBF
-device reached over an off-package link, and NVMe drives used the same way.
+model behind them, and the shared-control ABI they use. The
+[five HBF placements](placements.md) cover HBM-cached HBF, side-by-side HBM and
+HBF, HBF alone, and direct or shared CXL.mem pools. NVMe profiles are separate
+calibration controls.
 
 A profile without a `pools` key behaves exactly as before: the device helper
 sees both table slots at zero and runs the single `fast_channel_tail_ns`
@@ -135,6 +135,14 @@ The unloaded service time of one request is
 max(tR, per-stack transfer) + link transfer + rtt; this is what is added to
 `fast_modeled_ns` for a charged request. Cache hits and filtered repeats add
 nothing to `fast_requests` or `fast_modeled_ns`.
+
+**FAST settle.** The settle modules (the default FAST implementation) use
+the same HBM-cache tag array for pools behind the cache: the thread that
+claims a page's first touch in a launch looks it up with the same key and
+policy; see [fast-settle.md](../perf/fast-settle.md), section "Pools behind
+the HBM cache". There the per-launch filter is the settle page-state array
+(`filter_repeats` stays 0) and the pool tails are not reserved (the launch's
+transfer term charges bandwidth).
 
 **Shared link accounting.** `shared_with_native: true` marks a link that
 shares I/O with the GPU's own memory traffic (the HBM-side interface in the

@@ -70,6 +70,7 @@ endif()
 if(DEFINED HBFSIM_DEVICE_PTX AND HBFSIM_DEVICE_PTX)
     add_custom_command(OUTPUT "${HBFSIM_DEVICE_PTX}" APPEND
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/fast_settle.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/fast_latency.hpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/arch_pool.hpp")
 endif()
 # Which FAST implementation a run gets (settle by default, helper on request
@@ -92,3 +93,26 @@ if(TARGET hbfsim_device_ptx AND TARGET ptxpass_hbf_plugin)
     set_tests_properties(fast_impl_plugin PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" LABELS "tier-fast")
 endif()
+
+if(HBFSIM_ENABLE_CUDA AND BUILD_TESTING)
+    add_executable(shared_pool_live_test tests/gpu/shared_pool_live_test.cpp)
+    target_link_libraries(shared_pool_live_test PRIVATE hbfsim_core CUDA::cuda_driver CUDA::cudart)
+    target_include_directories(shared_pool_live_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ptxpass_hbf")
+    target_compile_definitions(shared_pool_live_test PRIVATE
+        "HBFSIM_SETTLE_LIVE_PTX=\"${HBFSIM_SETTLE_LIVE_PTX_FILE}\"")
+    add_dependencies(shared_pool_live_test settle_live_ptx)
+    if(HBFSIM_GPU_LOCK)
+        add_test(NAME shared_pool_live COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:shared_pool_live_test>")
+    else()
+        add_test(NAME shared_pool_live COMMAND shared_pool_live_test)
+    endif()
+    set_tests_properties(shared_pool_live PROPERTIES LABELS "tier-fast;gpu"
+        SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 300)
+endif()
+
+add_executable(shared_pool_test tests/cpu/shared_pool_test.cpp)
+target_compile_features(shared_pool_test PRIVATE cxx_std_20)
+target_include_directories(shared_pool_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME shared_pool COMMAND shared_pool_test)
+set_tests_properties(shared_pool PROPERTIES TIMEOUT 15)

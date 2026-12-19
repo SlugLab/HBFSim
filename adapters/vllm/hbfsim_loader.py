@@ -20,7 +20,9 @@ from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
-try:  # optional architecture evaluation harness; inert unless HBFSIM_ARCH_CONFIG is set
+import hbfsim_placement as choice
+
+try:  # optional architecture evaluation harness
     import arch_placement as _arch_placement
 except ImportError:
     _arch_placement = None
@@ -213,6 +215,13 @@ class TimingConfig:
                 f"{sorted(unexpected)}"
             )
         profile = str(raw.get("profile_path", ""))
+        option = choice.selected()
+        if option:
+            if _arch_placement is None:
+                raise ValueError("placement requires the arch_placement module")
+            profile = choice.resolve_profile(option, profile)
+            if raw.get("timing_model", "fast") != "fast":
+                raise ValueError("placement requires fast timing")
         report = str(raw.get("report_dir", ""))
         ring = int(raw.get("ring_capacity", 64))
         timeout = int(raw.get("request_timeout_ns", 1_000_000_000))
@@ -220,7 +229,7 @@ class TimingConfig:
         delegate_extra = raw.get("default_loader_extra_config", {})
         parameter_regex = str(raw.get("parameter_regex", ""))
         max_bytes = int(raw.get("max_bytes_per_storage", 0))
-        timing_model = str(raw.get("timing_model", "hybrid"))
+        timing_model = str(raw.get("timing_model", "fast" if option else "hybrid"))
         explicit_selection = "weight_selection" in raw
         weight_selection = str(raw.get(
             "weight_selection", "include" if parameter_regex else "all"))
@@ -278,7 +287,7 @@ class TimingConfig:
             raise ValueError(
                 "timing_model must be reference, fast, or hybrid"
             )
-        return cls(
+        config = cls(
             profile_path=profile,
             report_dir=report,
             ring_capacity=ring,
@@ -300,6 +309,10 @@ class TimingConfig:
             instrumentation_policy=instrumentation_policy,
             defer_registration=bool(raw.get("defer_registration", False)),
         )
+        if option:
+            os.environ["HBFSIM_PLACEMENT"] = option
+            os.environ["HBFSIM_FAST_PROFILE"] = profile
+        return config
 
 
 class _NativeOptions(ctypes.Structure):
@@ -692,7 +705,7 @@ def register_model_storages(
         ranges = [(storage.address, size) for storage, size in registered]
         arch_record = None
         if _arch_placement is not None:
-            ranges, arch_record = _arch_placement.plan_ranges(
+            ranges, arch_record = _arch_placement.plan_registrations(
                 registered, config.report_dir, ranges)
         session = session_factory(config)
         for address, bytes_to_register in ranges:
@@ -706,7 +719,8 @@ def register_model_storages(
             "alias_discovery_complete": alias_complete,
             "discovered_storage_count": len(storages),
             "unique_storage_count": len(registered),
-            "registered_bytes": sum(size for _, size in registered),
+            "selected_bytes": sum(size for _, size in registered),
+            "registered_bytes": sum(size for _, size in ranges),
             "profile_path": config.profile_path,
             "timing_model": config.timing_model,
             "ucie_placement": ({

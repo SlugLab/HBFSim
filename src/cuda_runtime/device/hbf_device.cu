@@ -5,6 +5,7 @@
 #include <hbfsim/arch_pool.hpp>
 #include <hbfsim/control_flags.hpp>
 #include <hbfsim/fast_settle.hpp>
+#include <hbfsim/fast_settle_cache.hpp>
 #include <hbfsim/fast_prefilter.hpp>
 
 static_assert(sizeof(hbfsim::device::DeviceTimingState) +
@@ -2621,6 +2622,88 @@ __device__ std::uint64_t device_load(const std::uint64_t* address)
     return *reinterpret_cast<const volatile std::uint64_t*>(address);
 }
 
+// Keeps the launch's start in its slot (~t; 0 = unset): the entry time of
+// the first warp of block 0, the first block the GPU dispatches. Only that
+// warp writes (no read, no atomic in the other warps).
+__device__ void note_launch_start(settle::LaunchSlot* slot)
+{
+    if ((blockIdx.x | blockIdx.y | blockIdx.z) == 0 &&
+        threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z) < 32) {
+        *reinterpret_cast<volatile std::uint64_t*>(&slot->start) = ~gpu_time_ns();
+    }
+}
+
+// HBM cache: the launch's claim time (ns) for elapsed_without_claims, read
+// and cleared from the slot and, for a multi-wave grid, its wave buckets.
+__device__ __noinline__ std::uint64_t settle_launch_claim_ns(settle::Area* area, settle::LaunchSlot* slot,
+                                                             std::uint64_t resident)
+{
+    const auto slot_claim = device_load(&slot->claim_ns);
+    if (slot_claim != 0) *reinterpret_cast<volatile std::uint64_t*>(&slot->claim_ns) = 0;
+    const std::uint64_t grid_blocks = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
+    if (resident == 0 || grid_blocks <= resident) return slot_claim;
+    const auto grid_waves = (grid_blocks + resident - 1) / resident;
+    auto* claims = area->wave_claim[slot - area->slots];
+    return settle::launch_claim_ns(
+        slot_claim,
+        [&](std::uint32_t i) {
+            const auto v = __ldcg(&claims[i]);
+            if (v != 0) __stcg(&claims[i], static_cast<std::uint64_t>(0));
+            return v;
+        },
+        grid_waves, false);
+}
+
+// HBM cache: the pool counters of the launch's misses (its pages).
+__device__ __noinline__ void settle_launch_cache_misses(settle::Area* area, std::uint64_t pages)
+{
+    const auto table_address = area->descriptor.arch_table;
+    if (table_address == 0) return;
+    auto* table = reinterpret_cast<hbfsim::arch::ArchPoolTable*>(static_cast<std::uintptr_t>(table_address));
+    settle::account_cache_misses(hbfsim::arch::DeviceArchOps{}, *table,
+                                 settle::descriptor_cache_pool(area->descriptor.cache), pages);
+}
+
+// The settling thread requests one transfer for the launch. Mailboxes
+// are local to a context. The host compares arrivals on its monotonic
+// clock, independent of the origins of the GPUs' global timers.
+__device__ __noinline__ std::uint64_t shared_link_delay(
+    std::uint64_t address, std::uint64_t grid, std::uint64_t pages,
+    std::uint64_t elapsed, std::uint64_t rtt, const SharedControlHeader* header)
+{
+    auto& m = reinterpret_cast<settle::LinkMailbox*>(address)[grid % settle::kLaunchSlots];
+    m.elapsed_ns = elapsed;
+    system_release(&m.pages, pages);
+    const auto start = gpu_time_ns();
+    while (system_acquire(&m.pages) != 0) {
+        // Bound service failure separately from any modeled wait.
+        if (gpu_time_ns() - start > 5'000'000'000ULL ||
+            system_acquire(&header->shutdown) || system_acquire(&header->fault))
+            asm volatile("trap;");
+        __nanosleep(128);
+    }
+    const auto end = hbfsim::arch::sat_add(m.duration_ns, rtt);
+    return end > elapsed ? end - elapsed : 0;
+}
+
+// Load the bandwidth parameters only while computing the transfer.
+// Holding the whole descriptor through re-fetch lookup and link service
+// can push a 1,024-thread kernel over the register limit.
+__device__ __noinline__ std::uint64_t settle_transfer_delay(
+    const settle::Area* area, std::uint64_t request_word, std::uint64_t pages,
+    std::uint64_t latency, std::uint64_t elapsed)
+{
+    settle::Descriptor descriptor = area->descriptor;
+    // Pool bandwidth by request size (profile key bandwidth_by_request_bytes):
+    // the per-page stack transfer at the launch's smallest request size.
+    if (request_word != 0) {
+        descriptor.stack_transfer_ps = settle::request_stack_ps(
+            area->request_bandwidth, settle::request_bytes_of_word(request_word),
+            descriptor.stack_transfer_ps);
+    }
+    return settle::settle_delay_overlap_ns(descriptor, pages, latency, elapsed);
+}
+
 // Runs in one thread: the last warp of a launch to finish.
 // registers: the native kernel's registers per thread (0 = unknown).
 __device__ __noinline__ void settle_launch(settle::Area* area,
@@ -2629,8 +2712,21 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
                                            std::uint64_t threads,
                                            std::uint32_t registers)
 {
+    // A module built with the consume-point wait already waited in the
+    // kernel: record the settle rule, apply nothing.
+    const bool consume = (registers & settle::kConsumeExitFlag) != 0;
+    // The computed-stall variant: the slot's chain is the longest thread
+    // stall in ns, and the delay is settle::slack_delay_ns.
+    const bool slack = (registers & settle::kSlackExitFlag) != 0;
+    // Re-fetch option: the entry's signature hash rides in bits 8..28.
+    const bool refetch = (registers & settle::kRefetchExitFlag) != 0;
+    const auto refetch_hash = (registers >> 8) & 0x1fffffU;
+    registers &= settle::kRegistersMask;
+    const auto start_word = device_load(&slot->start);
     const auto pages = device_load(&slot->pages) + (device_load(&slot->packed) >> 32);
     const auto warp_chain = device_load(&slot->chain);
+    // Largest warp sum of first-touch latencies (fast_latency.hpp).
+    const auto warp_latency = device_load(&slot->latency);
     const std::uint64_t block_threads =
         static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z;
     // Waves of the blocks that read a registered page: a block that returns
@@ -2642,16 +2738,65 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     // Shared memory of this block, static + dynamic, for the occupancy limit.
     std::uint32_t block_smem = 0;
     asm volatile("mov.u32 %0, %%total_smem_size;" : "=r"(block_smem));
-    const auto waves = settle::launch_waves(
-        blocks, block_threads, block_smem, registers,
+    // Blocks resident at once (32-bit arithmetic: the same count as
+    // fast_settle::resident_blocks, shorter code on the device).
+    const auto resident = settle::resident_blocks32(
+        static_cast<std::uint32_t>(block_threads), block_smem, registers,
         settle::DeviceLimits{area->descriptor.sm_count, area->descriptor.max_threads_per_sm,
                              area->descriptor.max_blocks_per_sm,
                              area->descriptor.max_smem_per_sm,
                              area->descriptor.reserved_smem_per_block,
                              area->descriptor.max_regs_per_sm});
+    const std::uint64_t waves = resident == 0 || blocks == 0 ? 1 : (blocks + resident - 1) / resident;
     const auto chain = settle::sat_mul64(warp_chain, waves);
+    // HBM cache claims: their time is taken out of the kernel's elapsed run
+    // (one value for a one-wave grid, one per wave otherwise). Separate
+    // functions keep settle_launch's own register count (the settled
+    // kernel's count includes it).
+    const bool cached = (area->descriptor.cache & settle::kDescriptorCacheOn) != 0;
+    const auto claim_ns = cached ? settle_launch_claim_ns(area, slot, resident) : 0;
+    // Latency term: per wave of blocks, the largest latency of the warps
+    // that claimed a page in it (fast_settle::wave_latency_sum_by); a wave
+    // that found its pages fetched in this launch adds nothing. A grid of one
+    // wave writes no bucket: its term is the largest warp latency.
+    const std::uint64_t grid_blocks = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
+    std::uint64_t latency = warp_latency;
+    if (resident != 0 && grid_blocks > resident) {
+        const auto grid_waves = (grid_blocks + resident - 1) / resident;
+        auto* buckets = area->wave_latency[slot - area->slots];
+        const auto fixed = grid_waves < settle::kWaveBuckets ? grid_waves : settle::kWaveBuckets;
+        latency = settle::wave_latency_sum_by(
+            [&](std::uint32_t i) {
+                const auto v = __ldcg(&buckets[i]);
+                if (v != 0) __stcg(&buckets[i], static_cast<std::uint64_t>(0));
+                return v;
+            },
+            fixed);
+        // Waves from kWaveBuckets on: the launch's run of the wave arena,
+        // reserved by its first late writer (none: no late wave claimed).
+        const auto base = device_load(&slot->wave_arena_base);
+        if (grid_waves > settle::kWaveBuckets && base != 0) {
+            const auto entries = settle::wave_arena_entries(grid_waves);
+            latency = hbfsim::arch::sat_add(latency, settle::wave_latency_sum_by(
+                [&](std::uint32_t i) {
+                    return __ldcg(&area->wave_arena[settle::wave_arena_index(base, settle::kWaveBuckets + i)]);
+                },
+                grid_waves - settle::kWaveBuckets));
+            for (std::uint64_t i = 0; i < entries; ++i) {
+                __stcg(&area->wave_arena[settle::wave_arena_index(base, settle::kWaveBuckets + i)],
+                       static_cast<std::uint64_t>(0));
+            }
+            if (grid_waves - settle::kWaveBuckets > settle::kWaveArena) {
+                (void)device_fetch_add(&area->wave_arena_shared, 1);
+            }
+        }
+        *reinterpret_cast<volatile std::uint64_t*>(&slot->wave_arena_base) = 0;
+    }
     const auto accesses = device_load(&slot->accesses);
     const auto access_bytes = device_load(&slot->access_bytes);
+    // Request-size option: the launch's smallest request (0 none measured).
+    const auto request_word = device_load(&slot->request_bytes);
+    if (request_word != 0) *reinterpret_cast<volatile std::uint64_t*>(&slot->request_bytes) = 0;
     // The slot is reused by launch grid + kLaunchSlots.
     *reinterpret_cast<volatile std::uint64_t*>(&slot->accesses) = 0;
     *reinterpret_cast<volatile std::uint64_t*>(&slot->busy_threads) = 0;
@@ -2659,9 +2804,65 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     *reinterpret_cast<volatile std::uint64_t*>(&slot->packed) = 0;
     *reinterpret_cast<volatile std::uint64_t*>(&slot->pages) = 0;
     *reinterpret_cast<volatile std::uint64_t*>(&slot->chain) = 0;
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->latency) = 0;
     *reinterpret_cast<volatile std::uint64_t*>(&slot->threads) = 0;
-    const settle::Descriptor descriptor = area->descriptor;
-    const auto delay = settle::settle_delay_ns(descriptor, pages, chain);
+    *reinterpret_cast<volatile std::uint64_t*>(&slot->start) = 0;
+    const auto& descriptor = area->descriptor;
+    // The kernel's own run so far (earliest entry to now): the transfer
+    // overlaps it, the latency term adds to it (settle_delay_overlap_ns).
+    std::uint64_t elapsed = 0;
+    if (start_word != 0) {
+        const auto start = ~start_word;
+        const auto now = gpu_time_ns();
+        elapsed = now > start ? now - start : 0;
+    }
+    elapsed = settle::elapsed_without_claims(elapsed, claim_ns, 1);
+    // Slack: the latency bits of the exit accumulators are the threads'
+    // computed stalls (ns), so 'latency' is the per-wave stall sum.
+    (void)slack;
+    // Re-fetch option: a launch with a page read by two blocks takes its
+    // bandwidth term from the measured weight bytes of its signature; one
+    // whose every page was read by one block keeps its pages (r = 1).
+    std::uint64_t transfer_pages = pages;
+    if (refetch) {
+        const auto multi = device_load(&slot->refetch_multi);
+        *reinterpret_cast<volatile std::uint64_t*>(&slot->refetch_multi) = 0;
+        auto& table = area->refetch;
+        if (multi == 0) {
+            (void)device_fetch_add(&table.prefiltered_launches, 1);
+        } else if (const auto* entry = settle::refetch_find(table, refetch_hash, gridDim.x,
+                                                            gridDim.y, gridDim.z);
+                   entry != nullptr) {
+            transfer_pages = settle::refetch_pages(pages, 1ULL << descriptor.page_shift,
+                                                   entry->dram_read_bytes,
+                                                   entry->non_weight_bytes);
+            (void)device_fetch_add(&table.scaled_launches, 1);
+        } else {
+            bool listed = false;
+            const auto known = *reinterpret_cast<const volatile std::uint32_t*>(&table.missing_count);
+            for (std::uint32_t i = 0; i < known && i < settle::kRefetchMissing; ++i) {
+                const auto& m = table.missing[i];
+                listed = listed || (m.hash == refetch_hash && m.grid_x == gridDim.x &&
+                                    m.grid_y == gridDim.y && m.grid_z == gridDim.z);
+            }
+            if (!listed) {
+                const auto at = atomicAdd(&table.missing_count, 1U);
+                if (at < settle::kRefetchMissing) {
+                    table.missing[at] = settle::RefetchMissing{refetch_hash, gridDim.x, gridDim.y,
+                                                               gridDim.z};
+                }
+            }
+        }
+    }
+    // In a cached launch pages counts new transfers. An earlier prefetch
+    // may still have outstanding work even when every page is already tagged.
+    auto delay = pages == 0
+                     ? (cached ? latency : 0)
+                     : settle_transfer_delay(area, request_word, transfer_pages, latency, elapsed);
+    // HBM cache: the launch's pages are its misses; account them in the pool
+    // counters once per launch, as the per-access path accounts each demand
+    // fill (fast_settle_cache.hpp).
+    if (cached && pages != 0) settle_launch_cache_misses(area, pages);
 
     const auto control_address = module_constant(&__hbfsim_control);
     const auto generation = module_constant(&__hbfsim_control_generation);
@@ -2678,15 +2879,24 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
         flags = system_acquire(&header->reserved0);
     }
     const bool zero = (flags & hbfsim::control_flags::kZeroInjectedWait) != 0;
-    const bool apply = !zero && delay != 0 &&
+    const auto mailboxes = area->totals.shared_mailboxes;
+    if (mailboxes && transfer_pages && !zero) {
+        const auto remaining = shared_link_delay(mailboxes, grid, transfer_pages, elapsed,
+                                                 descriptor.link_rtt_ns, header);
+        // In wait mode the kernel already paid its local page service.
+        // In computed-stall/settle mode the link overlaps the local term.
+        delay = consume ? remaining : hbfsim::arch::max_u64(delay, remaining);
+    }
+    const bool apply = !zero && (!consume || mailboxes) && delay != 0 &&
                        descriptor.mode == static_cast<std::uint32_t>(settle::Mode::Apply);
     const auto begin = gpu_time_ns();
     auto end = begin;
     bool timed_out = false;
     if (apply) {
         const auto target = hbfsim::device::saturating_add(begin, delay);
-        const auto deadline =
-            hbfsim::device::saturating_add(begin, descriptor.request_timeout_ns);
+        // No built-in cap: the wait lasts the modeled delay unless the run
+        // set a safety cap (descriptor.wait_cap_ns; hits count as timeouts).
+        const auto deadline = hbfsim::device::saturating_add(begin, descriptor.wait_cap_ns);
         auto next_poll = hbfsim::device::saturating_add(begin, kSettleLivenessPollNs);
         for (;;) {
             const auto now = gpu_time_ns();
@@ -2694,7 +2904,7 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
                 end = now;
                 break;
             }
-            if (descriptor.request_timeout_ns != 0 && now >= deadline) {
+            if (descriptor.wait_cap_ns != 0 && now >= deadline) {
                 end = now;
                 timed_out = true;
                 break;
@@ -2709,7 +2919,8 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
                 }
             }
             const auto nap = hbfsim::device::wait_sleep_ns(
-                now, target, kWaitBackoffCapNs, kWaitSpinFloorNs);
+                now, descriptor.wait_cap_ns != 0 && deadline < target ? deadline : target,
+                kWaitBackoffCapNs, kWaitSpinFloorNs);
             if (nap != 0) {
                 __nanosleep(nap);
             }
@@ -2721,6 +2932,7 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     const auto sequence = device_fetch_add(&totals.launches, 1);
     (void)device_fetch_add(&totals.pages, pages);
     (void)device_fetch_add(&totals.delay_ns, delay);
+    (void)device_fetch_add(&totals.latency_ns, latency);
     (void)device_fetch_add(&totals.realized_ns, realized);
     if (timed_out) {
         (void)device_fetch_add(&totals.timeouts, 1);
@@ -2778,14 +2990,34 @@ struct alignas(8) HbfsimSettleView {
     std::uint64_t area;
     std::uint32_t epoch;
     std::uint32_t shift;
+    std::uint32_t latency_word;  // fast_latency::class_word of this launch
+    std::uint32_t wave;          // this block's wave (fast_settle::block_wave)
 };
-static_assert(sizeof(HbfsimSettleView) == 40);
+static_assert(sizeof(HbfsimSettleView) == 48);
+
+// This block's wave for the latency buckets (registers: the native
+// kernel's registers per thread, 0 = unknown).
+__device__ std::uint32_t settle_block_wave(const settle::Descriptor& d, std::uint32_t registers)
+{
+    std::uint32_t block_smem = 0;
+    asm volatile("mov.u32 %0, %%total_smem_size;" : "=r"(block_smem));
+    const std::uint64_t block_threads = static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z;
+    const auto resident = settle::resident_blocks32(
+        static_cast<std::uint32_t>(block_threads), block_smem, registers & settle::kRegistersMask,
+        settle::DeviceLimits{d.sm_count, d.max_threads_per_sm, d.max_blocks_per_sm, d.max_smem_per_sm,
+                             d.reserved_smem_per_block, d.max_regs_per_sm});
+    const std::uint64_t grid_blocks = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
+    const std::uint64_t block =
+        blockIdx.x + static_cast<std::uint64_t>(gridDim.x) *
+                         (blockIdx.y + static_cast<std::uint64_t>(gridDim.y) * blockIdx.z);
+    return settle::block_wave(block, grid_blocks, resident);
+}
 
 // The page-state view of this launch. An unbound module (no control alias)
 // gets an empty view: its loads keep native semantics, as with the helper.
 // A bound module without a usable settle area traps: settle mode cannot model
 // this configuration and must not run it silently unmodeled.
-extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter()
+extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter(std::uint32_t registers)
 {
     // One lane of each converged group looks the view up; the others take
     // it by shuffle (the view is the same for every thread of the launch).
@@ -2799,10 +3031,23 @@ extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter()
         if (control_address != 0 && generation != 0) {
             auto* state = settle_timing_state(control_address, generation);
             auto* area = state != nullptr ? settle_area_of(state, generation) : nullptr;
-            if (area == nullptr) {
+            const auto selector =
+                area != nullptr
+                    ? *reinterpret_cast<const volatile std::uint64_t*>(&area->latency.selector)
+                    : 0;
+            if (area == nullptr || selector == 0 ||
+                ((registers & settle::kCacheEnterFlag) == 0 &&
+                 (area->descriptor.cache & settle::kDescriptorCacheOn) != 0)) {
+                // No usable area, or a pool behind the HBM cache and a module
+                // built without the cache claim (it would charge every hit).
                 fault = 1;
             } else {
+                // The latency table of this launch: the buffer the selector
+                // names now stays the launch's table (fast_latency.hpp).
+                view.latency_word = hbfsim::fast_latency::class_word(selector);
+                note_launch_start(&area->slots[grid_epoch() % settle::kLaunchSlots]);
                 const auto& d = area->descriptor;
+                view.wave = settle_block_wave(d, registers);
                 view.begin = d.hull_begin;
                 view.shift = d.page_shift;
                 view.span = d.hull_pages << d.page_shift;
@@ -2821,23 +3066,78 @@ extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter()
     view.area = __shfl_sync(mask, view.area, leader);
     view.epoch = __shfl_sync(mask, view.epoch, leader);
     view.shift = __shfl_sync(mask, view.shift, leader);
+    view.latency_word = __shfl_sync(mask, view.latency_word, leader);
+    view.wave = __shfl_sync(mask, view.wave, leader);
     return view;
 }
 
+// The wave-arena entry of a late wave (>= kWaveBuckets) of this launch. The
+// first late writer reserves the launch's run (wave_arena_entries of its
+// grid waves) from the ring and publishes 1 + its start in the slot; the
+// others wait the few instructions that takes. Only grids of more than
+// kWaveBuckets waves reach this.
+__device__ __noinline__ std::uint64_t* settle_arena_entry(settle::Area* area, settle::LaunchSlot* slot,
+                                                          std::uint32_t wave, std::uint32_t registers)
+{
+    auto* word = reinterpret_cast<unsigned long long*>(&slot->wave_arena_base);
+    auto base = *reinterpret_cast<volatile unsigned long long*>(word);
+    if (base == 0) {
+        const auto old = atomicCAS(word, 0ULL, static_cast<unsigned long long>(settle::kWaveArenaBusy));
+        if (old == 0) {
+            std::uint32_t block_smem = 0;
+            asm volatile("mov.u32 %0, %%total_smem_size;" : "=r"(block_smem));
+            const auto& d = area->descriptor;
+            const std::uint64_t block_threads =
+                static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z;
+            const std::uint64_t grid_blocks = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
+            const auto resident = settle::resident_blocks32(
+                static_cast<std::uint32_t>(block_threads), block_smem, registers & settle::kRegistersMask,
+                settle::DeviceLimits{d.sm_count, d.max_threads_per_sm, d.max_blocks_per_sm,
+                                     d.max_smem_per_sm, d.reserved_smem_per_block, d.max_regs_per_sm});
+            const auto grid_waves = (grid_blocks + resident - 1) / resident;
+            const auto start = device_fetch_add(&area->wave_arena_cursor,
+                                                settle::wave_arena_entries(grid_waves));
+            base = 1 + start % settle::kWaveArena;
+            __threadfence();
+            atomicExch(word, base);
+        } else {
+            base = old;
+        }
+    }
+    while (base == settle::kWaveArenaBusy) {
+        base = *reinterpret_cast<volatile unsigned long long*>(word);
+    }
+    return &area->wave_arena[settle::wave_arena_index(base, wave)];
+}
+
 // Called by every thread before it returns: one lane per converged group adds
-// the group's first touches and longest chain to the launch slot and counts
-// its threads; the lane that completes the count settles the launch.
+// the group's first touches, longest chain and largest latency sum to the
+// launch slot and counts its threads; the lane that completes the count
+// settles the launch. acc: the thread's accumulator, chain << 40 | sum of
+// its first-touch latencies (fast_latency.hpp).
 // registers: the native kernel's registers per thread, an immediate the pass
 // read with ptxas (0 = unknown: the waves ignore the register limit).
+// wave: this block's wave (fast_settle::block_wave), from the entry call.
 extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
-    std::uint32_t chain, std::uint32_t pages, std::uint32_t accesses,
-    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address)
+    std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
+    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
+    std::uint32_t wave)
 {
     if (area_address == 0) {
         return;
     }
     const auto mask = __activemask();
+    const auto chain = static_cast<std::uint32_t>(hbfsim::fast_latency::chain_of(acc));
+    const auto own_latency = hbfsim::fast_latency::latency_of(acc);
     const auto longest = __reduce_max_sync(mask, chain);
+    // 64-bit maximum of the lanes' latency sums: the high halves first, then
+    // the low halves of the lanes that hold the largest high half.
+    const auto latency_high = __reduce_max_sync(mask, static_cast<std::uint32_t>(own_latency >> 32));
+    const auto latency_low = __reduce_max_sync(
+        mask, static_cast<std::uint32_t>(own_latency >> 32) == latency_high
+                  ? static_cast<std::uint32_t>(own_latency)
+                  : 0U);
+    const auto group_latency = (static_cast<std::uint64_t>(latency_high) << 32) | latency_low;
     const auto touched = __reduce_add_sync(mask, pages);
     // In-range loads and bytes for the request accounting; 64-bit sums of
     // the lanes' 32-bit counts (two 16-bit halves each, as account_cohort).
@@ -2872,6 +3172,22 @@ extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
         atomicMax(reinterpret_cast<unsigned long long*>(&slot->chain),
                   static_cast<unsigned long long>(longest));
     }
+    if (group_latency != 0 &&
+        group_latency > *reinterpret_cast<const volatile std::uint64_t*>(&slot->latency)) {
+        atomicMax(reinterpret_cast<unsigned long long*>(&slot->latency),
+                  static_cast<unsigned long long>(group_latency));
+    }
+    if (group_latency != 0 && wave != settle::kSingleWave) {
+        // The largest latency per wave; the wave index came from the entry
+        // call (no memory read here: a dependent load would lengthen every
+        // warp's exit, and so every wave). Fire-and-forget maximum. Waves
+        // from kWaveBuckets on use the launch's run of the wave arena.
+        auto* bucket = wave < settle::kWaveBuckets ? &area->wave_latency[slot - area->slots][wave]
+                                                   : settle_arena_entry(area, slot, wave, registers);
+        asm volatile("red.relaxed.gpu.global.max.u64 [%0], %1;" ::"l"(bucket),
+                     "l"(static_cast<unsigned long long>(group_latency))
+                     : "memory");
+    }
     const auto threads =
         static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z *
         (static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z);
@@ -2897,4 +3213,212 @@ extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
     }
     __threadfence();
     settle_launch(area, slot, grid, threads, registers);
+}
+
+
+// HBM cache claim of a settle module built with TransformRequest::fast_cache
+// (include/hbfsim/fast_settle_cache.hpp). Called by a thread right after its
+// claim's page-state exchange, with the load's address, the settle area and
+// the page's latency-table entry. Looks the page up in the architecture pool
+// table's HBM-cache tag array under the reference path's key (logical page =
+// (range file offset + page offset) / page bytes) and returns the entry to
+// add (miss: miss_entry; filled hit: 0; in-flight hit: the time left) and the
+// outcome (fast_settle::CacheClaimKind). A cache module on an area whose pool
+// the cache does not front charges every claim (kind Uncached).
+struct alignas(8) HbfsimSettleCacheResult {
+    std::uint64_t entry;
+    std::uint32_t kind;
+    std::uint32_t reserved;
+};
+static_assert(sizeof(HbfsimSettleCacheResult) == 16);
+
+extern "C" __device__ __noinline__ HbfsimSettleCacheResult __hbfsim_settle_cache(
+    std::uint64_t address, std::uint64_t area_address, std::uint64_t miss_entry, std::uint32_t lookup)
+{
+    // No warp collective in here: the calling lanes take different paths
+    // (hit, miss under the set lock, look-up), and a membermask taken at the
+    // entry is not the set of lanes that reach a later collective together
+    // (Qwen3-30B a1 deadlocked that way). Misses are accounted per launch by
+    // the settle step from the launch's page count, filled hits per warp at
+    // the exit (__hbfsim_settle_cache_exit); only the rare in-flight hits and
+    // evictions take an atomic here.
+    const auto call_begin = gpu_time_ns();
+    HbfsimSettleCacheResult result{miss_entry,
+                                   static_cast<std::uint32_t>(settle::CacheClaimKind::Failed), 0};
+    const auto* area = reinterpret_cast<const settle::Area*>(static_cast<std::uintptr_t>(area_address));
+    const auto cache_word =
+        area != nullptr ? *reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor.cache) : 0;
+    const auto table_address =
+        area != nullptr ? *reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor.arch_table) : 0;
+    const auto control_address = module_constant(&__hbfsim_control);
+    const auto generation = module_constant(&__hbfsim_control_generation);
+    if (area != nullptr && ((cache_word & settle::kDescriptorCacheOn) == 0 || table_address == 0)) {
+        result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
+    } else if (area != nullptr && control_address != 0 && generation != 0) {
+        // The range of the address: the device copy of the range table when
+        // it is usable, the host-mapped table otherwise.
+        const SharedRangeRecord* range = nullptr;
+        auto* state = settle_timing_state(control_address, generation);
+        if (state != nullptr) {
+            const auto view = open_control_snapshot(control_snapshot_of(state), control_address, generation);
+            if (view.usable) range = find_range(view.ranges, view.count, address);
+        }
+        if (range == nullptr) {
+            const auto* header = reinterpret_cast<const SharedControlHeader*>(
+                static_cast<std::uintptr_t>(control_address));
+            const auto count = system_acquire(&header->range_count);
+            if (count <= hbfsim::device::kRangeCapacity) {
+                const auto* ranges = reinterpret_cast<const SharedRangeRecord*>(
+                    reinterpret_cast<const std::byte*>(header) + header->range_offset);
+                range = find_range(ranges, count, address);
+            }
+        }
+        auto* table = reinterpret_cast<hbfsim::arch::ArchPoolTable*>(static_cast<std::uintptr_t>(table_address));
+        if (range != nullptr && range->mode == 1 && range->page_bytes != 0) {
+            const auto media = hbfsim::device::media_descriptor(*range, address, 1, 0);
+            const auto pool = hbfsim::arch::select_pool(*table, range->reserved1);
+            if (media.valid && media.bytes != 0 && pool.valid) {
+                hbfsim::arch::DeviceArchOps ops{};
+                const auto claim = settle::cache_claim(ops, *table, pool.index,
+                                                       media.logical_address / media.bytes, media.bytes,
+                                                       gpu_time_ns(), miss_entry, false, lookup != 0);
+                result.entry = claim.entry;
+                result.kind = static_cast<std::uint32_t>(claim.kind);
+                if (lookup == 0) {
+                    auto& counters = table->counters[pool.index];
+                    if (claim.kind == settle::CacheClaimKind::InflightHit) {
+                        ops.add64(&counters.cache_inflight_hits, 1);
+                    } else if (claim.kind == settle::CacheClaimKind::Miss && claim.evicted) {
+                        ops.add64(&counters.cache_evictions, 1);
+                    }
+                }
+            }
+        }
+    }
+    // The call's duration (ns) for the settle step's elapsed-time credit.
+    const auto spent = gpu_time_ns() - call_begin;
+    result.reserved = static_cast<std::uint32_t>(spent > 0xffffffffULL ? 0xffffffffULL : spent);
+    return result;
+}
+
+// Before each exit of a module with the cache claim: the warp's longest
+// per-thread sum of claim time (claim_ns, ns) goes into the launch slot
+// (maximum), for fast_settle::elapsed_without_claims in the settle step.
+// wave: the block's wave (fast_settle::block_wave; kSingleWave for a grid
+// resident at once): a multi-wave grid keeps one maximum per wave.
+// hits: the thread's filled cache hits (claims), added to the pool's
+// cache_hits once per converged group.
+extern "C" __device__ __noinline__ void __hbfsim_settle_cache_exit(std::uint32_t claim_ns,
+                                                                  std::uint64_t area_address,
+                                                                  std::uint32_t wave, std::uint32_t hits)
+{
+    if (area_address == 0) return;
+    const auto mask = __activemask();
+    const auto longest = __reduce_max_sync(mask, claim_ns);
+    const auto group_hits = __reduce_add_sync(mask, hits);
+    const bool leader = static_cast<int>(lane_id()) == __ffs(static_cast<int>(mask)) - 1;
+    if (leader && group_hits != 0) {
+        auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(area_address));
+        const auto cache_word = area->descriptor.cache;
+        const auto table_address = area->descriptor.arch_table;
+        if ((cache_word & settle::kDescriptorCacheOn) != 0 && table_address != 0) {
+            auto* table = reinterpret_cast<hbfsim::arch::ArchPoolTable*>(static_cast<std::uintptr_t>(table_address));
+            const auto pool = settle::descriptor_cache_pool(cache_word);
+            atomicAdd(reinterpret_cast<unsigned long long*>(&table->counters[pool].cache_hits),
+                      static_cast<unsigned long long>(group_hits));
+        }
+    }
+    if (longest != 0 && leader) {
+        auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(area_address));
+        const auto index = grid_epoch() % settle::kLaunchSlots;
+        auto* word = wave == settle::kSingleWave ? &area->slots[index].claim_ns
+                                                 : &area->wave_claim[index][settle::claim_bucket(wave)];
+        atomicMax(reinterpret_cast<unsigned long long*>(word), static_cast<unsigned long long>(longest));
+    }
+}
+
+// FAST settle with a consume variant (TransformRequest::fast_consume): the
+// settle view of __hbfsim_settle_enter plus, for mode 1 (wait) and 2
+// (computed stall), whether this run waits (0 in zero-injected runs), and,
+// for mode 2, the launch's start for the settle step (LaunchSlot::reserved
+// holds ~earliest start; 0 = unset). The page service and pool transfer the
+// claims need are in the descriptor (fast_settle::consume_view).
+struct alignas(8) HbfsimSettleView2 {
+    std::uint64_t begin;
+    std::uint64_t span;
+    std::uint64_t states;
+    std::uint64_t area;
+    std::uint32_t epoch;
+    std::uint32_t shift;
+    std::uint32_t on;
+    std::uint32_t latency_word;  // fast_latency::class_word of this launch
+    std::uint32_t wave;          // this block's wave (fast_settle::block_wave)
+    std::uint32_t reserved;
+};
+static_assert(sizeof(HbfsimSettleView2) == 56);
+
+extern "C" __device__ __noinline__ HbfsimSettleView2 __hbfsim_settle_enter2(std::uint32_t mode,
+                                                                           std::uint32_t registers)
+{
+    const auto mask = __activemask();
+    const auto leader = __ffs(static_cast<int>(mask)) - 1;
+    HbfsimSettleView2 view{};
+    std::uint32_t fault = 0;
+    if (static_cast<int>(lane_id()) == leader) {
+        const auto control_address = module_constant(&__hbfsim_control);
+        const auto generation = module_constant(&__hbfsim_control_generation);
+        if (control_address != 0 && generation != 0) {
+            auto* state = settle_timing_state(control_address, generation);
+            auto* area = state != nullptr ? settle_area_of(state, generation) : nullptr;
+            const auto selector =
+                area != nullptr
+                    ? *reinterpret_cast<const volatile std::uint64_t*>(&area->latency.selector)
+                    : 0;
+            if (area == nullptr || selector == 0 ||
+                (mode == 1 && area->descriptor.has_link != 0) ||
+                ((registers & settle::kCacheEnterFlag) == 0 &&
+                 (area->descriptor.cache & settle::kDescriptorCacheOn) != 0)) {
+                // No usable area, or a linked pool, whose round trip and link
+                // queue the wait variant does not model per page.
+                fault = 1;
+            } else {
+                view.latency_word = hbfsim::fast_latency::class_word(selector);
+                const auto& d = area->descriptor;
+                view.wave = settle_block_wave(d, registers);
+                view.begin = d.hull_begin;
+                view.shift = d.page_shift;
+                view.span = d.hull_pages << d.page_shift;
+                view.states = d.page_states;
+                view.area = reinterpret_cast<std::uintptr_t>(area);
+                view.epoch = settle::epoch_of(grid_epoch());
+                const auto* snapshot = control_snapshot_of(state);
+                const auto opened = open_control_snapshot(snapshot, control_address, generation);
+                auto* header = reinterpret_cast<SharedControlHeader*>(
+                    static_cast<std::uintptr_t>(control_address));
+                const std::uint32_t flags = opened.usable ? opened.header->reserved0
+                                                          : system_acquire(&header->reserved0);
+                view.on = (flags & hbfsim::control_flags::kZeroInjectedWait) != 0 ? 0U : 1U;
+                note_launch_start(&area->slots[grid_epoch() % settle::kLaunchSlots]);
+                if (mode == 1 &&
+                    *reinterpret_cast<const volatile std::uint64_t*>(&area->totals.consume_base_ns) == 0) {
+                    // Origin of the pool queue the wait variant keeps in ps.
+                    atomicCAS(reinterpret_cast<unsigned long long*>(&area->totals.consume_base_ns), 0ULL,
+                              static_cast<unsigned long long>(gpu_time_ns()));
+                }
+            }
+        }
+    }
+    if (__shfl_sync(mask, fault, leader) != 0) {
+        __hbfsim_fault(static_cast<std::uint32_t>(RequestStatus::Unsupported));
+    }
+    view.begin = __shfl_sync(mask, view.begin, leader);
+    view.span = __shfl_sync(mask, view.span, leader);
+    view.states = __shfl_sync(mask, view.states, leader);
+    view.area = __shfl_sync(mask, view.area, leader);
+    view.epoch = __shfl_sync(mask, view.epoch, leader);
+    view.shift = __shfl_sync(mask, view.shift, leader);
+    view.on = __shfl_sync(mask, view.on, leader);
+    view.latency_word = __shfl_sync(mask, view.latency_word, leader);
+    view.wave = __shfl_sync(mask, view.wave, leader);
+    return view;
 }

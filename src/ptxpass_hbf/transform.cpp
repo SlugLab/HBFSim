@@ -1,9 +1,15 @@
 #include "transform.hpp"
 
+#include <hbfsim/fast_settle.hpp>
+#include <cctype>
+
 #include "ptx_memory_op.hpp"
 #include "ptx_source.hpp"
 #include "tma_transform.hpp"
+#include <hbfsim/device_cc.hpp>
+#include <hbfsim/fast_latency.hpp>
 #include <hbfsim/fast_prefilter.hpp>
+#include <hbfsim/fast_settle.hpp>
 #include <hbfsim/timing_future_abi.hpp>
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES)
 #include "future_transform.hpp"
@@ -11,6 +17,7 @@
 #include <openssl/sha.h>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -344,8 +351,67 @@ std::map<std::string, int> native_entry_registers(const std::string& ptx,
     return registers;
 }
 
-std::string settle_prologue()
+// consume_mode: 0 plain settle; 1 consume wait; 2 computed stall. The
+// consume variants take the view and the zero-wait flag from one call to
+// __hbfsim_settle_enter2 (%hbfsim_sl_on: this run waits).
+// registers: the entry's native register count (0 = unknown); the entry
+// call derives the block's wave from it (fast_settle::block_wave).
+std::string settle_prologue(int consume_mode = 0, int registers = 0, bool cache = false)
 {
+    // cache: the module models the HBM cache (fast_settle_cache.hpp); the
+    // enter call traps on a cached area without it.
+    const auto regs = std::to_string((static_cast<std::uint32_t>(registers > 0 ? registers : 0) &
+                                      hbfsim::fast_settle::kRegistersMask) |
+                                     (cache ? hbfsim::fast_settle::kCacheEnterFlag : 0U));
+    // cache: the thread's sum of the warp's claim-call time (ns).
+    const std::string cache_regs = cache ? "    .reg .b32 %hbfsim_sl_cns;\n"
+                                           "    mov.u32 %hbfsim_sl_cns, 0;\n"
+                                           "    .reg .b32 %hbfsim_sl_chits;\n"
+                                           "    mov.u32 %hbfsim_sl_chits, 0;\n"
+                                         : "";
+    if (consume_mode != 0) {
+        return "    // HBFSim FAST settle: page-state view of this launch\n"
+               "    .reg .b64 %hbfsim_sl_begin;\n"
+               "    .reg .b64 %hbfsim_sl_span;\n"
+               "    .reg .b64 %hbfsim_sl_states;\n"
+               "    .reg .b64 %hbfsim_sl_area;\n"
+               "    .reg .b64 %hbfsim_sl_last;\n"
+               "    .reg .b32 %hbfsim_sl_epoch;\n"
+               "    .reg .b32 %hbfsim_sl_shift;\n"
+               "    .reg .b64 %hbfsim_sl_acc;\n"
+               "    .reg .b32 %hbfsim_sl_lword;\n"
+               "    .reg .b32 %hbfsim_sl_pages;\n"
+               "    .reg .b32 %hbfsim_sl_hits;\n"
+               "    .reg .b32 %hbfsim_sl_hitb;\n"
+               "    .reg .b32 %hbfsim_sl_onw;\n"
+               "    .reg .pred %hbfsim_sl_lreg;\n"
+               "    .reg .pred %hbfsim_sl_on;\n"
+               "    .reg .b32 %hbfsim_sl_wave;\n"
+               "    {\n"
+               "    .param .align 8 .b8 %hbfsim_sl_ret[56];\n"
+               "    .param .b32 %hbfsim_sl_mode;\n"
+               "    .param .b32 %hbfsim_sl_regs;\n"
+               "    st.param.b32 [%hbfsim_sl_mode], " + std::to_string(consume_mode) + ";\n"
+               "    st.param.b32 [%hbfsim_sl_regs], " + regs + ";\n"
+               "    call.uni (%hbfsim_sl_ret), __hbfsim_settle_enter2, (%hbfsim_sl_mode, %hbfsim_sl_regs);\n"
+               "    ld.param.b64 %hbfsim_sl_begin, [%hbfsim_sl_ret+0];\n"
+               "    ld.param.b64 %hbfsim_sl_span, [%hbfsim_sl_ret+8];\n"
+               "    ld.param.b64 %hbfsim_sl_states, [%hbfsim_sl_ret+16];\n"
+               "    ld.param.b64 %hbfsim_sl_area, [%hbfsim_sl_ret+24];\n"
+               "    ld.param.b32 %hbfsim_sl_epoch, [%hbfsim_sl_ret+32];\n"
+               "    ld.param.b32 %hbfsim_sl_shift, [%hbfsim_sl_ret+36];\n"
+               "    ld.param.b32 %hbfsim_sl_onw, [%hbfsim_sl_ret+40];\n"
+               "    ld.param.b32 %hbfsim_sl_lword, [%hbfsim_sl_ret+44];\n"
+               "    ld.param.b32 %hbfsim_sl_wave, [%hbfsim_sl_ret+48];\n"
+               "    }\n"
+               "    setp.ne.u32 %hbfsim_sl_on, %hbfsim_sl_onw, 0;\n"
+               "    mov.b64 %hbfsim_sl_last, -1;\n"
+               "    mov.b64 %hbfsim_sl_acc, 0;\n"
+               "    mov.b32 %hbfsim_sl_pages, 0;\n"
+               "    mov.b32 %hbfsim_sl_hits, 0;\n"
+               "    mov.b32 %hbfsim_sl_hitb, 0;\n"
+               "    setp.ne.u32 %hbfsim_sl_lreg, 0, 0;\n" + cache_regs;
+    }
     return "    // HBFSim FAST settle: page-state view of this launch\n"
            "    .reg .b64 %hbfsim_sl_begin;\n"
            "    .reg .b64 %hbfsim_sl_span;\n"
@@ -354,27 +420,409 @@ std::string settle_prologue()
            "    .reg .b64 %hbfsim_sl_last;\n"
            "    .reg .b32 %hbfsim_sl_epoch;\n"
            "    .reg .b32 %hbfsim_sl_shift;\n"
-           "    .reg .b32 %hbfsim_sl_chain;\n"
+           "    .reg .b64 %hbfsim_sl_acc;\n"
+           "    .reg .b32 %hbfsim_sl_lword;\n"
            "    .reg .b32 %hbfsim_sl_pages;\n"
            "    .reg .b32 %hbfsim_sl_hits;\n"
            "    .reg .b32 %hbfsim_sl_hitb;\n"
            "    .reg .pred %hbfsim_sl_lreg;\n"
+           "    .reg .b32 %hbfsim_sl_wave;\n"
            "    {\n"
-           "    .param .align 8 .b8 %hbfsim_sl_ret[40];\n"
-           "    call.uni (%hbfsim_sl_ret), __hbfsim_settle_enter, ();\n"
+           "    .param .align 8 .b8 %hbfsim_sl_ret[48];\n"
+           "    .param .b32 %hbfsim_sl_regs;\n"
+           "    st.param.b32 [%hbfsim_sl_regs], " + regs + ";\n"
+           "    call.uni (%hbfsim_sl_ret), __hbfsim_settle_enter, (%hbfsim_sl_regs);\n"
            "    ld.param.b64 %hbfsim_sl_begin, [%hbfsim_sl_ret+0];\n"
            "    ld.param.b64 %hbfsim_sl_span, [%hbfsim_sl_ret+8];\n"
            "    ld.param.b64 %hbfsim_sl_states, [%hbfsim_sl_ret+16];\n"
            "    ld.param.b64 %hbfsim_sl_area, [%hbfsim_sl_ret+24];\n"
            "    ld.param.b32 %hbfsim_sl_epoch, [%hbfsim_sl_ret+32];\n"
            "    ld.param.b32 %hbfsim_sl_shift, [%hbfsim_sl_ret+36];\n"
+           "    ld.param.b32 %hbfsim_sl_lword, [%hbfsim_sl_ret+40];\n"
+           "    ld.param.b32 %hbfsim_sl_wave, [%hbfsim_sl_ret+44];\n"
            "    }\n"
            "    mov.b64 %hbfsim_sl_last, -1;\n"
-           "    mov.b32 %hbfsim_sl_chain, 0;\n"
+           "    mov.b64 %hbfsim_sl_acc, 0;\n"
            "    mov.b32 %hbfsim_sl_pages, 0;\n"
            "    mov.b32 %hbfsim_sl_hits, 0;\n"
            "    mov.b32 %hbfsim_sl_hitb, 0;\n"
-           "    setp.ne.u32 %hbfsim_sl_lreg, 0, 0;\n";
+           "    setp.ne.u32 %hbfsim_sl_lreg, 0, 0;\n" + cache_regs;
+}
+
+// FAST settle with the consume-point wait (TransformRequest::fast_consume).
+// The first touch of a page is claimed as in settle_log; the claiming thread
+// then computes the page's modeled ready time, max(now + page service, end of
+// its transfer on the pool's queue), and folds it into the need of the work
+// that will consume it: the current (not yet committed) cp.async group, or
+// the pending ordinary loads. cp.async.commit_group shifts the per-group
+// needs; cp.async.wait_group N waits on %globaltimer until the largest need
+// of the groups it completes (all but the N newest); an ordinary load waits
+// before the first later instruction that names one of its destination
+// registers, or before the next label, branch, barrier, call or return.
+// Needs are 32-bit nanoseconds since the thread's start (%hbfsim_cw_t0).
+// Nothing waits at the copy or load itself. Zero-injected runs do the same
+// bookkeeping and skip the wait (%hbfsim_cw_on false, from
+// __hbfsim_settle_enter2). The pool queue word is
+// reserved once per warp and copy instruction by the lowest claiming lane.
+//
+// Computed-stall variant (fast_consume_slack): the same claims and wait
+// points, but nothing waits. Each thread keeps a stall register: a page
+// claimed at real time t is ready at t + stall + service (the time it would
+// have been claimed had the thread waited before), and a wait point reached
+// at real time t that would have waited w = need - (t - t0 + stall) > 0 adds
+// w to the stall. The exit hands the thread's stall to the settle step,
+// which applies max(longest stall x waves, transfer not hidden by the
+// kernel's own run time) after the kernel (fast_settle::slack_delay_ns).
+
+// 1 + the largest N of any cp.async.wait_group in the module (1 when none).
+std::uint32_t consume_depth(const std::string& ptx)
+{
+    static const std::regex wait(R"(cp\.async\.wait_group\s+(\d+))");
+    std::uint32_t depth = 1;
+    for (auto it = std::sregex_iterator(ptx.begin(), ptx.end(), wait);
+         it != std::sregex_iterator(); ++it) {
+        depth = std::max<std::uint32_t>(depth, std::stoul((*it)[1].str()) + 1);
+    }
+    return depth;
+}
+
+std::string consume_queue(std::uint32_t i)
+{
+    return "%hbfsim_cw_q" + std::to_string(i);
+}
+
+std::string consume_prologue(std::uint32_t depth, bool slack)
+{
+    std::ostringstream out;
+    out << "    // HBFSim FAST consume: per-group needs (" << (slack ? "computed stall" : "wait")
+        << ")\n"
+        << "    .reg .b64 %hbfsim_cw_t0, %hbfsim_cw_n, %hbfsim_cw_t, %hbfsim_cw_x, %hbfsim_cw_y, %hbfsim_cw_base;\n"
+        // Wait targets and the stall are 64-bit ns after %hbfsim_cw_t0: a
+        // modeled wait longer than 2^32 ns (about 4.295 s) stays exact.
+        << "    .reg .b64 %hbfsim_cw_cur, %hbfsim_cw_ld, %hbfsim_cw_r;\n"
+        << "    .reg .b32 %hbfsim_cw_s, "
+           "%hbfsim_cw_m, %hbfsim_cw_b, %hbfsim_cw_c, %hbfsim_cw_k, %hbfsim_cw_lo, %hbfsim_cw_hi;\n"
+        << "    .reg .b64 %hbfsim_cw_q<" << depth << ">;\n"
+        << "    .reg .pred %hbfsim_cw_on, %hbfsim_cw_p, %hbfsim_cw_lead;\n"
+        // ordinary loads (settle_log_load): issue time, the instruction's
+        // need, and the data dependency of the computed stall's clock
+        << "    .reg .b64 %hbfsim_cw_tc, %hbfsim_cw_ln, %hbfsim_cw_dv;\n"
+        << "    .reg .b32 %hbfsim_cw_d32, %hbfsim_cw_dx;\n"
+        << "    .reg .b16 %hbfsim_cw_d16;\n"
+        << "    .reg .pred %hbfsim_cw_dq;\n";
+    if (slack) out << "    .reg .b64 %hbfsim_cw_stall;\n";
+    if (!slack) {
+        // The wait variant's per-page pool transfer (ps, high half of the
+        // descriptor's view word) and queue origin (set by the first wait
+        // launch in __hbfsim_settle_enter2, before it returns): constant
+        // during a launch, loaded once (unbound module: no area, both 0).
+        using hbfsim::fast_settle::kConsumeBaseOffset;
+        using hbfsim::fast_settle::kConsumeViewOffset;
+        out << "    .reg .b64 %hbfsim_cw_vw, %hbfsim_cw_vb;\n"
+            << "    mov.b64 %hbfsim_cw_vw, 0;\n"
+            << "    mov.b64 %hbfsim_cw_vb, 0;\n"
+            << "    {\n"
+            << "    .reg .pred %hbfsim_cw_va;\n"
+            << "    setp.ne.u64 %hbfsim_cw_va, %hbfsim_sl_area, 0;\n"
+            << "    @%hbfsim_cw_va ld.global.u64 %hbfsim_cw_vw, [%hbfsim_sl_area+" << kConsumeViewOffset << "];\n"
+            << "    @%hbfsim_cw_va ld.relaxed.gpu.global.u64 %hbfsim_cw_vb, [%hbfsim_sl_area+"
+            << kConsumeBaseOffset << "];\n"
+            << "    }\n"
+            << "    shr.u64 %hbfsim_cw_vw, %hbfsim_cw_vw, 32;\n";
+    }
+    out << "    mov.pred %hbfsim_cw_on, %hbfsim_sl_on;\n"
+        << "    mov.u64 %hbfsim_cw_t0, %globaltimer;\n"
+        << "    mov.b64 %hbfsim_cw_cur, 0;\n"
+        << "    mov.b64 %hbfsim_cw_ld, 0;\n";
+    if (slack) out << "    mov.b64 %hbfsim_cw_stall, 0;\n";
+    for (std::uint32_t i = 0; i < depth; ++i) {
+        out << "    mov.b64 " << consume_queue(i) << ", 0;\n";
+    }
+    return out.str();
+}
+
+// After a claim (predicate 'claimed' true in the lane that claimed the
+// page): fold the page's ready time into 'target'. Every lane that executed
+// the claim's exchange runs this (the ballot needs them). 'entry' holds the
+// lane's latency-table entry (fast_latency.hpp: 1 << 40 | the page's scaled
+// service ns), so each page is ready after its own service, not the pool's.
+// Wait variant: the pool queue is kept in picoseconds after the queue base
+// (Totals::consume_base_ns), so per-page transfers below 1 ns are not
+// rounded up; the lowest claiming lane reserves count x transfer for the
+// warp, each claiming lane's slot ends (rank + 1) transfers later.
+std::string consume_fold(const std::string& claimed, const std::string& target,
+                         const std::string& entry, const std::string& n, bool slack,
+                         const std::string& time = {})
+{
+    using hbfsim::fast_settle::kConsumeBaseOffset;
+    using hbfsim::fast_settle::kConsumeTailOffset;
+    using hbfsim::fast_settle::kConsumeViewOffset;
+    std::ostringstream out;
+    if (slack && !time.empty()) {
+        // Computed stall of an ordinary-load claim (settle_log_load): every
+        // lane here claimed; ready at issue time + stall + the page's service.
+        out << "    add.u64 %hbfsim_cw_t, " << time << ", %hbfsim_cw_stall;\n"
+            << "    and.b64 %hbfsim_cw_x, " << entry << ", 1099511627775;\n"
+            << "    add.u64 %hbfsim_cw_t, %hbfsim_cw_t, %hbfsim_cw_x;\n"
+            << "    sub.u64 %hbfsim_cw_n, %hbfsim_cw_t, %hbfsim_cw_t0;\n"
+            << "    @" << claimed << " max.u64 " << target << ", " << target << ", %hbfsim_cw_n;\n";
+        return out.str();
+    }
+    out << "    activemask.b32 %hbfsim_cw_m;\n"
+        << "    vote.sync.ballot.b32 %hbfsim_cw_b, " << claimed << ", %hbfsim_cw_m;\n"
+        << "    setp.eq.b32 %hbfsim_cw_p, %hbfsim_cw_b, 0;\n"
+        << "    @%hbfsim_cw_p bra $L__hbfsim_cw_nc_" << n << ";\n"
+        // claim time: the issue time of an ordinary load (settle_log_load),
+        // else now (the copy is issued right after its log)
+        << "    mov.u64 %hbfsim_cw_t, " << (time.empty() ? std::string{"%globaltimer"} : time) << ";\n"
+        << "    mov.u64 %hbfsim_cw_n, 0;\n";
+    if (slack) {
+        out << "    add.u64 %hbfsim_cw_t, %hbfsim_cw_t, %hbfsim_cw_stall;\n";
+    } else {
+        // per-page pool transfer in ps and the queue origin, loaded once by
+        // the consume prologue (%hbfsim_cw_vw, %hbfsim_cw_vb)
+        out << "    mov.b64 %hbfsim_cw_y, %hbfsim_cw_vw;\n"
+            << "    setp.eq.u64 %hbfsim_cw_p, %hbfsim_cw_y, 0;\n"
+            << "    @%hbfsim_cw_p bra $L__hbfsim_cw_lat_" << n << ";\n"
+            << "    mov.b64 %hbfsim_cw_base, %hbfsim_cw_vb;\n"
+            // Lowest claiming lane reserves count x transfer for the warp.
+            << "    neg.s32 %hbfsim_cw_k, %hbfsim_cw_b;\n"
+            << "    and.b32 %hbfsim_cw_k, %hbfsim_cw_k, %hbfsim_cw_b;\n"
+            << "    bfind.u32 %hbfsim_cw_k, %hbfsim_cw_k;\n"
+            << "    mov.u32 %hbfsim_cw_c, %laneid;\n"
+            << "    setp.eq.u32 %hbfsim_cw_lead, %hbfsim_cw_c, %hbfsim_cw_k;\n"
+            << "    sub.u64 %hbfsim_cw_x, %hbfsim_cw_t, %hbfsim_cw_base;\n"
+            << "    mul.lo.u64 %hbfsim_cw_x, %hbfsim_cw_x, 1000;\n"
+            << "    popc.b32 %hbfsim_cw_c, %hbfsim_cw_b;\n"
+            << "    cvt.u64.u32 %hbfsim_cw_n, %hbfsim_cw_c;\n"
+            << "    mul.lo.u64 %hbfsim_cw_n, %hbfsim_cw_n, %hbfsim_cw_y;\n"
+            << "    @%hbfsim_cw_lead red.relaxed.gpu.global.max.u64 [%hbfsim_sl_area+"
+            << kConsumeTailOffset << "], %hbfsim_cw_x;\n"
+            << "    @%hbfsim_cw_lead atom.relaxed.gpu.global.add.u64 %hbfsim_cw_n, [%hbfsim_sl_area+"
+            << kConsumeTailOffset << "], %hbfsim_cw_n;\n"
+            << "    mov.b64 {%hbfsim_cw_lo, %hbfsim_cw_hi}, %hbfsim_cw_n;\n"
+            << "    shfl.sync.idx.b32 %hbfsim_cw_lo, %hbfsim_cw_lo, %hbfsim_cw_k, 31, %hbfsim_cw_m;\n"
+            << "    shfl.sync.idx.b32 %hbfsim_cw_hi, %hbfsim_cw_hi, %hbfsim_cw_k, 31, %hbfsim_cw_m;\n"
+            << "    mov.b64 %hbfsim_cw_n, {%hbfsim_cw_lo, %hbfsim_cw_hi};\n"
+            // This lane's slot: (rank among the claiming lanes + 1) transfers.
+            << "    mov.u32 %hbfsim_cw_c, %lanemask_lt;\n"
+            << "    and.b32 %hbfsim_cw_c, %hbfsim_cw_c, %hbfsim_cw_b;\n"
+            << "    popc.b32 %hbfsim_cw_c, %hbfsim_cw_c;\n"
+            << "    add.u32 %hbfsim_cw_c, %hbfsim_cw_c, 1;\n"
+            << "    cvt.u64.u32 %hbfsim_cw_x, %hbfsim_cw_c;\n"
+            << "    mad.lo.u64 %hbfsim_cw_n, %hbfsim_cw_x, %hbfsim_cw_y, %hbfsim_cw_n;\n"
+            // back to %globaltimer ns, rounded up
+            << "    add.u64 %hbfsim_cw_n, %hbfsim_cw_n, 999;\n"
+            << "    div.u64 %hbfsim_cw_n, %hbfsim_cw_n, 1000;\n"
+            << "    add.u64 %hbfsim_cw_n, %hbfsim_cw_n, %hbfsim_cw_base;\n"
+            << "$L__hbfsim_cw_lat_" << n << ":\n";
+    }
+    out << "    and.b64 %hbfsim_cw_x, " << entry << ", 1099511627775;\n"
+        << "    add.u64 %hbfsim_cw_t, %hbfsim_cw_t, %hbfsim_cw_x;\n"
+        << "    max.u64 %hbfsim_cw_n, %hbfsim_cw_n, %hbfsim_cw_t;\n"
+        << "    sub.u64 %hbfsim_cw_n, %hbfsim_cw_n, %hbfsim_cw_t0;\n"
+        << "    @" << claimed << " max.u64 " << target << ", " << target << ", %hbfsim_cw_n;\n"
+        << "$L__hbfsim_cw_nc_" << n << ":\n";
+    return out.str();
+}
+
+// Wait (or, slack, account the wait) until %hbfsim_cw_t0 + %hbfsim_cw_r
+// (0 = nothing to wait for).
+// used: registers (name, bits) the next instruction reads, of loads still
+// pending: the computed stall reads the clock only after their values are
+// available (a branch on them; it is never taken while %globaltimer exceeds
+// 2^32 ns, since the low 32 bits of the data are compared with the start
+// time), so the time the load took is part of the elapsed time.
+std::string consume_wait_on(const std::string& n, bool slack,
+                            const std::vector<std::pair<std::string, int>>& used = {})
+{
+    std::ostringstream out;
+    out << "    setp.eq.u64 %hbfsim_cw_p, %hbfsim_cw_r, 0;\n"
+        << "    @%hbfsim_cw_p bra $L__hbfsim_cw_done_" << n << ";\n";
+    if (slack) {
+        if (!used.empty()) {
+            out << "    mov.b32 %hbfsim_cw_dx, 0;\n";
+            for (const auto& [reg, bits] : used) {
+                if (bits == 16) {
+                    out << "    mov.b16 %hbfsim_cw_d16, " << reg << ";\n"
+                        << "    cvt.u32.u16 %hbfsim_cw_d32, %hbfsim_cw_d16;\n";
+                } else if (bits == 64) {
+                    out << "    mov.b64 %hbfsim_cw_dv, " << reg << ";\n"
+                        << "    cvt.u32.u64 %hbfsim_cw_d32, %hbfsim_cw_dv;\n";
+                } else {
+                    out << "    mov.b32 %hbfsim_cw_d32, " << reg << ";\n";
+                }
+                out << "    xor.b32 %hbfsim_cw_dx, %hbfsim_cw_dx, %hbfsim_cw_d32;\n";
+            }
+            out << "    cvt.u64.u32 %hbfsim_cw_dv, %hbfsim_cw_dx;\n"
+                << "    setp.eq.u64 %hbfsim_cw_dq, %hbfsim_cw_dv, %hbfsim_cw_t0;\n"
+                << "    @%hbfsim_cw_dq bra $L__hbfsim_cw_done_" << n << ";\n";
+        }
+        out << "    mov.u64 %hbfsim_cw_t, %globaltimer;\n"
+            << "    sub.u64 %hbfsim_cw_t, %hbfsim_cw_t, %hbfsim_cw_t0;\n"
+            << "    add.u64 %hbfsim_cw_t, %hbfsim_cw_t, %hbfsim_cw_stall;\n"
+            << "    mov.b64 %hbfsim_cw_n, %hbfsim_cw_r;\n"
+            << "    setp.le.u64 %hbfsim_cw_p, %hbfsim_cw_n, %hbfsim_cw_t;\n"
+            << "    @%hbfsim_cw_p bra $L__hbfsim_cw_done_" << n << ";\n"
+            << "    sub.u64 %hbfsim_cw_n, %hbfsim_cw_n, %hbfsim_cw_t;\n"
+            << "    add.u64 %hbfsim_cw_stall, %hbfsim_cw_stall, %hbfsim_cw_n;\n"
+            << "$L__hbfsim_cw_done_" << n << ":\n";
+        return out.str();
+    }
+    out << "    @!%hbfsim_cw_on bra $L__hbfsim_cw_done_" << n << ";\n"
+        << "    add.u64 %hbfsim_cw_n, %hbfsim_cw_r, %hbfsim_cw_t0;\n"
+        << "$L__hbfsim_cw_spin_" << n << ":\n"
+        << "    mov.u64 %hbfsim_cw_t, %globaltimer;\n"
+        << "    setp.ge.u64 %hbfsim_cw_p, %hbfsim_cw_t, %hbfsim_cw_n;\n"
+        << "    @%hbfsim_cw_p bra $L__hbfsim_cw_done_" << n << ";\n"
+        << "    sub.u64 %hbfsim_cw_x, %hbfsim_cw_n, %hbfsim_cw_t;\n"
+        << "    shr.u64 %hbfsim_cw_x, %hbfsim_cw_x, 1;\n"
+        << "    min.u64 %hbfsim_cw_x, %hbfsim_cw_x, 20000;\n"
+        << "    cvt.u32.u64 %hbfsim_cw_s, %hbfsim_cw_x;\n"
+        << "    setp.lt.u32 %hbfsim_cw_p, %hbfsim_cw_s, 64;\n"
+        << "    @%hbfsim_cw_p bra $L__hbfsim_cw_spin_" << n << ";\n"
+        << "    nanosleep.u32 %hbfsim_cw_s;\n"
+        << "    bra $L__hbfsim_cw_spin_" << n << ";\n"
+        << "$L__hbfsim_cw_done_" << n << ":\n";
+    return out.str();
+}
+
+std::string consume_commit(std::uint32_t depth, const std::string& n)
+{
+    std::ostringstream out;
+    out << "    // HBFSim FAST consume commit " << n << "\n";
+    if (depth == 1) {
+        out << "    max.u64 %hbfsim_cw_q0, %hbfsim_cw_q0, %hbfsim_cw_cur;\n";
+    } else {
+        // The oldest slot holds every group at least depth-1 commits old
+        // (any wait_group N <= depth-1 completes all of them together).
+        out << "    max.u64 " << consume_queue(depth - 1) << ", " << consume_queue(depth - 1)
+            << ", " << consume_queue(depth - 2) << ";\n";
+        for (std::uint32_t i = depth - 2; i > 0; --i) {
+            out << "    mov.b64 " << consume_queue(i) << ", " << consume_queue(i - 1) << ";\n";
+        }
+        out << "    mov.b64 %hbfsim_cw_q0, %hbfsim_cw_cur;\n";
+    }
+    out << "    mov.b64 %hbfsim_cw_cur, 0;\n";
+    return out.str();
+}
+
+// Before cp.async.wait_group N (all = wait_all: every group and the open one).
+std::string consume_wait_group(std::uint32_t depth, std::uint32_t wait_n, bool all,
+                               const std::string& n, bool slack)
+{
+    std::ostringstream out;
+    out << "    // HBFSim FAST consume wait " << n << "\n";
+    const std::uint32_t first = all ? 0 : wait_n;
+    out << "    mov.b64 %hbfsim_cw_r, " << (all ? "%hbfsim_cw_cur" : consume_queue(first)) << ";\n";
+    for (std::uint32_t i = all ? 0 : first + 1; i < depth; ++i) {
+        out << "    max.u64 %hbfsim_cw_r, %hbfsim_cw_r, " << consume_queue(i) << ";\n";
+    }
+    for (std::uint32_t i = first; i < depth; ++i) {
+        out << "    mov.b64 " << consume_queue(i) << ", 0;\n";
+    }
+    if (all) out << "    mov.b64 %hbfsim_cw_cur, 0;\n";
+    out << consume_wait_on(n, slack);
+    return out.str();
+}
+
+std::string consume_wait_loads(const std::string& n, bool slack,
+                               const std::vector<std::pair<std::string, int>>& used = {})
+{
+    return "    // HBFSim FAST consume wait " + n + "\n" +
+           "    mov.b64 %hbfsim_cw_r, %hbfsim_cw_ld;\n"
+           "    mov.b64 %hbfsim_cw_ld, 0;\n" +
+           consume_wait_on(n, slack, used);
+}
+
+// Bits of a register from the function's .reg declarations ("%r<40>" names
+// %r0..%r39; "%x" one register); 0 when unknown or not 16/32/64 bits.
+int register_bits(const std::map<std::string, int>& widths, const std::string& reg)
+{
+    if (const auto it = widths.find(reg); it != widths.end()) return it->second;
+    auto prefix = reg;
+    while (!prefix.empty() && std::isdigit(static_cast<unsigned char>(prefix.back()))) prefix.pop_back();
+    if (prefix.size() != reg.size()) {
+        if (const auto it = widths.find(prefix + "<>"); it != widths.end()) return it->second;
+    }
+    return 0;
+}
+
+void note_register_widths(const std::string& line, std::map<std::string, int>& widths)
+{
+    static const std::regex declaration(R"(^\s*\.reg\s+\.([a-z0-9]+)\s+([^;]+);)");
+    static const std::regex name(R"((%[A-Za-z_$][A-Za-z0-9_$]*)\s*(<\s*\d+\s*>)?)");
+    std::smatch match;
+    if (!std::regex_search(line, match, declaration)) return;
+    const auto type = match[1].str();
+    int bits = 0;
+    if (type == "b16" || type == "u16" || type == "s16" || type == "f16" || type == "bf16") bits = 16;
+    else if (type == "b32" || type == "u32" || type == "s32" || type == "f32" || type == "f16x2" ||
+             type == "bf16x2") bits = 32;
+    else if (type == "b64" || type == "u64" || type == "s64" || type == "f64") bits = 64;
+    if (bits == 0) return;
+    const auto names = match[2].str();
+    for (auto it = std::sregex_iterator(names.begin(), names.end(), name); it != std::sregex_iterator(); ++it) {
+        widths[(*it)[1].str() + ((*it)[2].matched ? "<>" : "")] = bits;
+    }
+}
+
+bool names_register(const std::string& line, const std::string& reg);
+
+// Pending load registers the line reads (or writes): the computed stall's
+// data dependency at this consume point.
+std::vector<std::pair<std::string, int>> used_pending(const std::string& line,
+                                                      const std::set<std::string>& pending,
+                                                      const std::map<std::string, int>& widths)
+{
+    std::vector<std::pair<std::string, int>> used;
+    for (const auto& reg : pending) {
+        if (!names_register(line, reg)) continue;
+        const int bits = register_bits(widths, reg);
+        if (bits == 0) return {};
+        used.emplace_back(reg, bits);
+    }
+    return used;
+}
+
+// Destination registers of an ordinary load line.
+std::vector<std::string> load_destinations(const std::string& line)
+{
+    static const std::regex destination(R"(\bld\.[^\s]+\s+(\{[^}]*\}|%[A-Za-z0-9_$]+)\s*,)");
+    static const std::regex reg(R"(%[A-Za-z0-9_$]+)");
+    std::vector<std::string> regs;
+    std::smatch match;
+    if (std::regex_search(line, match, destination)) {
+        const auto text = match[1].str();
+        for (auto it = std::sregex_iterator(text.begin(), text.end(), reg);
+             it != std::sregex_iterator(); ++it) {
+            regs.push_back(it->str());
+        }
+    }
+    return regs;
+}
+
+bool names_register(const std::string& line, const std::string& reg)
+{
+    for (auto at = line.find(reg); at != std::string::npos; at = line.find(reg, at + 1)) {
+        const auto after = at + reg.size();
+        if (after >= line.size()) return true;
+        const char c = line[after];
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$')) return true;
+    }
+    return false;
+}
+
+// Whether pending ordinary loads must be waited for before this line.
+bool consume_flushes(const std::string& line, const std::set<std::string>& pending)
+{
+    static const std::regex boundary(
+        R"(^\s*[$A-Za-z_][A-Za-z0-9_$]*:|(^|[\s;}])(@!?%[A-Za-z0-9_$]+\s+)?(bra|ret|exit|call|bar|barrier|membar|fence|cp\.async\.wait_group|cp\.async\.wait_all)\b)");
+    if (std::regex_search(line, boundary)) return true;
+    for (const auto& reg : pending) {
+        if (names_register(line, reg)) return true;
+    }
+    return false;
 }
 
 // Before a load: if the address lies in the page-state hull and its page
@@ -382,23 +830,106 @@ std::string settle_prologue()
 // that is neither this launch's epoch nor "outside every range" is a first
 // touch in this launch: count it in the thread's chain, claim the page with
 // an exchange, and count the page once (the thread whose exchange saw an
-// older value). No call and no wait. Every load whose page is registered
+// older value). The page's latency comes from the launch's latency table
+// (include/hbfsim/fast_latency.hpp): class = (hull page >> shift) & (classes
+// - 1) from the class word the enter call returned; the entry (1 << 40 |
+// scaled service ns) is added to the thread's accumulator, which so holds
+// its chain and the sum of its first-touch latencies. No call and no wait. Every load whose page is registered
 // (the last page's state is remembered in %hbfsim_sl_lreg) also counts one
 // in-range access and its bytes, for the request accounting the exit adds.
-std::string settle_log(const PtxMemoryOp& op, std::uint64_t id)
+std::string settle_log(const PtxMemoryOp& op, std::uint64_t id,
+                       const std::string& consume_target = {}, bool consume_slack = false,
+                       bool l2_track = false, bool refetch = false, bool request_bytes = false,
+                       bool cache = false)
 {
     const auto n = std::to_string(id);
+    // HBM cache (TransformRequest::fast_cache): after the exchange the
+    // claiming thread calls __hbfsim_settle_cache (address, area, the
+    // page's latency-table entry) and takes the entry it returns; m: the
+    // call made a pool request (counts as a page), f: the entry carries a
+    // latency (miss or in-flight hit; the consume variants fold it).
+    const auto m = "%hbfsim_slm_" + n;
+    const auto f = "%hbfsim_slf_" + n;
+    const auto ce = "%hbfsim_ske_" + n;
+    const auto ck = "%hbfsim_skk_" + n;
+    const auto charged = cache ? m : "%hbfsim_slp_" + n;
+    const auto folded = cache ? f : "%hbfsim_slp_" + n;
+    std::string cache_call;
+    if (cache) {
+        // Every thread of the claim block calls: the thread whose exchange
+        // claimed the page makes the cache access; the others (lanes of its
+        // warp on the same page, or threads whose page another warp claimed
+        // a moment earlier) only look it up. No warp collective here: a
+        // membermask taken before the call need not be the set of lanes that
+        // reach a collective after it, and the warp deadlocks.
+        const auto d = "%hbfsim_skd_" + n;   // lookup flag, then the call's ns
+        cache_call = "    .reg .b64 " + ce + ";\n"
+                     "    .reg .b32 " + ck + ", " + d + ";\n"
+                     "    .reg .pred " + m + ", " + f + ";\n"
+                     "    selp.u32 " + d + ", 0, 1, %hbfsim_slp_" + n + ";\n"
+                     "    {\n"
+                     "    .param .b64 %hbfsim_skp0;\n"
+                     "    .param .b64 %hbfsim_skp1;\n"
+                     "    .param .b64 %hbfsim_skp2;\n"
+                     "    .param .b32 %hbfsim_skp3;\n"
+                     "    .param .align 8 .b8 %hbfsim_skr[16];\n"
+                     "    st.param.b64 [%hbfsim_skp0], %hbfsim_sla_" + n + ";\n"
+                     "    st.param.b64 [%hbfsim_skp1], %hbfsim_sl_area;\n"
+                     "    st.param.b64 [%hbfsim_skp2], %hbfsim_sle_" + n + ";\n"
+                     "    st.param.b32 [%hbfsim_skp3], " + d + ";\n"
+                     "    call (%hbfsim_skr), __hbfsim_settle_cache, (%hbfsim_skp0, %hbfsim_skp1, %hbfsim_skp2, %hbfsim_skp3);\n"
+                     "    ld.param.b64 " + ce + ", [%hbfsim_skr+0];\n"
+                     "    ld.param.b32 " + ck + ", [%hbfsim_skr+8];\n"
+                     "    ld.param.b32 " + d + ", [%hbfsim_skr+12];\n"
+                     "    }\n"
+                     // the thread's time in claim calls (settle step's credit)
+                     "    add.u32 %hbfsim_sl_cns, %hbfsim_sl_cns, " + d + ";\n"
+                     // kind: 0 miss, 1 hit, 2 in-flight hit, 3 uncached, 4 failed;
+                     // m: the claim made a pool request; f: the claim has a
+                     // latency to fold (both only for the claiming thread).
+                     "    setp.ne.u32 " + m + ", " + ck + ", 1;\n"
+                     "    setp.ne.u32 " + f + ", " + ck + ", 2;\n"
+                     "    and.pred " + m + ", " + m + ", " + f + ";\n"
+                     "    and.pred " + m + ", " + m + ", %hbfsim_slp_" + n + ";\n"
+                     "    setp.ne.u32 " + f + ", " + ck + ", 1;\n"
+                     // the claimer's filled hit: counted per thread, added at the exit
+                     "    setp.eq.u32 " + m + ", " + ck + ", 1;\n"
+                     "    and.pred " + m + ", " + m + ", %hbfsim_slp_" + n + ";\n"
+                     "    @" + m + " add.u32 %hbfsim_sl_chits, %hbfsim_sl_chits, 1;\n"
+                     // m and f again for the page count and the fold
+                     "    setp.ne.u32 " + m + ", " + ck + ", 1;\n"
+                     "    setp.ne.u32 " + f + ", " + ck + ", 2;\n"
+                     "    and.pred " + m + ", " + m + ", " + f + ";\n"
+                     "    and.pred " + m + ", " + m + ", %hbfsim_slp_" + n + ";\n"
+                     "    setp.ne.u32 " + f + ", " + ck + ", 1;\n"
+                     "    and.pred " + f + ", " + f + ", %hbfsim_slp_" + n + ";\n"
+                     "    add.u64 %hbfsim_sl_acc, %hbfsim_sl_acc, " + ce + ";\n";
+    }
+    const auto rq = "%hbfsim_slq_" + n;   // request bytes (request_bytes)
+    const auto rqw = "%hbfsim_slw_" + n;
     const auto a = "%hbfsim_sla_" + n;
     const auto o = "%hbfsim_slo_" + n;
     const auto v = "%hbfsim_slv_" + n;
     const auto p = "%hbfsim_slp_" + n;
     const auto skip = "$L__hbfsim_sl_skip_" + n;
     const auto hit = "$L__hbfsim_sl_hit_" + n;
+    const auto c = "%hbfsim_slc_" + n;
+    const auto s = "%hbfsim_sls_" + n;
+    const auto rfa = "%hbfsim_rfa_" + n;
+    const std::string rfchk = "$L__hbfsim_rf_chk_" + n, rfend = "$L__hbfsim_rf_end_" + n;
+    const auto e = "%hbfsim_sle_" + n;
+    constexpr auto entries_offset =
+        offsetof(hbfsim::fast_settle::Area, latency) + hbfsim::fast_latency::kEntriesOffset;
     std::ostringstream out;
     out << "    // HBFSim FAST settle log " << n << "\n";
+    if (l2_track) {
+        // %hbfsim_l2in: this load reads a registered page (l2_priority).
+        out << "    setp.ne.u32 %hbfsim_l2in, 0, 0;\n";
+    }
     if (!op.predicate.empty()) {
         out << "    " << negated_predicate(op.predicate) << " bra " << skip << ";\n";
     }
+    if (refetch) out << "    .reg .b64 " << rfa << ";\n";
     out << "    .reg .b64 " << a << ";\n"
         << "    .reg .b64 " << o << ";\n"
         << "    .reg .b32 " << v << ";\n"
@@ -417,6 +948,18 @@ std::string settle_log(const PtxMemoryOp& op, std::uint64_t id)
         << "    setp.ge.u64 " << p << ", " << o << ", %hbfsim_sl_span;\n"
         << "    @" << p << " bra " << skip << ";\n"
         << "    shr.u64 " << o << ", " << o << ", %hbfsim_sl_shift;\n"
+        // request_bytes: the bytes this instruction reads from the 128-byte
+        // line of this lane's address (lanes of the warp on the same line
+        // times the access size): one request, up to 128 bytes.
+        << (request_bytes ? "    .reg .b32 " + rq + ";\n"
+                            "    .reg .b64 " + rqw + ";\n"
+                            "    .reg .b64 " + rqw + "g;\n"
+                            "    shr.u64 " + rqw + ", " + a + ", 7;\n"
+                            "    activemask.b32 " + rq + ";\n"
+                            "    match.any.sync.b64 " + rq + ", " + rqw + ", " + rq + ";\n"
+                            "    popc.b32 " + rq + ", " + rq + ";\n"
+                            "    mul.lo.u32 " + rq + ", " + rq + ", " + std::to_string(op.bytes) + ";\n"
+                          : std::string{})
         << "    setp.eq.u64 " << p << ", " << o << ", %hbfsim_sl_last;\n"
         << "    @" << p << " bra " << hit << ";\n"
         << "    mov.b64 %hbfsim_sl_last, " << o << ";\n"
@@ -425,46 +968,432 @@ std::string settle_log(const PtxMemoryOp& op, std::uint64_t id)
         << "    ld.relaxed.gpu.global.b32 " << v << ", [" << o << "];\n"
         << "    setp.ne.u32 %hbfsim_sl_lreg, " << v << ", 4294967295;\n"
         << "    setp.eq.u32 " << p << ", " << v << ", %hbfsim_sl_epoch;\n"
-        << "    @" << p << " bra " << hit << ";\n"
+        << (refetch ? "    @" + p + " bra " + rfchk + ";\n" : "    @" + p + " bra " + hit + ";\n")
         << "    @!%hbfsim_sl_lreg bra " << skip << ";\n"
-        << "    add.u32 %hbfsim_sl_chain, %hbfsim_sl_chain, 1;\n"
+        << "    .reg .b32 " << c << ";\n"
+        << "    .reg .b32 " << s << ";\n"
+        << "    .reg .b64 " << e << ";\n"
+        << "    cvt.u32.u64 " << c << ", %hbfsim_sl_last;\n"
+        << "    bfe.u32 " << s << ", %hbfsim_sl_lword, 8, 8;\n"
+        << "    shr.u32 " << c << ", " << c << ", " << s << ";\n"
+        << "    and.b32 " << s << ", %hbfsim_sl_lword, 255;\n"
+        << "    and.b32 " << c << ", " << c << ", " << s << ";\n"
+        << "    bfe.u32 " << s << ", %hbfsim_sl_lword, 16, 1;\n"
+        << "    shl.b32 " << s << ", " << s << ", 8;\n"
+        << "    add.u32 " << c << ", " << c << ", " << s << ";\n"
+        << "    mul.wide.u32 " << e << ", " << c << ", 8;\n"
+        << "    add.s64 " << e << ", " << e << ", %hbfsim_sl_area;\n"
+        << "    ld.relaxed.gpu.global.b64 " << e << ", [" << e << "+" << entries_offset << "];\n"
+        << (cache ? std::string{} : "    add.u64 %hbfsim_sl_acc, %hbfsim_sl_acc, " + e + ";\n")
         << "    atom.relaxed.gpu.global.exch.b32 " << v << ", [" << o << "], %hbfsim_sl_epoch;\n"
         << "    setp.ne.u32 " << p << ", " << v << ", %hbfsim_sl_epoch;\n"
-        << "    @" << p << " add.u32 %hbfsim_sl_pages, %hbfsim_sl_pages, 1;\n"
+        << cache_call
+        << "    @" << charged << " add.u32 %hbfsim_sl_pages, %hbfsim_sl_pages, 1;\n"
+        // request_bytes: the claim keeps the launch's smallest request size in
+        // its slot (fast_settle::request_bytes_word, a maximum).
+        << (request_bytes
+                ? "    @" + charged + " cvt.u64.u32 " + rqw + ", " + rq + ";\n"
+                  "    @" + charged + " mov.u64 " + rqw + "g, 4294967296;\n"
+                  "    @" + charged + " sub.u64 " + rqw + ", " + rqw + "g, " + rqw + ";\n"
+                  "    @" + charged + " mov.u64 " + rqw + "g, %gridid;\n"
+                  "    @" + charged + " and.b64 " + rqw + "g, " + rqw + "g, " +
+                      std::to_string(hbfsim::fast_settle::kLaunchSlots - 1) + ";\n"
+                  "    @" + charged + " shl.b64 " + rqw + "g, " + rqw + "g, 7;\n"
+                  "    @" + charged + " add.s64 " + rqw + "g, " + rqw + "g, %hbfsim_sl_area;\n"
+                  "    @" + charged + " red.relaxed.gpu.global.max.u64 [" + rqw + "g+" +
+                      std::to_string(offsetof(hbfsim::fast_settle::Area, slots) +
+                                     offsetof(hbfsim::fast_settle::LaunchSlot, request_bytes)) +
+                      "], " + rqw + ";\n"
+                : std::string{})
+        << (refetch ? "    sub.s64 " + rfa + ", " + o + ", %hbfsim_sl_states;\n"
+                      "    add.s64 " + rfa + ", " + rfa + ", %hbfsim_rf_own;\n"
+                      "    @" + p + " st.relaxed.gpu.global.u32 [" + rfa + "], %hbfsim_rf_cta;\n"
+                    : std::string{})
+        << (consume_target.empty() ? std::string{}
+                                   : consume_fold(folded, consume_target, cache ? ce : e, n, consume_slack))
+        << hit << ":\n"
+        << (l2_track ? "    mov.pred %hbfsim_l2in, %hbfsim_sl_lreg;\n" : "")
+        << "    @%hbfsim_sl_lreg add.u32 %hbfsim_sl_hits, %hbfsim_sl_hits, 1;\n"
+        << "    @%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, " << op.bytes << ";\n"
+        << skip << ":\n";
+    if (refetch) {
+        // Page already claimed in this launch: by another block?
+        out << "    bra.uni " << rfend << ";\n"
+            << rfchk << ":\n"
+            << "    .reg .b32 %hbfsim_rfo_" << n << ";\n"
+            << "    .reg .pred %hbfsim_rfq_" << n << ";\n"
+            << "    sub.s64 " << rfa << ", " << o << ", %hbfsim_sl_states;\n"
+            << "    add.s64 " << rfa << ", " << rfa << ", %hbfsim_rf_own;\n"
+            << "    ld.relaxed.gpu.global.u32 %hbfsim_rfo_" << n << ", [" << rfa << "];\n"
+            << "    setp.ne.u32 %hbfsim_rfq_" << n << ", %hbfsim_rfo_" << n << ", %hbfsim_rf_cta;\n"
+            << "    or.pred %hbfsim_rf_multi, %hbfsim_rf_multi, %hbfsim_rfq_" << n << ";\n"
+            << "    bra.uni " << hit << ";\n"
+            << rfend << ":\n";
+    }
+    return out.str();
+}
+
+// Ordinary (non-copy) load without an L2 split: the load is issued first and
+// its page bookkeeping follows, so the bookkeeping's memory round trips
+// overlap the load instead of delaying it (on a dependent chain every load
+// waits for the one before, and a log placed before the load added its round
+// trips to every hop). The claim is one atomic: atom.max of the launch epoch
+// on the page state (0 untouched and older epochs < epoch < kNever, so the
+// maximum claims an unclaimed page, leaves a claimed one and never touches a
+// page outside every range); a state above the epoch (a later concurrent
+// launch, or the epoch wrapped) takes the exchange of settle_log. The
+// latency-table entry is loaded before the claim: a pending atomic holds back
+// the warp's later loads. Consume variants stamp the claim with the time the
+// load was issued (%hbfsim_cw_tc, read before it) and fold its need into the
+// instruction's need %hbfsim_cw_ln; after the lanes reconverge every lane of
+// the warp takes the largest need of the instruction (its lanes complete
+// together on the GPU) into %hbfsim_cw_ld. share: the module targets sm_80 or
+// later (redux.sync); otherwise each lane keeps its own need.
+std::string settle_log_load(const PtxMemoryOp& op, const std::string& line, std::uint64_t id,
+                            bool consume, bool consume_slack, bool share, bool refetch,
+                            bool request_bytes)
+{
+    const auto n = std::to_string(id);
+    const auto rq = "%hbfsim_slq_" + n;
+    const auto rqw = "%hbfsim_slw_" + n;
+    const auto a = "%hbfsim_sla_" + n;
+    const auto o = "%hbfsim_slo_" + n;
+    const auto v = "%hbfsim_slv_" + n;
+    const auto p = "%hbfsim_slp_" + n;
+    const auto skip = "$L__hbfsim_sl_skip_" + n;
+    const auto hit = "$L__hbfsim_sl_hit_" + n;
+    const auto claim = "$L__hbfsim_sl_claim_" + n;
+    const auto c = "%hbfsim_slc_" + n;
+    const auto s = "%hbfsim_sls_" + n;
+    const auto e = "%hbfsim_sle_" + n;
+    const auto rfa = "%hbfsim_rfa_" + n;
+    const std::string rfchk = "$L__hbfsim_rf_chk_" + n, rfend = "$L__hbfsim_rf_end_" + n;
+    const std::string onhit = refetch ? rfchk : hit;
+    constexpr auto entries_offset =
+        offsetof(hbfsim::fast_settle::Area, latency) + hbfsim::fast_latency::kEntriesOffset;
+    std::ostringstream out;
+    out << "    // HBFSim FAST settle log " << n << "\n";
+    if (refetch) out << "    .reg .b64 " << rfa << ";\n";
+    out << "    .reg .b64 " << a << ";\n"
+        << "    .reg .b64 " << o << ";\n"
+        << "    .reg .b32 " << v << ";\n"
+        << "    .reg .pred " << p << ";\n"
+        << "    .reg .b32 " << c << ";\n"
+        << "    .reg .b32 " << s << ";\n"
+        << "    .reg .b64 " << e << ";\n";
+    // The address before the load (the load may overwrite its base register).
+    if (op.offset != 0) {
+        out << "    add.s64 " << a << ", " << op.base_register << ", " << op.offset << ";\n";
+    } else {
+        out << "    mov.b64 " << a << ", " << op.base_register << ";\n";
+    }
+    if (consume) out << "    mov.u64 %hbfsim_cw_tc, %globaltimer;\n";
+    out << line << '\n';
+    if (consume) out << "    mov.b64 %hbfsim_cw_ln, 0;\n";
+    if (!op.predicate.empty()) {
+        out << "    " << negated_predicate(op.predicate) << " bra " << skip << ";\n";
+    }
+    out << "    sub.s64 " << o << ", " << a << ", %hbfsim_sl_begin;\n"
+        << "    setp.ge.u64 " << p << ", " << o << ", %hbfsim_sl_span;\n"
+        << "    @" << p << " bra " << skip << ";\n"
+        << "    shr.u64 " << o << ", " << o << ", %hbfsim_sl_shift;\n"
+        << (request_bytes ? "    .reg .b32 " + rq + ";\n"
+                            "    .reg .b64 " + rqw + ";\n"
+                            "    .reg .b64 " + rqw + "g;\n"
+                            "    shr.u64 " + rqw + ", " + a + ", 7;\n"
+                            "    activemask.b32 " + rq + ";\n"
+                            "    match.any.sync.b64 " + rq + ", " + rqw + ", " + rq + ";\n"
+                            "    popc.b32 " + rq + ", " + rq + ";\n"
+                            "    mul.lo.u32 " + rq + ", " + rq + ", " + std::to_string(op.bytes) + ";\n"
+                          : std::string{})
+        << "    setp.eq.u64 " << p << ", " << o << ", %hbfsim_sl_last;\n"
+        << "    @" << p << " bra " << hit << ";\n"
+        << "    mov.b64 %hbfsim_sl_last, " << o << ";\n"
+        // the page's latency-table entry (fast_latency.hpp), before the claim
+        << "    cvt.u32.u64 " << c << ", %hbfsim_sl_last;\n"
+        << "    bfe.u32 " << s << ", %hbfsim_sl_lword, 8, 8;\n"
+        << "    shr.u32 " << c << ", " << c << ", " << s << ";\n"
+        << "    and.b32 " << s << ", %hbfsim_sl_lword, 255;\n"
+        << "    and.b32 " << c << ", " << c << ", " << s << ";\n"
+        << "    bfe.u32 " << s << ", %hbfsim_sl_lword, 16, 1;\n"
+        << "    shl.b32 " << s << ", " << s << ", 8;\n"
+        << "    add.u32 " << c << ", " << c << ", " << s << ";\n"
+        << "    mul.wide.u32 " << e << ", " << c << ", 8;\n"
+        << "    add.s64 " << e << ", " << e << ", %hbfsim_sl_area;\n"
+        << "    ld.relaxed.gpu.global.b64 " << e << ", [" << e << "+" << entries_offset << "];\n"
+        << "    shl.b64 " << o << ", " << o << ", 2;\n"
+        << "    add.s64 " << o << ", " << o << ", %hbfsim_sl_states;\n"
+        << "    atom.relaxed.gpu.global.max.u32 " << v << ", [" << o << "], %hbfsim_sl_epoch;\n"
+        << "    setp.ne.u32 %hbfsim_sl_lreg, " << v << ", 4294967295;\n"
+        << "    setp.eq.u32 " << p << ", " << v << ", %hbfsim_sl_epoch;\n"
+        << "    @" << p << " bra " << onhit << ";\n"
+        << "    @!%hbfsim_sl_lreg bra " << skip << ";\n"
+        << "    setp.gt.u32 " << p << ", " << v << ", %hbfsim_sl_epoch;\n"
+        << "    @!" << p << " bra " << claim << ";\n"
+        << "    atom.relaxed.gpu.global.exch.b32 " << v << ", [" << o << "], %hbfsim_sl_epoch;\n"
+        << "    setp.eq.u32 " << p << ", " << v << ", %hbfsim_sl_epoch;\n"
+        << "    @" << p << " bra " << onhit << ";\n"
+        << claim << ":\n"
+        << "    setp.ne.u32 " << p << ", " << v << ", %hbfsim_sl_epoch;\n"
+        << "    add.u64 %hbfsim_sl_acc, %hbfsim_sl_acc, " << e << ";\n"
+        << "    add.u32 %hbfsim_sl_pages, %hbfsim_sl_pages, 1;\n"
+        << (request_bytes
+                ? "    cvt.u64.u32 " + rqw + ", " + rq + ";\n"
+                  "    mov.u64 " + rqw + "g, 4294967296;\n"
+                  "    sub.u64 " + rqw + ", " + rqw + "g, " + rqw + ";\n"
+                  "    mov.u64 " + rqw + "g, %gridid;\n"
+                  "    and.b64 " + rqw + "g, " + rqw + "g, " +
+                      std::to_string(hbfsim::fast_settle::kLaunchSlots - 1) + ";\n"
+                  "    shl.b64 " + rqw + "g, " + rqw + "g, 7;\n"
+                  "    add.s64 " + rqw + "g, " + rqw + "g, %hbfsim_sl_area;\n"
+                  "    red.relaxed.gpu.global.max.u64 [" + rqw + "g+" +
+                      std::to_string(offsetof(hbfsim::fast_settle::Area, slots) +
+                                     offsetof(hbfsim::fast_settle::LaunchSlot, request_bytes)) +
+                      "], " + rqw + ";\n"
+                : std::string{})
+        << (refetch ? "    sub.s64 " + rfa + ", " + o + ", %hbfsim_sl_states;\n"
+                      "    add.s64 " + rfa + ", " + rfa + ", %hbfsim_rf_own;\n"
+                      "    st.relaxed.gpu.global.u32 [" + rfa + "], %hbfsim_rf_cta;\n"
+                    : std::string{})
+        << (consume ? consume_fold(p, "%hbfsim_cw_ln", e, n, consume_slack, "%hbfsim_cw_tc") : std::string{})
         << hit << ":\n"
         << "    @%hbfsim_sl_lreg add.u32 %hbfsim_sl_hits, %hbfsim_sl_hits, 1;\n"
         << "    @%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, " << op.bytes << ";\n"
         << skip << ":\n";
+    if (refetch) {
+        out << "    bra.uni " << rfend << ";\n"
+            << rfchk << ":\n"
+            << "    .reg .b32 %hbfsim_rfo_" << n << ";\n"
+            << "    .reg .pred %hbfsim_rfq_" << n << ";\n"
+            << "    sub.s64 " << rfa << ", " << o << ", %hbfsim_sl_states;\n"
+            << "    add.s64 " << rfa << ", " << rfa << ", %hbfsim_rf_own;\n"
+            << "    ld.relaxed.gpu.global.u32 %hbfsim_rfo_" << n << ", [" << rfa << "];\n"
+            << "    setp.ne.u32 %hbfsim_rfq_" << n << ", %hbfsim_rfo_" << n << ", %hbfsim_rf_cta;\n"
+            << "    or.pred %hbfsim_rf_multi, %hbfsim_rf_multi, %hbfsim_rfq_" << n << ";\n"
+            << "    bra.uni " << hit << ";\n"
+            << rfend << ":\n";
+    }
+    if (consume) {
+        if (share) {
+            const auto done = "$L__hbfsim_cw_sh_" + n;
+            out << "    // HBFSim FAST consume: the lanes of the load share its need\n"
+                << "    activemask.b32 %hbfsim_cw_m;\n"
+                << "    setp.ne.u64 %hbfsim_cw_p, %hbfsim_cw_ln, 0;\n"
+                << "    vote.sync.any.pred %hbfsim_cw_p, %hbfsim_cw_p, %hbfsim_cw_m;\n"
+                << "    @!%hbfsim_cw_p bra " << done << ";\n"
+                << "    mov.b64 {%hbfsim_cw_lo, %hbfsim_cw_hi}, %hbfsim_cw_ln;\n"
+                << "    redux.sync.max.u32 %hbfsim_cw_c, %hbfsim_cw_hi, %hbfsim_cw_m;\n"
+                << "    setp.eq.u32 %hbfsim_cw_p, %hbfsim_cw_hi, %hbfsim_cw_c;\n"
+                << "    selp.b32 %hbfsim_cw_lo, %hbfsim_cw_lo, 0, %hbfsim_cw_p;\n"
+                << "    redux.sync.max.u32 %hbfsim_cw_lo, %hbfsim_cw_lo, %hbfsim_cw_m;\n"
+                << "    mov.b64 %hbfsim_cw_ln, {%hbfsim_cw_lo, %hbfsim_cw_c};\n"
+                << "    max.u64 %hbfsim_cw_ld, %hbfsim_cw_ld, %hbfsim_cw_ln;\n"
+                << done << ":\n";
+        } else {
+            out << "    max.u64 %hbfsim_cw_ld, %hbfsim_cw_ld, %hbfsim_cw_ln;\n";
+        }
+    }
+    return out.str();
+}
+
+// Re-fetch option (TransformRequest::fast_refetch): this block's linear
+// index + 1, the page-owner array and the launch's "read by two blocks" flag.
+std::string refetch_prologue()
+{
+    using hbfsim::fast_settle::Descriptor;
+    return "    // HBFSim FAST: re-fetch option (multi-block pages)\n"
+           "    .reg .pred %hbfsim_rf_multi, %hbfsim_rf_unbound, %hbfsim_rf_missing;\n"
+           "    .reg .b64 %hbfsim_rf_own;\n"
+           "    .reg .b32 %hbfsim_rf_cta, %hbfsim_rf_t, %hbfsim_rf_u;\n"
+           "    setp.ne.u32 %hbfsim_rf_multi, 0, 0;\n"
+           "    mov.u64 %hbfsim_rf_own, 0;\n"
+           "    setp.eq.u64 %hbfsim_rf_unbound, %hbfsim_sl_area, 0;\n"
+           "    @!%hbfsim_rf_unbound ld.global.u64 %hbfsim_rf_own, [%hbfsim_sl_area+" +
+           std::to_string(offsetof(Descriptor, refetch_owners)) + "];\n"
+           "    setp.eq.and.u64 %hbfsim_rf_missing, %hbfsim_rf_own, 0, !%hbfsim_rf_unbound;\n"
+           "    @%hbfsim_rf_missing trap;\n"
+           "    mov.u32 %hbfsim_rf_t, %ctaid.z;\n"
+           "    mov.u32 %hbfsim_rf_u, %nctaid.y;\n"
+           "    mov.u32 %hbfsim_rf_cta, %ctaid.y;\n"
+           "    mad.lo.u32 %hbfsim_rf_cta, %hbfsim_rf_t, %hbfsim_rf_u, %hbfsim_rf_cta;\n"
+           "    mov.u32 %hbfsim_rf_u, %nctaid.x;\n"
+           "    mov.u32 %hbfsim_rf_t, %ctaid.x;\n"
+           "    mad.lo.u32 %hbfsim_rf_cta, %hbfsim_rf_cta, %hbfsim_rf_u, %hbfsim_rf_t;\n"
+           "    add.u32 %hbfsim_rf_cta, %hbfsim_rf_cta, 1;\n";
+}
+
+// Before the exit call: a thread that saw a page claimed by another block
+// marks the launch's slot.
+std::string refetch_exit(const std::string& n)
+{
+    using hbfsim::fast_settle::Area;
+    using hbfsim::fast_settle::LaunchSlot;
+    // One lane of the converged group marks the slot (the lowest active).
+    return "    {\n"
+           "    .reg .b64 %hbfsim_rfx;\n"
+           "    .reg .b32 %hbfsim_rfm, %hbfsim_rfl;\n"
+           "    .reg .pred %hbfsim_rfp;\n"
+           "    activemask.b32 %hbfsim_rfm;\n"
+           "    vote.sync.any.pred %hbfsim_rfp, %hbfsim_rf_multi, %hbfsim_rfm;\n"
+           "    @!%hbfsim_rfp bra $L__hbfsim_rfx_" + n + ";\n"
+           "    neg.s32 %hbfsim_rfl, %hbfsim_rfm;\n"
+           "    and.b32 %hbfsim_rfl, %hbfsim_rfl, %hbfsim_rfm;\n"
+           "    bfind.u32 %hbfsim_rfl, %hbfsim_rfl;\n"
+           "    mov.u32 %hbfsim_rfm, %laneid;\n"
+           "    setp.ne.u32 %hbfsim_rfp, %hbfsim_rfm, %hbfsim_rfl;\n"
+           "    @%hbfsim_rfp bra $L__hbfsim_rfx_" + n + ";\n"
+           "    mov.u64 %hbfsim_rfx, %gridid;\n"
+           "    and.b64 %hbfsim_rfx, %hbfsim_rfx, " + std::to_string(hbfsim::fast_settle::kLaunchSlots - 1) + ";\n"
+           "    mul.lo.u64 %hbfsim_rfx, %hbfsim_rfx, " + std::to_string(sizeof(LaunchSlot)) + ";\n"
+           "    add.s64 %hbfsim_rfx, %hbfsim_rfx, %hbfsim_sl_area;\n"
+           "    red.relaxed.gpu.global.or.b64 [%hbfsim_rfx+" +
+           std::to_string(offsetof(Area, slots) + offsetof(LaunchSlot, refetch_multi)) + "], 1;\n"
+           "$L__hbfsim_rfx_" + n + ":\n"
+           "    }\n";
+}
+
+// L2 eviction priority (TransformRequest::l2_priority): the policy register
+// created once at entry.
+std::string l2_policy_prologue(const std::string& priority)
+{
+    return "    // HBFSim FAST: L2 eviction priority of HBF reads\n"
+           "    .reg .b64 %hbfsim_l2pol;\n"
+           "    .reg .pred %hbfsim_l2in;\n"
+           "    createpolicy.fractional.L2::evict_" + priority + ".b64 %hbfsim_l2pol, 1.0;\n";
+}
+
+bool l2_priority_on(const std::string& priority)
+{
+    return !priority.empty() && priority != "unchanged";
+}
+
+// The load or copy can carry .L2::cache_hint: ld.global (not volatile) and,
+// when hint_copies (the device allows it), the 16-byte cp.async.
+bool l2_hintable(const PtxMemoryOp& op, bool hint_copies)
+{
+    if (op.kind != AccessKind::Read || op.opcode.find("cache_hint") != std::string::npos) return false;
+    if (!op.source_size.empty()) return hint_copies;
+    return op.opcode.starts_with("ld.global");
+}
+
+// The opcode with .L2::cache_hint: before the prefetch size, vector or type
+// suffix of a load (PTX order ...{.level::cache_hint}{.level::prefetch_size}
+// {.vec}.type), at the end of a cp.async opcode.
+std::string l2_hinted_opcode(const std::string& opcode)
+{
+    if (opcode.starts_with("cp.async")) return opcode + ".L2::cache_hint";
+    static const std::regex suffix(
+        R"(\.(?:L2::(?:64|128|256)B|v[248]|[sub](?:8|16|32|64)|f(?:16|16x2|32|64)|bf16(?:x2)?|b(?:8|16|32|64|128))(?:\.|$))");
+    std::smatch m;
+    if (!std::regex_search(opcode, m, suffix)) return opcode + ".L2::cache_hint";
+    const auto at = static_cast<std::size_t>(m.position(0));
+    return opcode.substr(0, at) + ".L2::cache_hint" + opcode.substr(at);
+}
+
+// The load line split in two: the hinted form for a registered page
+// (%hbfsim_l2in, set by its settle log), the original form otherwise; each
+// keeps the load's own predicate.
+std::string l2_split(const PtxMemoryOp& op, const std::string& line, std::uint64_t id)
+{
+    std::string body = line;
+    if (const auto comment = body.find("//"); comment != std::string::npos) body.erase(comment);
+    const auto opcode_at = body.find(op.opcode);
+    body = body.substr(opcode_at);
+    const auto semicolon = body.rfind(';');
+    const auto operands = body.substr(op.opcode.size(), semicolon - op.opcode.size());
+    const auto n = std::to_string(id);
+    const auto a = "%hbfsim_l2a_" + n, b = "%hbfsim_l2b_" + n;
+    std::ostringstream out;
+    out << "    .reg .pred " << a << ", " << b << ";\n"
+        << "    not.pred " << b << ", %hbfsim_l2in;\n";
+    if (op.predicate.empty()) {
+        out << "    mov.pred " << a << ", %hbfsim_l2in;\n";
+    } else {
+        const bool negated = op.predicate.starts_with("@!");
+        const auto reg = op.predicate.substr(negated ? 2 : 1);
+        std::string own = reg;
+        if (negated) {
+            own = "%hbfsim_l2c_" + n;
+            out << "    .reg .pred " << own << ";\n"
+                << "    not.pred " << own << ", " << reg << ";\n";
+        }
+        out << "    and.pred " << a << ", " << own << ", %hbfsim_l2in;\n"
+            << "    and.pred " << b << ", " << own << ", " << b << ";\n";
+    }
+    out << "    @" << a << " " << l2_hinted_opcode(op.opcode) << operands << ", %hbfsim_l2pol;\n"
+        << "    @" << b << " " << op.opcode << operands << ";\n";
     return out.str();
 }
 
 // registers: the entry's native register count (0 = unknown), which the
 // settling thread uses for the launch's waves.
+// drain: code run by the returning threads before the exit call (the
+// consume variants wait there for everything still outstanding).
 std::string settle_exit(const std::string& predicate, const std::string& opcode,
-                        std::uint64_t id, int registers)
+                        std::uint64_t id, int registers, bool consume = false,
+                        bool slack = false, const std::string& drain = {},
+                        const std::string& refetch_entry = {}, bool cache = false)
 {
+    const bool refetch = !refetch_entry.empty();
+    const std::uint32_t exit_registers =
+        (static_cast<std::uint32_t>(registers > 0 ? registers : 0) &
+         hbfsim::fast_settle::kRegistersMask) |
+        (slack     ? hbfsim::fast_settle::kSlackExitFlag
+         : consume ? hbfsim::fast_settle::kConsumeExitFlag
+                   : 0U) |
+        (refetch ? hbfsim::fast_settle::kRefetchExitFlag |
+                       (hbfsim::fast_settle::refetch_kernel_hash(refetch_entry.c_str()) << 8)
+                 : 0U);
+    // The accumulator (chain << 40 | latency sum, fast_latency.hpp); the
+    // slack variant hands its stall (ns) in the latency bits instead.
+    const std::string chain = slack ? "%hbfsim_cw_x" : "%hbfsim_sl_acc";
     const auto n = std::to_string(id);
     const auto keep = "$L__hbfsim_sl_keep_" + n;
     std::ostringstream out;
     if (!predicate.empty()) {
         out << "    " << negated_predicate(predicate) << " bra " << keep << ";\n";
     }
+    out << drain;
+    if (refetch) out << refetch_exit(n);
+    if (slack) {
+        // The stall rides in the accumulator's 40 latency bits (about 1,099 s).
+        out << "    min.u64 %hbfsim_cw_y, %hbfsim_cw_stall, 1099511627775;\n"
+            << "    and.b64 %hbfsim_cw_x, %hbfsim_sl_acc, -1099511627776;\n"
+            << "    or.b64 %hbfsim_cw_x, %hbfsim_cw_x, %hbfsim_cw_y;\n";
+    }
+    if (cache) {
+        // the warp's claim-call time for the settle step (fast_settle_cache.hpp)
+        out << "    {\n"
+            << "    .param .b32 %hbfsim_sl_kc_" << n << ";\n"
+            << "    .param .b64 %hbfsim_sl_ka_" << n << ";\n"
+            << "    .param .b32 %hbfsim_sl_kw_" << n << ";\n"
+            << "    .param .b32 %hbfsim_sl_kh_" << n << ";\n"
+            << "    st.param.b32 [%hbfsim_sl_kc_" << n << "], %hbfsim_sl_cns;\n"
+            << "    st.param.b64 [%hbfsim_sl_ka_" << n << "], %hbfsim_sl_area;\n"
+            << "    st.param.b32 [%hbfsim_sl_kw_" << n << "], %hbfsim_sl_wave;\n"
+            << "    st.param.b32 [%hbfsim_sl_kh_" << n << "], %hbfsim_sl_chits;\n"
+            << "    call __hbfsim_settle_cache_exit, (%hbfsim_sl_kc_" << n << ", %hbfsim_sl_ka_" << n
+            << ", %hbfsim_sl_kw_" << n << ", %hbfsim_sl_kh_" << n << ");\n"
+            << "    }\n";
+    }
     out << "    { // HBFSim FAST settle exit " << n << "\n"
-        << "    .param .b32 %hbfsim_sl_xc_" << n << ";\n"
+        << "    .param .b64 %hbfsim_sl_xc_" << n << ";\n"
         << "    .param .b32 %hbfsim_sl_xp_" << n << ";\n"
         << "    .param .b32 %hbfsim_sl_xh_" << n << ";\n"
         << "    .param .b32 %hbfsim_sl_xb_" << n << ";\n"
         << "    .param .b32 %hbfsim_sl_xr_" << n << ";\n"
         << "    .param .b64 %hbfsim_sl_xa_" << n << ";\n"
-        << "    st.param.b32 [%hbfsim_sl_xc_" << n << "], %hbfsim_sl_chain;\n"
+        << "    .param .b32 %hbfsim_sl_xw_" << n << ";\n"
+        << "    st.param.b64 [%hbfsim_sl_xc_" << n << "], " << chain << ";\n"
         << "    st.param.b32 [%hbfsim_sl_xp_" << n << "], %hbfsim_sl_pages;\n"
         << "    st.param.b32 [%hbfsim_sl_xh_" << n << "], %hbfsim_sl_hits;\n"
         << "    st.param.b32 [%hbfsim_sl_xb_" << n << "], %hbfsim_sl_hitb;\n"
-        << "    st.param.b32 [%hbfsim_sl_xr_" << n << "], " << (registers > 0 ? registers : 0) << ";\n"
+        << "    st.param.b32 [%hbfsim_sl_xr_" << n << "], " << exit_registers << ";\n"
         << "    st.param.b64 [%hbfsim_sl_xa_" << n << "], %hbfsim_sl_area;\n"
+        << "    st.param.b32 [%hbfsim_sl_xw_" << n << "], %hbfsim_sl_wave;\n"
         << "    call __hbfsim_settle_exit, (%hbfsim_sl_xc_" << n << ", %hbfsim_sl_xp_"
         << n << ", %hbfsim_sl_xh_" << n << ", %hbfsim_sl_xb_" << n << ", %hbfsim_sl_xr_"
-        << n << ", %hbfsim_sl_xa_" << n << ");\n"
+        << n << ", %hbfsim_sl_xa_" << n << ", %hbfsim_sl_xw_" << n << ");\n"
         << "    } // HBFSim FAST settle exit " << n << "\n"
         << "    " << opcode << ";\n";
     if (!predicate.empty()) {
@@ -550,6 +1479,20 @@ TransformResult transform_ptx(const TransformRequest& request)
     }
     if (request.transform_mode!="synchronous")
         throw std::invalid_argument("unsupported_transform_mode");
+    if (request.fast_consume) {
+        // Copies whose completion the pass cannot place a wait at (mbarrier
+        // completion, bulk copies, predicated commit/wait): plain settle.
+        static const std::regex refused(
+            R"(cp\.async\.mbarrier|cp\.async\.bulk|cp\.reduce\.async|@!?%[A-Za-z0-9_$]+\s+cp\.async\.(commit_group|wait_group|wait_all))");
+        if (std::regex_search(request.full_ptx, refused)) {
+            auto plain = request;
+            plain.fast_consume = false;
+            plain.fast_consume_slack = false;
+            auto result = transform_ptx(plain);
+            result.consume_refusal = "async_copy_completion_without_wait_group";
+            return result;
+        }
+    }
     TransformResult result{.output_ptx = {}, .coverage = {}, .modified = false};
     std::istringstream input(request.full_ptx);
     std::ostringstream output;
@@ -572,6 +1515,34 @@ TransformResult transform_ptx(const TransformRequest& request)
                                       ? native_entry_registers(request.full_ptx, request.ptxas)
                                       : std::map<std::string, int>{};
     int function_registers = 0;
+    const std::uint32_t consume_groups =
+        request.fast_consume ? consume_depth(request.full_ptx) : 1;
+    std::set<std::string> consume_pending;
+    // .reg widths of the current function (the computed stall's data
+    // dependency at a load's first use).
+    std::map<std::string, int> register_widths;
+    // Ordinary-load needs are shared by the warp with redux.sync (sm_80+).
+    const bool consume_share = [&] {
+        std::smatch target;
+        static const std::regex sm(R"(\.target\s+sm_(\d+))");
+        return request.fast_consume && std::regex_search(request.full_ptx, target, sm) &&
+               std::stoi(target[1].str()) >= 80;
+    }();
+    // Threads per SM of the module's target (sm_12x: 1,536; else 2,048) for
+    // the consume register cap; the entry's block size from .reqntid.
+    const std::uint32_t target_threads_per_sm =
+        std::regex_search(request.full_ptx, std::regex(R"(\.target\s+sm_12[0-9])")) ? 1536 : 2048;
+    std::uint32_t entry_block_threads = 0;
+    const bool l2_on = request.fast_settle && l2_priority_on(request.l2_priority);
+    // cp.async with .L2::cache_hint is an illegal instruction on sm_12x GPUs
+    // (measured on sm_120a): the device the module runs on decides, not its
+    // .target (fast_impl::copy_hint_note); copies keep their original form
+    // unless the device is known and allows the hint.
+    const char* copy_note = hbfsim::fast_impl::copy_hint_note(request.device_compute_capability);
+    const bool hint_copies = *copy_note == '\0';
+    if (l2_on && !hint_copies && std::regex_search(request.full_ptx, std::regex(R"(cp\.async\.)"))) {
+        result.l2_priority_copy_note = copy_note;
+    }
     static const std::regex function_expression(
         R"(\.(?:entry|func)\s+(?:\([^(){};]*\)\s*)?([A-Za-z0-9_$.]+))");
 
@@ -589,27 +1560,116 @@ TransformResult transform_ptx(const TransformRequest& request)
             settle_function = function_match[0].str().starts_with(".entry") &&
                               settle_kernels.contains(function_name);
             settle_prologue_done = false;
+            entry_block_threads = 0;
             const auto found = settle_registers.find(function_name);
             function_registers = found != settle_registers.end() ? found->second : 0;
         }
 
         const bool inside_function = !function_name.empty() && brace_depth > 0;
+        if (!function_match.empty()) register_widths.clear();
+        if (inside_function) note_register_widths(line, register_widths);
         if (inside_function && selected && !excluded) {
             if (pending_statement.empty() && settle_function) {
+                if (request.fast_consume) {
+                    static const std::regex commit(R"(^\s*cp\.async\.commit_group\s*;)");
+                    static const std::regex wait(R"(^\s*cp\.async\.wait_group\s+(\d+)\s*;)");
+                    static const std::regex wait_all(R"(^\s*cp\.async\.wait_all\s*;)");
+                    static const std::regex refused(
+                        R"(cp\.async\.mbarrier|cp\.async\.bulk|cp\.reduce\.async|^\s*@!?%[A-Za-z0-9_$]+\s+cp\.async\.(commit_group|wait_group|wait_all))");
+                    if (std::regex_search(line, refused)) {
+                        throw std::runtime_error(
+                            "fast consume: unsupported asynchronous-copy completion in " +
+                            function_name + ": " + line);
+                    }
+                    if (!consume_pending.empty() && consume_flushes(line, consume_pending)) {
+                        output << consume_wait_loads(
+                            std::to_string(++scratch_id), request.fast_consume_slack,
+                            request.fast_consume_slack
+                                ? used_pending(line, consume_pending, register_widths)
+                                : std::vector<std::pair<std::string, int>>{});
+                        consume_pending.clear();
+                    }
+                    std::smatch wait_match;
+                    if (std::regex_search(line, commit)) {
+                        output << consume_commit(consume_groups, std::to_string(++scratch_id));
+                        output << line << '\n';
+                        continue;
+                    }
+                    // The computed stall is accounted after the wait
+                    // instruction (the clock is read once the copies have
+                    // landed: the time they took is part of the elapsed
+                    // time); the consume-point wait waits before it.
+                    if (std::regex_search(line, wait_match, wait)) {
+                        if (request.fast_consume_slack) output << line << '\n';
+                        output << consume_wait_group(consume_groups,
+                                                     std::stoul(wait_match[1].str()), false,
+                                                     std::to_string(++scratch_id),
+                                                     request.fast_consume_slack);
+                        if (!request.fast_consume_slack) output << line << '\n';
+                        continue;
+                    }
+                    if (std::regex_search(line, wait_all)) {
+                        if (request.fast_consume_slack) output << line << '\n';
+                        output << consume_wait_group(consume_groups, 0, true,
+                                                     std::to_string(++scratch_id),
+                                                     request.fast_consume_slack);
+                        if (!request.fast_consume_slack) output << line << '\n';
+                        continue;
+                    }
+                }
                 std::string return_predicate, return_opcode;
                 if (return_statement(line, return_predicate, return_opcode)) {
+                    // A block does not retire with copies or loads in flight:
+                    // the returning threads wait for everything outstanding.
+                    const auto drain = request.fast_consume
+                                           ? consume_wait_group(consume_groups, 0, true,
+                                                                std::to_string(++scratch_id),
+                                                                request.fast_consume_slack)
+                                           : std::string{};
                     output << settle_exit(return_predicate, return_opcode,
-                                          ++scratch_id, function_registers);
+                                          ++scratch_id, function_registers,
+                                          request.fast_consume, request.fast_consume_slack,
+                                          drain, request.fast_refetch ? function_name : std::string{},
+                                          request.fast_cache);
                     continue;
                 }
                 if (const auto operation = parse_memory_op(line); operation) {
+                    const bool copy = !operation->source_size.empty() ||
+                                      operation->opcode.starts_with("cp.async");
+                    const bool hint = l2_on && l2_hintable(*operation, hint_copies);
+                    // Cache claims need the tag lookup and miss predicate in settle_log.
+                    if (operation->kind == AccessKind::Read && !copy && !hint && !request.fast_cache) {
+                        // Ordinary load: issued before its bookkeeping.
+                        output << settle_log_load(*operation, line, ++scratch_id, request.fast_consume,
+                                                  request.fast_consume_slack, consume_share,
+                                                  request.fast_refetch, request.request_bytes);
+                        ++result.coverage.rewritten_instructions;
+                        result.modified = true;
+                        if (request.fast_consume) {
+                            for (const auto& reg : load_destinations(line)) consume_pending.insert(reg);
+                        }
+                        continue;
+                    }
                     if (operation->kind == AccessKind::Read) {
-                        output << settle_log(*operation, ++scratch_id);
+                        output << settle_log(*operation, ++scratch_id,
+                                             !request.fast_consume ? std::string{}
+                                             : copy               ? std::string{"%hbfsim_cw_cur"}
+                                                                  : std::string{"%hbfsim_cw_ld"},
+                                             request.fast_consume_slack, hint, request.fast_refetch,
+                                             request.request_bytes, request.fast_cache);
                         ++result.coverage.rewritten_instructions;
                         result.modified = true;
                     }
                     // Stores are not modeled in settle mode.
-                    output << line << '\n';
+                    if (hint) {
+                        output << l2_split(*operation, line, ++scratch_id);
+                        ++(copy ? result.l2_priority_copies : result.l2_priority_loads);
+                    } else {
+                        output << line << '\n';
+                    }
+                    if (request.fast_consume && operation->kind == AccessKind::Read && !copy) {
+                        for (const auto& reg : load_destinations(line)) consume_pending.insert(reg);
+                    }
                     continue;
                 }
             }
@@ -879,6 +1939,29 @@ TransformResult transform_ptx(const TransformRequest& request)
             pending_statement.clear();
         }
 
+        if (request.fast_consume && settle_function && !settle_prologue_done &&
+            brace_depth == 0) {
+            static const std::regex reqntid(R"(^\s*\.reqntid\s+(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?)");
+            std::smatch threads;
+            if (std::regex_search(line, threads, reqntid)) {
+                entry_block_threads = static_cast<std::uint32_t>(std::stoul(threads[1].str()));
+                for (int i = 2; i <= 3; ++i) {
+                    if (threads[i].matched) {
+                        entry_block_threads *= static_cast<std::uint32_t>(std::stoul(threads[i].str()));
+                    }
+                }
+            }
+            if (line.find('{') != std::string::npos) {
+                // Keep a register-limited kernel's blocks per SM (the
+                // consume bookkeeping needs about 20 more registers).
+                const auto cap = hbfsim::fast_settle::consume_register_cap(
+                    static_cast<std::uint32_t>(function_registers > 0 ? function_registers : 0),
+                    entry_block_threads, target_threads_per_sm);
+                if (cap != 0) {
+                    output << ".maxnreg " << cap << '\n';
+                }
+            }
+        }
         output << line << '\n';
         const int depth_before = brace_depth;
         for (const char character : line) {
@@ -894,7 +1977,18 @@ TransformResult transform_ptx(const TransformRequest& request)
         }
         if (settle_function && !settle_prologue_done && depth_before == 0 &&
             brace_depth > 0) {
-            output << settle_prologue();
+            output << settle_prologue(!request.fast_consume ? 0 : request.fast_consume_slack ? 2 : 1,
+                                      function_registers, request.fast_cache);
+            if (l2_on) {
+                output << l2_policy_prologue(request.l2_priority);
+            }
+            if (request.fast_refetch) {
+                output << refetch_prologue();
+            }
+            if (request.fast_consume) {
+                output << consume_prologue(consume_groups, request.fast_consume_slack);
+                consume_pending.clear();
+            }
             settle_prologue_done = true;
         }
         // Hoisted pre-filter: the launch constants of the check, loaded once

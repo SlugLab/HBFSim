@@ -88,6 +88,15 @@ namespace hbfsim
         bool shared_with_native{false};
     };
 
+    // One point of a pool's bandwidth as a function of request size: the
+    // bytes one warp instruction reads from one page, and the pool's
+    // bandwidth at that size (pool key bandwidth_by_request_bytes).
+    struct RequestBandwidthPoint
+    {
+        std::uint32_t bytes{0};
+        std::uint64_t bandwidth_bytes_per_s{0};
+    };
+
     struct PoolProfile
     {
         std::uint32_t id{0};
@@ -101,6 +110,13 @@ namespace hbfsim
         std::uint64_t capacity_bytes{0};
         bool hbm_cached{true};
         std::optional<PoolLinkProfile> link;
+        // FAST settle read-latency provider of this pool as JSON text
+        // (include/hbfsim/fast_latency_config.hpp); empty = fixed provider.
+        std::string read_latency_provider;
+        // Pool bandwidth by request size, at most 8 points with increasing
+        // bytes; empty = bandwidth_bytes_per_s at every size (HBF profiles).
+        // Used by the FAST settle bandwidth term (fast_settle::RequestBandwidth).
+        std::vector<RequestBandwidthPoint> bandwidth_by_request_bytes;
     };
 
     // Device-side set-associative HBM cache in front of the hbm_cached pools.
@@ -157,6 +173,10 @@ namespace hbfsim
         std::optional<HbmCacheProfile> arch_hbm_cache;
         ChargeFilter charge_filter{ChargeFilter::None};
         std::uint32_t charge_filter_slots{arch::kDefaultFilterSlots};
+        // L2 eviction priority of loads that read HBF ranges (FAST settle
+        // modes; HBFSIM_HBF_L2_PRIORITY overrides): "unchanged" (default,
+        // nothing emitted), "normal", "first" or "last".
+        std::string hbf_l2_priority{"unchanged"};
     };
 
     // Host image of the device table for a validated profile with pools.
@@ -189,6 +209,8 @@ namespace hbfsim
     };
 
     Profile load_profile(const std::filesystem::path &path);
+    // Let the runtime resolve shared CXL in the same parse without changing Profile.
+    Profile load_profile(const std::filesystem::path &path, bool *shared_cxl);
     void validate_profile(const Profile &profile);
     void validate_profile(const Profile &profile, const MqsimGeometry &geometry);
     std::uint64_t blocks_per_plane(const Profile &profile);

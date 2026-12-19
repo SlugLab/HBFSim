@@ -1,0 +1,17 @@
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -25,4 +25,5 @@
+ #include <cassert>
+ #include <cstdint>
++#include <cerrno>
+ #include <cuda.h>
+ #include <cuda_runtime.h>
+@@ -1618,4 +1619,7 @@
+ 											      buf.data());
+ 								}
++								// HBFSim reports a short output buffer explicitly.
++								if (err == -ENOSPC && buf_bytes < kMaxBufBytes)
++									continue;
+ 								if (err !=
+ 								    ptxpass::ExitCode::

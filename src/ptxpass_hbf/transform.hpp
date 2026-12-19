@@ -25,6 +25,42 @@ struct TransformRequest {
     // FAST settle mode (include/hbfsim/fast_settle.hpp): loads in entry
     // kernels log first touches inline instead of calling the helper.
     bool fast_settle{false};
+    // With fast_settle: wait for the modeled page read inside the kernel, at
+    // the point where the data is first needed (the cp.async.wait_group that
+    // completes the copy, or the first later reader of an ordinary load's
+    // destination), instead of settling the delay after the kernel.
+    bool fast_consume{false};
+    // With fast_consume: do not wait in the kernel; account per thread the
+    // time each wait point would have waited and let the settle step apply
+    // the launch's computed stall after the kernel (computed-stall variant).
+    bool fast_consume_slack{false};
+    // With fast_settle: the pool is behind the HBM cache. A claim calls
+    // __hbfsim_settle_cache after its exchange and takes the entry it returns
+    // (miss, hit, in-flight hit; include/hbfsim/fast_settle_cache.hpp); only
+    // a pool request counts as a page. The enter call carries
+    // fast_settle::kCacheEnterFlag.
+    bool fast_cache{false};
+    // With fast_settle: L2 eviction priority of loads that read a registered
+    // (HBF) page: "" or "unchanged" (nothing emitted), "normal", "first",
+    // "last" (createpolicy.fractional.L2::evict_<p> + .L2::cache_hint).
+    // cp.async is hinted only when device_compute_capability is known and
+    // is not sm_12x.
+    std::string l2_priority;
+    // Compute capability (major * 10 + minor) of the device the module will
+    // run on, 0 when unknown (fast_impl::device_cc_from_environment). Decides
+    // whether cp.async may carry the L2 hint: not on sm_12x devices (an
+    // illegal instruction there) and not when unknown, whatever .target says.
+    int device_compute_capability{0};
+    // With fast_settle: the re-fetch option (HBFSIM_FAST_REFETCH=measure):
+    // record the block that claims each page and flag a launch whose page
+    // is read by another block; the exit carries the entry's signature hash
+    // (fast_settle::kRefetchExitFlag).
+    bool fast_refetch{false};
+    // With fast_settle: measure the request size of each claim (the bytes
+    // this warp instruction reads from the claiming lane's 128-byte line;
+    // match.any over the line) and keep the launch's smallest in its slot, for a pool whose
+    // profile sets bandwidth_by_request_bytes (fast_settle::RequestBandwidth).
+    bool request_bytes{false};
     // Emit the FAST-path pre-filter before each rewritten access
     // (include/hbfsim/fast_prefilter.hpp). Synchronous mode only.
     bool fast_prefilter{false};
@@ -40,6 +76,16 @@ struct TransformResult {
     std::string output_ptx;
     CoverageManifest coverage;
     bool modified{false};
+    // Why a fast_consume request was emitted as plain settle (empty: it was
+    // not, or none was requested): "async_copy_completion_without_wait_group"
+    // for modules whose asynchronous copies complete through an mbarrier, a
+    // bulk copy or a predicated commit/wait.
+    std::string consume_refusal;
+    // l2_priority: loads and copies emitted with the hint, and why copies
+    // were not ("not_emitted_sm_12x_cache_hint_fault"; empty otherwise).
+    std::size_t l2_priority_loads{0};
+    std::size_t l2_priority_copies{0};
+    std::string l2_priority_copy_note;
 };
 
 TransformResult transform_ptx(const TransformRequest& request);

@@ -19,36 +19,36 @@
     },
     {
       "public_path": "README.md",
-      "bytes": 48997,
-      "sha256": "263295999a0466b6b31da84621f63986d3d925828accc49317a48e2c45ea7944",
+      "bytes": 50303,
+      "sha256": "5361580456987723979749f5c1700acc5a905609a08feb02afb881b9182b83fe",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
-        "basis_main_commit": "4667d990e6f7713fc14d067f44c9bc9ce3ebc052",
-        "release_code_commit": "ed6f5559673767bd620eb8174fdf61bdc7aa3639",
-        "release_docs_commit": "e1f696453d93645116ac8c00cc286c31a80b580c",
-        "scope": "Preserve main text; add v0.1.2 edition introduction. source_original_sha256 continues to identify the historical private original, not this edited public text."
+        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
+        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
       }
     },
     {
       "public_path": "README.zh-CN.md",
-      "bytes": 40471,
-      "sha256": "15ed5e7120b74dd2be9abfb7d7a9e85a15de4f2053e6a8d6b227118f84364d5e",
+      "bytes": 41973,
+      "sha256": "936a7041bf0b28e064e939605ff198540b473887fa126b45fb774c8c3c20cb0f",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
-        "basis_main_commit": "4667d990e6f7713fc14d067f44c9bc9ce3ebc052",
-        "release_code_commit": "ed6f5559673767bd620eb8174fdf61bdc7aa3639",
-        "release_docs_commit": "e1f696453d93645116ac8c00cc286c31a80b580c",
-        "scope": "Preserve main text; add v0.1.2 edition introduction. source_original_sha256 continues to identify the historical private original, not this edited public text."
+        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
+        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
       }
     },
     {
       "public_path": "TODO.md",
-      "bytes": 33136,
-      "sha256": "75147d2f50f5a4600abb5fe35f1e14c53a042cd8f1204b3714b498cebca1bb1c",
+      "bytes": 33062,
+      "sha256": "713211ffbcd8415dfe4b3e18fa71dec2002b1e346c69d7ab4834a17a1e4675e6",
       "source_original_sha256": "90ef28e0f07c84fb2152c9576e326f07e6382513c9f6ff3bf7ff519eb3ff71f2",
-      "kind": "path-normalized public derivative"
+      "kind": "path-normalized public derivative",
+      "publication_update": {
+        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
+        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
+      }
     },
     {
       "public_path": "adapters/vllm/README.md",
@@ -395,10 +395,14 @@
     },
     {
       "public_path": "docs/README.md",
-      "bytes": 5863,
-      "sha256": "c398097c2b7d3a4dffbb0bf5c0d16cfefad22462ed322b2cc7d6fe9a5b1e0d40",
+      "bytes": 6114,
+      "sha256": "875f25b7d5f69418ebd3261b798e931c4c467272a242562a92fac9a53d3da806",
       "source_original_sha256": "dabc2a0a31cac657de434d725ddd7363144f75128b0b553a0fa2ff015bf8ae36",
-      "kind": "path-normalized public derivative"
+      "kind": "path-normalized public derivative",
+      "publication_update": {
+        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
+        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
+      }
     },
     {
       "public_path": "docs/build/cpu-build-and-tests.md",

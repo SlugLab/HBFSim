@@ -462,6 +462,14 @@ int main()
     CHECK(!strict_graph.allowed);
     CHECK(strict_graph.reason == "strict_uninspectable_timing");
     unsetenv("HBFSIM_INSTRUMENTATION_POLICY");
+    // The tensor pointer is resident but indexed experts can be in the HBF suffix.
+    for (const char* name : {"side-by-side", "side", "s"}) {
+        setenv("HBFSIM_PLACEMENT", name, 1);
+        const auto split = strict_gate.check_launch(
+            launch("ptx:strict", "strict_known", {pointer(0, 0x600000)}));
+        CHECK(split.allowed && !split.modeled && split.requires_instrumented_execution);
+    }
+    unsetenv("HBFSIM_PLACEMENT");
     const auto partial_unknown = strict_gate.check_launch(
         launch("unknown:module", "indirect_unknown", {pointer(0, 0x0)}));
     CHECK(partial_unknown.allowed);

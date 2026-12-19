@@ -80,7 +80,8 @@ if(HBFSIM_ENABLE_SASS_LIFTER)
             COMMAND "${CMAKE_COMMAND}" -E env "HBFSIM_PTXAS=${HBFSIM_PTXAS}" ${_sass_cargo_env}
                     "${HBFSIM_CARGO}" test --locked --release ${_sass_cargo_flags}
                     --manifest-path "${_sass_crate}/Cargo.toml"
-                    --target-dir "${_sass_target_dir}"
+                    # cargo test may relink the binary while parallel tests check its digest.
+                    --target-dir "${_sass_target_dir}-tests"
         )
         if(TARGET ptxpass_hbf AND TARGET ptxpass_hbf_plugin)
             add_test(

@@ -588,3 +588,17 @@ def test_static_hot_charges_only_selected_prefixes():
     cold, record = ap.plan_static_hot(layers, selected, 16384, None)
     assert cold == selected[2:]
     assert record["resident_bytes"] == 16384
+
+
+def test_nested_router_select_experts_reports_once():
+    from types import SimpleNamespace
+    import arch_placement as ap
+    events = []
+    router = SimpleNamespace(select_experts=lambda hidden_states, router_logits: (None, router_logits))
+    layer = SimpleNamespace(router=router)
+    model = SimpleNamespace(named_modules=lambda: [("model.layers.7.mlp.experts", layer)])
+    callback = lambda layer, ids: events.append((layer, ids))
+    assert ap.install_select_experts_hook(model, callback) == 1
+    assert ap.install_select_experts_hook(model, callback) == 0
+    assert router.select_experts(hidden_states=None, router_logits=[2, 5]) == (None, [2, 5])
+    assert events == [(7, [2, 5])]

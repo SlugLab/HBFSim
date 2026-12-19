@@ -137,10 +137,10 @@ def _merge(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(a, s) for a, s in merged]
 
 
-def _subtract(base: tuple[int, int], holes: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+def _subtract_merged(base: tuple[int, int], holes: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     start, end = base[0], base[0] + base[1]
     cursor, result = start, []
-    for address, size in _merge(holes):
+    for address, size in holes:
         if address + size <= cursor or address >= end:
             continue
         if address > cursor:
@@ -194,13 +194,14 @@ def plan_static_hot(storages: list[Any], selected: list[tuple[int, int]], budget
             resident_ranges.extend(units[key])
             left -= nbytes
     ranges: list[tuple[int, int]] = []
+    merged = _merge(resident_ranges)
     for range_ in selected:
-        ranges.extend(_subtract(range_, resident_ranges))
+        ranges.extend(_subtract_merged(range_, merged))
     record = {"budget_bytes": budget, "resident_bytes": budget - left,
               "resident_experts": sorted(resident_experts),
               "expert_units": len(units)}
     # cuMemGetAddressRange validates one allocation per registration.
-    # _subtract already joins contiguous bytes within each storage.
+    # _subtract_merged already joins contiguous bytes within each storage.
     return sorted(ranges), record
 
 
@@ -245,7 +246,10 @@ class PrefetchEngine:
                  stream_getter: Callable[[], int] | None = None):
         if policy not in PREFETCH_POLICIES:
             raise ValueError(f"unknown prefetch policy {policy}")
-        self.table, self.policy, self.api = table, policy, api
+        self.policy, self.api = policy, api
+        self.by_layer: dict[int, dict[int, list[tuple[int, int]]]] = {}
+        for (layer, expert), slices in table.items():
+            self.by_layer.setdefault(layer, {})[expert] = slices
         self.stream_getter = stream_getter or _current_stream
         self.stats = {"policy": policy, "api_status": "AVAILABLE" if api else "API_UNAVAILABLE",
                       "route_calls": 0, "prefetch_calls": 0, "prefetch_bytes": 0,
@@ -256,14 +260,15 @@ class PrefetchEngine:
         if self.policy == "none":
             return
         target = layer if self.policy == "same_layer" else layer + 1
-        if not any(key[0] == target for key in self.table):
+        entries = self.by_layer.get(target)
+        if entries is None:
             return
         if self.api is None:
             self.stats["skipped_no_api"] += 1
             return
         stream = self.stream_getter()
         for expert in sorted(set(_ids(expert_ids))):
-            slices = self.table.get((target, expert))
+            slices = entries.get(expert)
             if not slices:
                 self.stats["missing_slices"] += 1
                 continue
@@ -286,8 +291,15 @@ def install_select_experts_hook(model: Any, callback: Callable[[int, Any], None]
     wrapped = 0
     for name, module in model.named_modules():
         match = _LAYER_MODULE.search(name)
-        original = getattr(module, "select_experts", None)
-        if match is None or not callable(original) or getattr(original, "_hbfsim_arch", False):
+        if match is None:
+            continue
+        target = module
+        original = getattr(target, "select_experts", None)
+        if not callable(original):
+            # vLLM 0.15.1 dispatches through a router outside named_modules().
+            target = getattr(module, "router", None)
+            original = getattr(target, "select_experts", None)
+        if not callable(original) or getattr(original, "_hbfsim_arch", False):
             continue
         layer = int(match.group(1))
 
@@ -298,7 +310,7 @@ def install_select_experts_hook(model: Any, callback: Callable[[int, Any], None]
             return result
 
         hook._hbfsim_arch = True  # type: ignore[attr-defined]
-        module.select_experts = hook
+        target.select_experts = hook
         wrapped += 1
     return wrapped
 

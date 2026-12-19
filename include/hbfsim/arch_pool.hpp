@@ -58,6 +58,7 @@ inline constexpr std::uint32_t kPoolPresent = 1U << 0;
 inline constexpr std::uint32_t kPoolHasLink = 1U << 1;
 inline constexpr std::uint32_t kPoolSharedWithNative = 1U << 2;
 inline constexpr std::uint32_t kPoolHbmCached = 1U << 3;
+inline constexpr std::uint32_t kPoolInterleaved = 1U << 4;
 
 inline constexpr std::uint32_t kTableCacheEnabled = 1U << 0;
 inline constexpr std::uint32_t kTableFilterEnabled = 1U << 1;

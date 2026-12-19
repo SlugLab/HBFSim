@@ -1054,6 +1054,21 @@ void test_profile_parsing()
           "image table flags");
 }
 
+void test_interleaved_tsv()
+{
+    const auto path = write_profile(pooled_document(R"JSON([{"id":0, "kind":"hbf",
+        "read_latency_ns":20000, "bandwidth_bytes_per_s":1536000000000,
+        "stacks":8, "native_tsv_utilization":0.5}])JSON"), "tsv");
+    auto profile = hbfsim::load_profile(path);
+    std::filesystem::remove(path);
+    profile.page_bytes = profile.pools[0].page_bytes = 4096;
+    auto table = hbfsim::make_arch_pool_image(profile, 1, 0).table;
+    SeqOps ops;
+    const auto page = [&](auto index) { return arch::reserve_pool(ops, table, 0, index, 4096, 0, 0, 1); };
+    check(page(7).media_end == 43, "native reserve leaves 96 GB/s per stack");
+    check(page(8).media_end == 43 && page(15).media_end == 86, "only equal stripes serialize");
+}
+
 void test_profile_rejections()
 {
     check_document_error(pooled_document(kOnePool, R"JSON(, "default_pool": 1)JSON"),
@@ -1081,7 +1096,7 @@ void test_profile_rejections()
           {"id": 1, "kind": "nvme", "read_latency_ns": 1, "bandwidth_bytes_per_s": 1, "stacks": 1}])JSON"),
         "duplicate pool id");
     check_document_error(
-        pooled_document(R"JSON([{"id": 0, "kind": "cxl", "read_latency_ns": 1,
+        pooled_document(R"JSON([{"id": 0, "kind": "unknown", "read_latency_ns": 1,
           "bandwidth_bytes_per_s": 1, "stacks": 1}])JSON"),
         "pool kind must be one of hbf, nvme, link_remote");
     check_document_error(
@@ -1204,6 +1219,7 @@ int main()
     test_prefetch();
     test_layout_and_abi();
     test_profile_parsing();
+    test_interleaved_tsv();
     test_profile_rejections();
     if (failures != 0) {
         std::cerr << failures << " arch_pool check(s) failed\n";

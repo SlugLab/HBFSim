@@ -117,6 +117,9 @@ namespace hbfsim
         // bytes; empty = bandwidth_bytes_per_s at every size (HBF profiles).
         // Used by the FAST settle bandwidth term (fast_settle::RequestBandwidth).
         std::vector<RequestBandwidthPoint> bandwidth_by_request_bytes;
+        // Interleaved HBM/HBF stacks reserve this fraction of every TSV
+        // channel for native traffic. Zero still selects striped accounting.
+        std::optional<double> native_tsv_utilization;
     };
 
     // Device-side set-associative HBM cache in front of the hbm_cached pools.
@@ -209,8 +212,8 @@ namespace hbfsim
     };
 
     Profile load_profile(const std::filesystem::path &path);
-    // Let the runtime resolve shared CXL in the same parse without changing Profile.
-    Profile load_profile(const std::filesystem::path &path, bool *shared_cxl);
+    // Let the runtime resolve the shared HBF pool in the same parse without changing Profile.
+    Profile load_profile(const std::filesystem::path &path, bool *shared_hbf_pool);
     void validate_profile(const Profile &profile);
     void validate_profile(const Profile &profile, const MqsimGeometry &geometry);
     std::uint64_t blocks_per_plane(const Profile &profile);

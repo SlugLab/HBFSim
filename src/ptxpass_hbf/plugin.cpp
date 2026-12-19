@@ -459,6 +459,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             request.fast_consume_slack=request.fast_consume && consume.slack;
             // A pool behind the HBM cache: the cache claim (fast_settle_cache.hpp).
             request.fast_cache=choice.settle && choice.cache;
+            request.fast_interleaved=choice.interleaved;
             fast_impl_reason=choice.reason;
             if (request.fast_settle) {
                 // L2 eviction priority of HBF reads (HBFSIM_HBF_L2_PRIORITY or
@@ -619,6 +620,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             manifest["l2_priority"]=request.l2_priority.empty() ? "unchanged" : request.l2_priority;
             if (request.fast_refetch) manifest["fast_refetch"]="measure";
             if (request.fast_cache) manifest["fast_cache"]=true;
+            if (request.fast_interleaved) manifest["fast_interleaved"]=true;
             if (request.request_bytes) manifest["request_bytes"]=true;
             if (!l2_priority_reason.empty()) manifest["l2_priority_reason"]=l2_priority_reason;
             if (request.l2_priority!="unchanged" && !request.l2_priority.empty()) {

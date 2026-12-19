@@ -5,10 +5,14 @@
   "files": [
     {
       "public_path": "CONTRIBUTING.md",
-      "bytes": 8699,
-      "sha256": "1fdd53d6d07a1c59c981ae05fc31ddbaf6c2d1980ac3647bedcdace38810a752",
+      "bytes": 8716,
+      "sha256": "3b8f5930d08b3299a1e93f09df2cf15eba0a26807c8245acfb5df51be4eb3092",
       "source_original_sha256": "6aaa0542b61693b9a5606e028df1f2f476856f804347ab2ceebcab536a3e563a",
-      "kind": "path-normalized public derivative"
+      "kind": "path-normalized public derivative",
+      "publication_update": {
+        "basis_main_commit": "c651d27b22e89fba50a5e53b2c577bd0b9880236",
+        "scope": "Post-v1.1 interleaved placement and HBF pool. Historical source hashes remain unchanged."
+      }
     },
     {
       "public_path": "PUBLIC_COPY_NOTICE.md",
@@ -19,24 +23,24 @@
     },
     {
       "public_path": "README.md",
-      "bytes": 50303,
-      "sha256": "5361580456987723979749f5c1700acc5a905609a08feb02afb881b9182b83fe",
+      "bytes": 50400,
+      "sha256": "8badfe0f94ca5e7a17d9d6e21787b7906f1bd5dfdfe50a5886cf293381020fa7",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
-        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
-        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
+        "basis_main_commit": "c651d27b22e89fba50a5e53b2c577bd0b9880236",
+        "scope": "Post-v1.1 interleaved placement and HBF pool. Historical source hashes remain unchanged."
       }
     },
     {
       "public_path": "README.zh-CN.md",
-      "bytes": 41973,
-      "sha256": "936a7041bf0b28e064e939605ff198540b473887fa126b45fb774c8c3c20cb0f",
+      "bytes": 42324,
+      "sha256": "833b579ef2a48f1d77639df4692876b477f005933269c52b1022c9848fc2a9c1",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
-        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
-        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
+        "basis_main_commit": "c651d27b22e89fba50a5e53b2c577bd0b9880236",
+        "scope": "Post-v1.1 interleaved placement and HBF pool. Historical source hashes remain unchanged."
       }
     },
     {
@@ -395,13 +399,13 @@
     },
     {
       "public_path": "docs/README.md",
-      "bytes": 6114,
-      "sha256": "875f25b7d5f69418ebd3261b798e931c4c467272a242562a92fac9a53d3da806",
+      "bytes": 6124,
+      "sha256": "976cdf6b0e38a2ed66aceff4dd8883110a1b61a8b3dc0e7ee66fe141ff3cc298",
       "source_original_sha256": "dabc2a0a31cac657de434d725ddd7363144f75128b0b553a0fa2ff015bf8ae36",
       "kind": "path-normalized public derivative",
       "publication_update": {
-        "basis_main_commit": "31e489759d35a329cdffe164d5ede9fcc22eb070",
-        "scope": "v1.1 placement names, deployment, timing modes and CI coverage. Historical source hashes remain unchanged."
+        "basis_main_commit": "c651d27b22e89fba50a5e53b2c577bd0b9880236",
+        "scope": "Post-v1.1 interleaved placement and HBF pool. Historical source hashes remain unchanged."
       }
     },
     {

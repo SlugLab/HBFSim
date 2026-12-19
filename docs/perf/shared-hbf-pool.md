@@ -1,21 +1,22 @@
-# Sharing one CXL link across FAST clients
+# Sharing a link to an HBF pool across FAST clients
 
-Select `cxl-pool`, profile `a5-cxl`, in each participating process. Give
+Select `hbf-pool`, profile `a5-hbf-pool`, in each participating process. Give
 both processes the same absolute file path on the same Linux host. For
 example, run these lines in the shell that launches both clients.
 
 ```sh
 job=$(mktemp -d /dev/shm/hbfsim.XXXXXXXX)
-export HBFSIM_PLACEMENT=cxl-pool
+export HBFSIM_PLACEMENT=hbf-pool
 export HBFSIM_SHARED_POOL="$job/link"
-export HBFSIM_FAST_PROFILE="$PWD/configs/profiles/arch/a5-cxl.json"
+export HBFSIM_FAST_PROFILE="$PWD/configs/profiles/arch/a5-hbf-pool.json"
 ```
 
 Use a different report directory per process. The first valid range creates
 the state file with mode 0600. An empty private file also works. The clients
 must agree on page size, scaled link transfer time and round trip. Keep the
 file in place until both exit, then remove it. Give each new job a fresh path.
-Unset `HBFSIM_SHARED_POOL` for other placements. The per-access helper has
+Before switching placements, run
+`unset HBFSIM_SHARED_POOL HBFSIM_FAST_PROFILE HBFSIM_PLACEMENT`. The per-access helper has
 no shared link.
 
 At kernel exit each client submits its transfer count through a mapped

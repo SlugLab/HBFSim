@@ -4,8 +4,8 @@ This note describes the optional profile keys `pools`, `default_pool`,
 `hbm_cache`, `charge_filter` and `charge_filter_slots`, the device-side
 model behind them, and the shared-control ABI they use. The
 [five HBF placements](placements.md) cover HBM-cached HBF, side-by-side HBM and
-HBF, HBF alone, and direct or shared CXL.mem pools. NVMe profiles are separate
-calibration controls.
+HBF, HBF alone, interleaved HBM/HBF stacks and a shared HBF pool.
+NVMe profiles are separate calibration controls.
 
 A profile without a `pools` key behaves exactly as before: the device helper
 sees both table slots at zero and runs the single `fast_channel_tail_ns`
@@ -24,11 +24,10 @@ validation, table image),
 ## Status
 
 The arithmetic, the tail reservations, the tag arrays, the profile loader and
-the table image are covered by CPU tests (ctest name `arch_pool`). **The CUDA
-side has run on one GPU, in one microbenchmark only**; see
-[What has run on a GPU](#what-has-run-on-a-gpu) for exactly what was checked
-and what was not, before relying on any number produced with a `pools`
-profile.
+the table image are covered by CPU tests (CTest name `arch_pool`).
+[What has run on a GPU](#what-has-run-on-a-gpu) records the original
+microbenchmark. To check the placements in your checkout, use the
+[deployment guide](../perf/deploy.md).
 
 ## Profile keys
 
@@ -66,6 +65,7 @@ Pool fields:
 | `program_latency_ns` | no | Media program latency; default: the profile's `program_latency_ns` | > 0 |
 | `bandwidth_bytes_per_s` | yes | Bandwidth of the **whole pool** (all stacks or drives together) | > 0 |
 | `stacks` | no | Number of stacks or drives; the pool bandwidth is split evenly over them; default 1 | [1, 16] |
+| `native_tsv_utilization` | no | Fraction of each stack’s TSV bandwidth reserved for HBM traffic. Applies to HBF pools without a link or HBM cache | [0, 1) |
 | `page_bytes` | no | Must equal the profile `page_bytes` (the range table uses one page size per context); default: that value | equal |
 | `capacity_bytes` | no | Pool capacity, used only to bound `hbm_cache`; default: the profile `capacity_bytes` | > 0 |
 | `hbm_cached` | no | Whether the HBM cache (if present) sits in front of this pool; default true | — |
@@ -143,6 +143,12 @@ policy; see [fast-settle.md](../perf/fast-settle.md), section "Pools behind
 the HBM cache". There the per-launch filter is the settle page-state array
 (`filter_repeats` stays 0) and the pool tails are not reserved (the launch's
 transfer term charges bandwidth).
+
+**Interleaved stacks.** In `a4-interleaved`, the logical HBF page number
+modulo the stack count selects the stack. The FAST transfer term uses the
+largest number of pages mapped to any one stack. Effective bandwidth per
+stack is `bandwidth_bytes_per_s / stacks × (1 - native_tsv_utilization)`.
+This fixed reservation models TSV sharing independently of HBM capacity.
 
 **Shared link accounting.** `shared_with_native: true` marks a link that
 shares I/O with the GPU's own memory traffic (the HBM-side interface in the

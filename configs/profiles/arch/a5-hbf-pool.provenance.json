@@ -1,10 +1,10 @@
 {
-  "arch": "a5-cxl",
+  "arch": "a5-hbf-pool",
   "model": "qwen3-30b",
   "params_source": {
     "guide": "docs/reference/placements.md",
-    "profile": "a5-cxl.json",
-    "sha256": "01da0c0b74a51b69b6c6b81e8226e2606386dc0f1e421fdd1d4d659411452336"
+    "profile": "a5-hbf-pool.json",
+    "sha256": "a2a3bb7192e007f2aeaf1560afcf2aa27c7574e03526bed3ec863a208b14c721"
   },
   "records": [
     {
@@ -27,7 +27,7 @@
     },
     {
       "field": "models.qwen3-30b.total_weight_bytes",
-      "note": "docs/50-integration/hf-inventory-adapter-plan.md: total tensor payload 61,064,245,248 bytes (BF16)",
+      "note": "BF16 tensor payload of the selected model.",
       "origin": "profile",
       "source_key": "repo:docs/reference/placements.md",
       "status": "measured",
@@ -38,23 +38,23 @@
       "field": "page_bytes",
       "note": "4 KiB page as the interleaving unit; the spec stripes 4KiB*N*16 across channels.",
       "origin": "profile",
-      "source_key": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+      "source_key": "repo:docs/reference/placements.md",
       "status": "spec",
       "unit": "B",
       "value": 4096
     },
     {
-      "field": "a5-cxl.read_latency_ns",
-      "note": "Model input for HBF page service, before link transfer and round trip.",
+      "field": "a5-hbf-pool.read_latency_ns",
+      "note": "The 20 us page read latency is a scenario assumption.",
       "origin": "profile",
-      "source_key": "https://arxiv.org/pdf/2607.04031",
+      "source_key": "repo:docs/reference/placements.md",
       "status": "assumed",
       "unit": "ns",
       "value": 20000
     },
     {
-      "field": "a5-cxl.stacks",
-      "note": "One attached HBF stack.",
+      "field": "a5-hbf-pool.stacks",
+      "note": "One HBF stack behind the shared pool link.",
       "origin": "profile",
       "source_key": "repo:docs/reference/placements.md",
       "status": "assumed",
@@ -62,35 +62,35 @@
       "value": 1
     },
     {
-      "field": "a5-cxl.per_stack_bandwidth_bytes_per_s",
-      "note": "Nominal per-stack bandwidth at speed grade SG2.",
+      "field": "a5-hbf-pool.per_stack_bandwidth_bytes_per_s",
+      "note": "default speed grade sg2 (params:hbf_grade_default); 1.536",
       "origin": "profile",
-      "source_key": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+      "source_key": "repo:docs/reference/placements.md",
       "status": "spec",
       "unit": "B/s per cube",
       "value": 1536000000000
     },
     {
-      "field": "a5-cxl.stack_capacity_bytes",
+      "field": "a5-hbf-pool.stack_capacity_bytes",
       "note": "Total Cube Size",
       "origin": "profile",
-      "source_key": "docs/HBF_OCP/ocp2026-hbf-architecture-specification-v0-7-0.txt",
+      "source_key": "repo:docs/reference/placements.md",
       "status": "spec",
       "unit": "B",
       "value": 549755813888
     },
     {
-      "field": "a5-cxl.link.bandwidth_bytes_per_s",
-      "note": "CXL 2.0 section 13. Gen5 x16 raw 64 GB/s per direction at 75% efficiency (midpoint of 60-90%) gives 48 GB/s aggregate. No static split between clients.",
+      "field": "a5-hbf-pool.link.bandwidth_bytes_per_s",
+      "note": "At 75% payload efficiency, 64 GB/s per direction gives 48 GB/s shared across clients.",
       "origin": "profile",
-      "source_key": "https://computeexpresslink.org/wp-content/uploads/2024/02/CXL-2.0-Specification.pdf#page=477",
-      "status": "scenario",
+      "source_key": "repo:docs/reference/placements.md",
+      "status": "assumed",
       "unit": "B/s",
       "value": 48000000000
     },
     {
-      "field": "a5-cxl.link.rtt_ns",
-      "note": "Assumed switched CXL.mem link round trip, excluding media service. No device measurement.",
+      "field": "a5-hbf-pool.link.rtt_ns",
+      "note": "Assumed shared pool round trip, excluding media service. No device measurement.",
       "origin": "profile",
       "source_key": "repo:docs/reference/placements.md",
       "status": "assumed",
@@ -98,8 +98,8 @@
       "value": 300
     },
     {
-      "field": "a5-cxl.link.shared_with_native",
-      "note": "Native HBM traffic does not use the CXL link.",
+      "field": "a5-hbf-pool.link.shared_with_native",
+      "note": "Native HBM traffic does not use the pool link.",
       "origin": "fallback",
       "source_key": "assumed:topology",
       "status": "assumed",
@@ -144,7 +144,7 @@
     },
     {
       "field": "hbm_cache.policy",
-      "note": "existing capacity-mode HBM frame cache uses second-chance CLOCK",
+      "note": "CLOCK replacement.",
       "origin": "fallback",
       "source_key": "repo:src/cuda_runtime/hbm_cache.cpp",
       "status": "assumed",

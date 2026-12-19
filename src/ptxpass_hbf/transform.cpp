@@ -867,6 +867,8 @@ std::string settle_log(const PtxMemoryOp& op, std::uint64_t id,
                      "    .reg .b32 " + ck + ", " + d + ";\n"
                      "    .reg .pred " + m + ", " + f + ";\n"
                      "    selp.u32 " + d + ", 0, 1, %hbfsim_slp_" + n + ";\n"
+                     + (!consume_target.empty() && !consume_slack
+                            ? "    or.b32 " + d + ", " + d + ", 2;\n" : std::string{}) +
                      "    {\n"
                      "    .param .b64 %hbfsim_skp0;\n"
                      "    .param .b64 %hbfsim_skp1;\n"
@@ -1630,7 +1632,7 @@ TransformResult transform_ptx(const TransformRequest& request)
                                           ++scratch_id, function_registers,
                                           request.fast_consume, request.fast_consume_slack,
                                           drain, request.fast_refetch ? function_name : std::string{},
-                                          request.fast_cache);
+                                          request.fast_cache || request.fast_interleaved);
                     continue;
                 }
                 if (const auto operation = parse_memory_op(line); operation) {
@@ -1638,7 +1640,8 @@ TransformResult transform_ptx(const TransformRequest& request)
                                       operation->opcode.starts_with("cp.async");
                     const bool hint = l2_on && l2_hintable(*operation, hint_copies);
                     // Cache claims need the tag lookup and miss predicate in settle_log.
-                    if (operation->kind == AccessKind::Read && !copy && !hint && !request.fast_cache) {
+                    if (operation->kind == AccessKind::Read && !copy && !hint && !request.fast_cache &&
+                        !request.fast_interleaved) {
                         // Ordinary load: issued before its bookkeeping.
                         output << settle_log_load(*operation, line, ++scratch_id, request.fast_consume,
                                                   request.fast_consume_slack, consume_share,
@@ -1656,7 +1659,7 @@ TransformResult transform_ptx(const TransformRequest& request)
                                              : copy               ? std::string{"%hbfsim_cw_cur"}
                                                                   : std::string{"%hbfsim_cw_ld"},
                                              request.fast_consume_slack, hint, request.fast_refetch,
-                                             request.request_bytes, request.fast_cache);
+                                             request.request_bytes, request.fast_cache || request.fast_interleaved);
                         ++result.coverage.rewritten_instructions;
                         result.modified = true;
                     }
@@ -1978,7 +1981,7 @@ TransformResult transform_ptx(const TransformRequest& request)
         if (settle_function && !settle_prologue_done && depth_before == 0 &&
             brace_depth > 0) {
             output << settle_prologue(!request.fast_consume ? 0 : request.fast_consume_slack ? 2 : 1,
-                                      function_registers, request.fast_cache);
+                                      function_registers, request.fast_cache || request.fast_interleaved);
             if (l2_on) {
                 output << l2_policy_prologue(request.l2_priority);
             }

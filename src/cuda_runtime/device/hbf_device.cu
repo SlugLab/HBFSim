@@ -2690,7 +2690,7 @@ __device__ __noinline__ std::uint64_t shared_link_delay(
 // Holding the whole descriptor through re-fetch lookup and link service
 // can push a 1,024-thread kernel over the register limit.
 __device__ __noinline__ std::uint64_t settle_transfer_delay(
-    const settle::Area* area, std::uint64_t request_word, std::uint64_t pages,
+    settle::Area* area, std::uint64_t grid, std::uint64_t request_word, std::uint64_t pages,
     std::uint64_t latency, std::uint64_t elapsed)
 {
     settle::Descriptor descriptor = area->descriptor;
@@ -2701,7 +2701,24 @@ __device__ __noinline__ std::uint64_t settle_transfer_delay(
             area->request_bandwidth, settle::request_bytes_of_word(request_word),
             descriptor.stack_transfer_ps);
     }
-    return settle::settle_delay_overlap_ns(descriptor, pages, latency, elapsed);
+    std::uint64_t busiest = 0;
+    if (descriptor.interleaved) {
+        auto* counts = area->stack_pages[grid % settle::kLaunchSlots];
+        std::uint64_t observed = 0;
+        for (std::uint32_t i = 0; i < descriptor.stacks; ++i) {
+            const auto count = device_load(&counts[i]);
+            observed += count;
+            busiest = hbfsim::arch::max_u64(busiest, count);
+            *reinterpret_cast<volatile std::uint64_t*>(&counts[i]) = 0;
+        }
+        if (observed == 0 || observed > pages) asm volatile("trap;");
+        (void)device_fetch_add(&area->totals.busiest_stack_pages, busiest);
+        // Re-fetch provides only a byte total. Keep the observed skew and
+        // distribute the extra transfers evenly across stacks.
+        const auto extra = pages - observed;
+        busiest += (extra + descriptor.stacks - 1) / descriptor.stacks;
+    }
+    return settle::settle_delay_overlap_ns(descriptor, pages, latency, elapsed, busiest);
 }
 
 // Runs in one thread: the last warp of a launch to finish.
@@ -2754,7 +2771,8 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     // functions keep settle_launch's own register count (the settled
     // kernel's count includes it).
     const bool cached = (area->descriptor.cache & settle::kDescriptorCacheOn) != 0;
-    const auto claim_ns = cached ? settle_launch_claim_ns(area, slot, resident) : 0;
+    const auto claim_ns = (cached || area->descriptor.interleaved)
+                              ? settle_launch_claim_ns(area, slot, resident) : 0;
     // Latency term: per wave of blocks, the largest latency of the warps
     // that claimed a page in it (fast_settle::wave_latency_sum_by); a wave
     // that found its pages fetched in this launch adds nothing. A grid of one
@@ -2858,7 +2876,7 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     // may still have outstanding work even when every page is already tagged.
     auto delay = pages == 0
                      ? (cached ? latency : 0)
-                     : settle_transfer_delay(area, request_word, transfer_pages, latency, elapsed);
+                     : settle_transfer_delay(area, grid, request_word, transfer_pages, latency, elapsed);
     // HBM cache: the launch's pages are its misses; account them in the pool
     // counters once per launch, as the per-access path accounts each demand
     // fill (fast_settle_cache.hpp).
@@ -3037,7 +3055,8 @@ extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter(std::u
                     : 0;
             if (area == nullptr || selector == 0 ||
                 ((registers & settle::kCacheEnterFlag) == 0 &&
-                 (area->descriptor.cache & settle::kDescriptorCacheOn) != 0)) {
+                 ((area->descriptor.cache & settle::kDescriptorCacheOn) != 0 ||
+                  area->descriptor.interleaved))) {
                 // No usable area, or a pool behind the HBM cache and a module
                 // built without the cache claim (it would charge every hit).
                 fault = 1;
@@ -3245,14 +3264,23 @@ extern "C" __device__ __noinline__ HbfsimSettleCacheResult __hbfsim_settle_cache
     const auto call_begin = gpu_time_ns();
     HbfsimSettleCacheResult result{miss_entry,
                                    static_cast<std::uint32_t>(settle::CacheClaimKind::Failed), 0};
-    const auto* area = reinterpret_cast<const settle::Area*>(static_cast<std::uintptr_t>(area_address));
+    // Bit 0: lookup-only lane. Bit 1: a consume-point wait needs an
+    // actual stack reservation in addition to the per-launch count.
+    const bool wait = (lookup & 2U) != 0;
+    lookup &= 1U;
+    auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(area_address));
     const auto cache_word =
         area != nullptr ? *reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor.cache) : 0;
     const auto table_address =
         area != nullptr ? *reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor.arch_table) : 0;
     const auto control_address = module_constant(&__hbfsim_control);
     const auto generation = module_constant(&__hbfsim_control_generation);
-    if (area != nullptr && ((cache_word & settle::kDescriptorCacheOn) == 0 || table_address == 0)) {
+    const bool striped = area != nullptr && area->descriptor.interleaved;
+    if (striped && lookup) {
+        result.entry = 0;
+        result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
+    } else if (area != nullptr && ((!striped && (cache_word & settle::kDescriptorCacheOn) == 0) ||
+                                   table_address == 0)) {
         result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
     } else if (area != nullptr && control_address != 0 && generation != 0) {
         // The range of the address: the device copy of the range table when
@@ -3279,6 +3307,23 @@ extern "C" __device__ __noinline__ HbfsimSettleCacheResult __hbfsim_settle_cache
             const auto pool = hbfsim::arch::select_pool(*table, range->reserved1);
             if (media.valid && media.bytes != 0 && pool.valid) {
                 hbfsim::arch::DeviceArchOps ops{};
+                if (striped) {
+                    const auto& d = area->descriptor;
+                    const auto stack = (media.logical_address / media.bytes) % d.stacks;
+                    ops.add64(&area->stack_pages[grid_epoch() % settle::kLaunchSlots][stack], 1);
+                    result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
+                    if (wait) {
+                        const auto now = gpu_time_ns();
+                        const auto arrival = (now - device_load(&area->totals.consume_base_ns)) * 1000;
+                        const auto step = hbfsim::arch::reserve_tail(
+                            ops, &area->stack_tail_ps[stack], arrival, d.stack_transfer_ps);
+                        result.entry = hbfsim::fast_latency::entry(hbfsim::arch::max_u64(
+                            hbfsim::fast_latency::latency_of(miss_entry),
+                            settle::ps_to_ns(step.end - arrival)));
+                    }
+                    result.reserved = static_cast<std::uint32_t>(gpu_time_ns() - call_begin);
+                    return result;
+                }
                 const auto claim = settle::cache_claim(ops, *table, pool.index,
                                                        media.logical_address / media.bytes, media.bytes,
                                                        gpu_time_ns(), miss_entry, false, lookup != 0);
@@ -3295,6 +3340,7 @@ extern "C" __device__ __noinline__ HbfsimSettleCacheResult __hbfsim_settle_cache
             }
         }
     }
+    if (striped && !lookup) asm volatile("trap;");  // no logical page mapping
     // The call's duration (ns) for the settle step's elapsed-time credit.
     const auto spent = gpu_time_ns() - call_begin;
     result.reserved = static_cast<std::uint32_t>(spent > 0xffffffffULL ? 0xffffffffULL : spent);
@@ -3377,7 +3423,8 @@ extern "C" __device__ __noinline__ HbfsimSettleView2 __hbfsim_settle_enter2(std:
             if (area == nullptr || selector == 0 ||
                 (mode == 1 && area->descriptor.has_link != 0) ||
                 ((registers & settle::kCacheEnterFlag) == 0 &&
-                 (area->descriptor.cache & settle::kDescriptorCacheOn) != 0)) {
+                 ((area->descriptor.cache & settle::kDescriptorCacheOn) != 0 ||
+                  area->descriptor.interleaved))) {
                 // No usable area, or a linked pool, whose round trip and link
                 // queue the wait variant does not model per page.
                 fault = 1;

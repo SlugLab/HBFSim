@@ -56,6 +56,7 @@ struct Choice {
     // The named profile's pool is behind the HBM cache: build the settle
     // module with the cache claim (TransformRequest::fast_cache).
     bool cache{false};
+    bool interleaved{false};
 };
 
 // Profile-level reason settle mode cannot model the profile, or nullptr.
@@ -206,18 +207,20 @@ inline Choice choose_from_environment()
     const char* impl = std::getenv("HBFSIM_FAST_IMPL");
     const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
     const char* refusal = nullptr;
-    bool cache = false;
+    bool cache = false, interleaved = false;
     if (profile != nullptr && *profile != '\0') {
         try {
             const auto loaded = load_profile(profile);
             refusal = profile_refusal(loaded);
             cache = profile_cache(loaded);
+            interleaved = loaded.pools.size() == 1 && loaded.pools.front().native_tsv_utilization.has_value();
         } catch (...) {
             refusal = "fast_profile_unreadable";
         }
     }
     auto choice = choose(impl, refusal, profile != nullptr && *profile != '\0');
     choice.cache = choice.settle && cache;
+    choice.interleaved = choice.settle && interleaved;
     return choice;
 }
 

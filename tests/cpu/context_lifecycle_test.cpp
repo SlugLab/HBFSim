@@ -237,7 +237,7 @@ int main(int argc, char** argv)
               &invalid_capacity, argv[1], &invalid) == HBFSIM_INVALID_ARGUMENT);
     CHECK(invalid == nullptr);
 
-    // Only Shared CXL requires a CUDA context and a shared pool. The
+    // Only the shared HBF pool requires a CUDA context and a shared pool. The
     // architecture ID must win even if the display name suggests otherwise.
     const auto renamed = report_dir / "renamed.json";
     auto open_renamed = [&](const char* id, const char* name) {
@@ -253,8 +253,8 @@ int main(int argc, char** argv)
         if (ctx) hbfsim_context_destroy(ctx);
         return status;
     };
-    CHECK(open_renamed("a5-cxl", "custom") == HBFSIM_INVALID_ARGUMENT);
-    CHECK(open_renamed("a4-cxl", "arch-a5-cxl") == HBFSIM_OK);
+    CHECK(open_renamed("a5-hbf-pool", "custom") == HBFSIM_INVALID_ARGUMENT);
+    CHECK(open_renamed("a4-interleaved", "arch-a5-hbf-pool") == HBFSIM_OK);
     CHECK(std::filesystem::remove(renamed));
 
     auto options = test_options("configs/profiles/nominal.json", report_dir);

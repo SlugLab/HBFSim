@@ -2,7 +2,7 @@
 
 **A fast HBF simulator that runs real LLM workloads on a real GPU.**
 
-**HBFSim v1.1:** see the [release notes](docs/releases/v1.1.0.md).
+[Current placements](docs/reference/placements.md) · [v1.1 release notes](docs/releases/v1.1.0.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -19,26 +19,26 @@ HBFSim is a platform for comprehensively evaluating High-Bandwidth Flash (**HBF*
 📄 [Our paper](https://arxiv.org/abs/2609.09800) \
 📝 [Open work in TODO.md](TODO.md)
 
-## What's new in v1.1
+## Choose an HBF placement
 
 Choose where HBF sits with `--placement`. Use a full name, a short word, or
 one letter. The default FAST path computes the stall at the first use of
 loaded data and applies the remaining delay on the GPU. Cached configurations
-track fills across launches. Two clients can share a CXL.mem link queue.
+track fills across launches. Two clients can share a link to an HBF pool.
 
 | Placement | Aliases | How the application uses memory |
 |---|---|---|
 | `daisy-chain` | `daisy`, `d` | HBM caches HBF pages. |
 | `side-by-side` | `side`, `s` | HBM and HBF hold different weights. |
 | `hbf-only` | `hbf`, `h` | HBF serves all selected weights. |
-| `cxl-direct` | `direct`, `c` | HBM misses go to a dedicated CXL.mem pool. |
-| `cxl-pool` | `pool`, `p` | Multiple clients share one switched CXL.mem pool. |
+| `interleaved` | `interleave`, `i` | HBM and HBF share TSVs within each stack. Consecutive 4 KiB pages rotate across stacks. |
+| `hbf-pool` | `pool`, `p` | Clients share a link to an external HBF pool. Each keeps its own HBM cache. |
 
 See the [placement guide](docs/reference/placements.md) and [timing modes](docs/perf/fast-timing-modes.md).
 The [v1.0 release notes](docs/releases/v1.0.0.md) preserve the earlier measurements.
 
 <details>
-<summary>Previous release · v1.0 results and limitations</summary>
+<summary>v1.0 results and limitations</summary>
 
 ## What's new in v1.0
 
@@ -276,7 +276,7 @@ The supported basic accesses include scalar and vector global loads/stores; unco
 
 After a real GPU issues a load, the GPU can keep executing instructions that do not depend on the load's result, and waits only when a consumer needs the data. If the simulator synchronously waits for the full simulated latency at the issue point of the load, the wait prevents the independent instructions after the load from executing early and changes the original overlap between computation and memory access.
 
-On the five placement profiles, the default FAST path records a modeled ready time and computes the remaining stall at first use. If an HBF read takes 10 µs and independent instructions cover 4 µs, the consumer has 6 µs left to wait. The default path accounts for those 6 µs and settles the delay at kernel exit. With `HBFSIM_FAST_CONSUME=wait`, the warp waits at first use and other warps can run. Use this mode on `side-by-side` and `hbf-only`. The [timing guide](docs/perf/fast-timing-modes.md) also covers `cp.async` groups and the per-access helper.
+On the five placement profiles, the default FAST path records a modeled ready time and computes the remaining stall at first use. If an HBF read takes 10 µs and independent instructions cover 4 µs, the consumer has 6 µs left to wait. The default path accounts for those 6 µs and settles the delay at kernel exit. With `HBFSIM_FAST_CONSUME=wait`, the warp waits at first use and other warps can run. Use this mode with unlinked profiles (`side-by-side`, `hbf-only` or `interleaved`). The [timing guide](docs/perf/fast-timing-modes.md) also covers `cp.async` groups and the per-access helper.
 
 The separate experimental device-future path requires `HBFSIM_ENABLE_TIMING_FUTURES=ON`, CUDA 13 and `sm_120`. See the [implementation notes](docs/52-main-gpu-thermal-integration/README.md).
 
@@ -291,7 +291,7 @@ The two modes share address registration, coverage rules, and profiles. In Capac
 
 > **The Capacity eviction path still has known correctness problems:** a frame may be reused before the GPU finishes consuming the frame, and rewriting dirty pages in place also violates the sequential programming constraint of HBF. Experiments that involve eviction or writes should first check the [defect description](docs/51-defect-review-and-fixes.md) and the [fix plan](TODO.md#correctness-and-fidelity). The published 110 GiB sparse-access validation did not go through the eviction path.
 
-Runtime prefetching is separate from the current default path: the repository has an offline prefetch-sensitivity model, built through `HBFSIM_ENABLE_EVAL_TOOLS`. For architecture-pool profiles, the launch gate exports `hbfsim_prefetch_async`, which reserves pool bandwidth and fills the modeled HBM cache for a registered span ([architecture pools](docs/reference/arch-pools.md)); the policies that decide what to prefetch exist only in the evaluation adapter `adapters/vllm/arch_placement.py` and have not run under vLLM. For details of capacity translation, see the [Capacity design](docs/skills/07-capacity-address-translation.md).
+Runtime prefetching is separate from the current default path: the repository has an offline prefetch-sensitivity model, built through `HBFSIM_ENABLE_EVAL_TOOLS`. For architecture-pool profiles, the launch gate exports `hbfsim_prefetch_async`, which reserves pool bandwidth and fills the modeled HBM cache for a registered span ([architecture pools](docs/reference/arch-pools.md)); the vLLM adapter in `adapters/vllm/arch_placement.py` selects experts to prefetch when a policy is enabled. For details of capacity translation, see the [Capacity design](docs/skills/07-capacity-address-translation.md).
 
 ### 4. Timing backends: the detailed reference path and the GPU-local fast path
 

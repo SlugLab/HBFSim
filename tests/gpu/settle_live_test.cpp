@@ -17,12 +17,15 @@
 
 #include <cuda.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
@@ -121,10 +124,13 @@ void run_case(Fixture& f, const Case& c)
         const auto elapsed_bound =
             static_cast<std::uint64_t>((gpu[1] > 0 ? gpu[1] : 1.0) * 1e6) + 50'000;
         DeviceTimingState before{};
-        Launch last{};
-        for (int repeat = 0; repeat < 3; ++repeat) {
+        // Check every launch. Use the median event time for the timing comparison
+        // so that one slow control launch cannot hide an otherwise correct wait.
+        struct Sample { double ms; std::uint64_t delay_ns; };
+        std::array<Sample, 5> samples{};
+        for (std::size_t repeat = 0; repeat < samples.size(); ++repeat) {
             ck(cuMemcpyDtoH(&before, f.state, sizeof(before)), "read state");
-            last = f.launch(mode, c.kernel, c.blocks, c.threads, args, c.smem);
+            const auto last = f.launch(mode, c.kernel, c.blocks, c.threads, args, c.smem);
             const auto tag = std::string(c.name) + "/" + name_of(mode) + "/" + std::to_string(repeat);
             expect(last.out == native.out, tag + ": output equals native");
             expect(last.record.pages == c.pages,
@@ -171,9 +177,13 @@ void run_case(Fixture& f, const Case& c)
             } else {
                 expect(realized == 0, tag + ": realized is 0");
             }
+            samples[repeat] = {last.gpu_ms, last.record.delay_ns};
         }
-        gpu[static_cast<int>(mode)] = last.gpu_ms;
-        applied_delay_ns = last.record.delay_ns;
+        auto mid = samples.begin() + samples.size() / 2;
+        std::nth_element(samples.begin(), mid, samples.end(),
+                         [](const Sample& a, const Sample& b) { return a.ms < b.ms; });
+        gpu[static_cast<int>(mode)] = mid->ms;
+        if (mode == RunMode::Apply) applied_delay_ns = mid->delay_ns;
     }
     const double delay_ms = applied_delay_ns / 1e6;
     const double added = gpu[2] - gpu[1];
@@ -532,6 +542,41 @@ void run_overlap(Fixture& f)
     cuStreamDestroy(own);
 }
 
+// Keep eight adjacent CUDA pages and their contents fixed. Register each
+// separately, with file offsets 0,1,... or 0,8,... to isolate TSV contention.
+void run_interleaved()
+{
+    auto profile = hbfsim::load_profile(std::filesystem::path(__FILE__).parent_path().parent_path()
+        .parent_path() / "configs/profiles/arch/a4-interleaved.json");
+    Fixture f(read_file(HBFSIM_SETTLE_LIVE_PTX), false, false, {}, false, false, false, true);
+    std::vector<std::pair<unsigned, unsigned>> ranges;
+    for (unsigned i = 0; i < 8; ++i) ranges.emplace_back(i, 1);
+    auto launch = [&](RunMode mode) {
+        return f.launch(mode, "settle_waves", 1, 256, {&f.data, &f.out});
+    };
+    const auto native = launch(RunMode::Native);
+    auto check = [&](unsigned stride, std::uint64_t bound) {
+        const auto pool = hbfsim::make_arch_pool_image(profile, kGeneration, 0).table.pools[0];
+        f.file_page_stride = stride;
+        f.configure({pool.read_latency_ns, pool.bandwidth_bytes_per_s, 0, 0, false, pool.stacks},
+                    false, fs::Mode::Apply, ranges);
+        const auto actual = launch(RunMode::Apply);
+        const auto& r = actual.record;
+        std::printf("interleaved stride=%u u=%.1f bound=%llu delay=%llu realized=%llu\n",
+                    stride, *profile.pools[0].native_tsv_utilization, (unsigned long long)bound,
+                    (unsigned long long)r.delay_ns, (unsigned long long)r.realized_ns);
+        expect(actual.out == native.out && r.pages == 8, "interleaved: native output and page count");
+        expect(r.delay_ns <= bound && r.delay_ns >= bound * 9 / 10 && r.realized_ns >= r.delay_ns,
+               "interleaved: selected TSV queue controls the applied delay");
+    };
+    check(8, 20'000);  // at peak bandwidth, the read latency dominates
+    profile.pools[0].bandwidth_bytes_per_s = 32'768'000;  // 1 ms per stack page before HBM
+    check(1, 2'000'000);
+    check(8, 16'000'000);
+    profile.pools[0].native_tsv_utilization = 0;
+    check(8, 8'000'000);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -721,6 +766,7 @@ int main(int argc, char** argv)
             run_case(f, {"l2last_gap", slow, {{0, 1024}, {2048, 1024}}, "settle_chain", 64, 256, 4,
                          1024, 4, 800'000});
         }
+        run_interleaved();
         run_refetch();
         run_request_bandwidth(read_file(HBFSIM_SETTLE_LIVE_PTX));
         json << "]";

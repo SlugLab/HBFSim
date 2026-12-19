@@ -751,6 +751,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             request.fast_consume=choice.settle && consume.consume;
             request.fast_consume_slack=request.fast_consume && consume.slack;
             request.fast_cache=choice.settle && choice.cache;
+            request.fast_interleaved=choice.interleaved;
             fast_impl_reason=choice.reason;
             if (request.fast_settle) {
                 // Native register counts for the settle waves: HBFSIM_PTXAS

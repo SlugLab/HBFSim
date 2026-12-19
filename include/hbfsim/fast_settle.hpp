@@ -108,7 +108,7 @@ struct alignas(64) Descriptor {
     std::uint32_t max_smem_per_sm;         // bytes; 0 = unknown (no limit)
     std::uint32_t reserved_smem_per_block; // bytes the driver keeps per block
     std::uint32_t max_regs_per_sm;         // 0 = unknown (no register limit)
-    std::uint32_t reserved0;
+    std::uint32_t interleaved;  // share each stack with native traffic
     // Consume variants: page service (low half) and per-page pool transfer
     // in ps (high half), fast_settle::consume_view (kConsumeViewOffset).
     std::uint64_t consume_view;
@@ -152,7 +152,8 @@ struct alignas(64) Totals {
     std::uint64_t consume_tail_ps;
     std::uint64_t consume_base_ns;
     std::uint64_t shared_mailboxes; // mapped LinkMailbox[kLaunchSlots] or 0
-    std::uint64_t reserved[6];
+    std::uint64_t busiest_stack_pages;  // sum of per-launch maxima
+    std::uint64_t reserved[5];
 };
 static_assert(sizeof(Totals) == 128);
 
@@ -333,6 +334,10 @@ struct alignas(64) Area {
     // each wave of a multi-wave grid (claim_bucket); the settling thread
     // reads and clears them.
     std::uint64_t wave_claim[kLaunchSlots][kWaveBuckets];
+    // Interleaved claims use the file-relative logical page, not the VA
+    // or a counter restarted at each CUDA registration.
+    std::uint64_t stack_pages[kLaunchSlots][arch::kMaxStacks];
+    std::uint64_t stack_tail_ps[arch::kMaxStacks];
 };
 
 // Words the consume variants use in the settle area: the pool queue end
@@ -548,13 +553,14 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t ps_to_ns(std::uint64_t ps) noexcept
 // trip, whichever is longer. Per-page times are kept in picoseconds
 // (stack_transfer_ps, link_transfer_ps) and rounded up once per launch.
 HBFSIM_SETTLE_HD constexpr std::uint64_t transfer_ns(const Descriptor& d,
-                                                     std::uint64_t pages) noexcept
+                                                     std::uint64_t pages,
+                                                     std::uint64_t busiest = 0) noexcept
 {
     if (pages == 0) {
         return 0;
     }
     const auto stacks = d.stacks == 0 ? 1U : d.stacks;
-    const auto per_stack = pages / stacks + (pages % stacks != 0 ? 1 : 0);
+    const auto per_stack = busiest ? busiest : pages / stacks + (pages % stacks != 0 ? 1 : 0);
     const auto media = d.stack_transfer_ps != 0
                            ? ps_to_ns(sat_mul64(per_stack, d.stack_transfer_ps))
                            : sat_mul64(per_stack, d.stack_transfer_ns);
@@ -583,12 +589,12 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t settle_delay_latency_ns(
 // delay = max(latency, transfer - elapsed).
 HBFSIM_SETTLE_HD constexpr std::uint64_t settle_delay_overlap_ns(
     const Descriptor& d, std::uint64_t pages, std::uint64_t latency,
-    std::uint64_t elapsed_ns) noexcept
+    std::uint64_t elapsed_ns, std::uint64_t busiest = 0) noexcept
 {
     if (pages == 0) {
         return 0;
     }
-    const auto transfer = transfer_ns(d, pages);
+    const auto transfer = transfer_ns(d, pages, busiest);
     return arch::max_u64(latency, transfer > elapsed_ns ? transfer - elapsed_ns : 0);
 }
 
@@ -742,6 +748,12 @@ inline Plan plan_page_states(const RangeSpan* ranges, std::size_t count,
     plan.shift = shift;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& r = ranges[i];
+        // Striped first touches must map a complete VA page to exactly
+        // one logical page. Partial registrations use the per-access helper.
+        if ((table.pools[plan.pool].flags & arch::kPoolInterleaved) != 0 &&
+            (r.base % page != 0 || r.length % page != 0)) {
+            return refuse("interleaved_requires_whole_pages");
+        }
         if ((r.base - begin) % page != 0) {
             ++plan.misaligned;
         }
@@ -850,7 +862,9 @@ inline bool describe(Descriptor& out, const Plan& plan,
                            pool.link_bandwidth_bytes_per_s),
                         time_scale)
             : 0;
-    d.consume_view = consume_view(d);
+    d.interleaved = (pool.flags & arch::kPoolInterleaved) != 0;
+    // Interleaved wait claims already reserve the selected stack's queue.
+    d.consume_view = d.interleaved ? consume_view(d) & 0xffffffffULL : consume_view(d);
     d.cache = descriptor_cache_word(plan.cache, plan.pool);
     out = d;
     return true;

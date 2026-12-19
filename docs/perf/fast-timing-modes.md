@@ -46,6 +46,9 @@ where
   stacks) x per-stack page transfer, P x link page transfer + link round
   trip). Per-page transfers are kept in picoseconds and rounded up once per
   launch (a3, 4 KiB at 1.536 TB/s: 2.667 ns per page, not 3 ns).
+  For [interleaved stacks](../reference/placements.md), the largest page
+  count on any stack replaces `ceil(P / stacks)`. The per-stack rate excludes
+  the bandwidth reserved for HBM traffic.
 - T_elapsed is the kernel's own run, from the entry of the first warp of
   block 0 to the settle step at the end of the launch.
 

@@ -162,6 +162,11 @@ void plan_counts_a_range_that_is_not_page_aligned()
     CHECK(plan.pages == 5);
     CHECK(plan.registered[1].first == 3);
     CHECK(plan.registered[1].second == 2);
+    auto table = a3_table();
+    table.pools[0].flags |= hbfsim::arch::kPoolInterleaved;
+    CHECK(!fs::plan_page_states(ranges.data(), ranges.size(), table, fs::kMaxStatePages).ok);
+    const fs::RangeSpan partial{kBase, 2048, 1, 4096, 0};
+    CHECK(!fs::plan_page_states(&partial, 1, table, fs::kMaxStatePages).ok);
 }
 
 void plan_refuses_what_settle_cannot_model()
@@ -363,6 +368,12 @@ void consume_cap_keeps_register_limited_occupancy()
 void settle_delay_overlaps_the_transfer_with_the_kernel()
 {
     const auto d = described(a3_table(), 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
+    // The busiest stripe, not the mean, determines an interleaved launch.
+    auto table = a3_table();
+    table.pools[0].stacks = 8;
+    const auto striped = described(table, 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
+    CHECK(fs::settle_delay_overlap_ns(striped, 1'000, 0, 0, 125) == 2'667);
+    CHECK(fs::settle_delay_overlap_ns(striped, 1'000, 0, 0, 900) == 19'201);
     // 1,000 pages: ceil(2,667,000 ps) = 2,667 ns of transfer.
     CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 0) == 2'667);
     CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 1'000) == 1'667);

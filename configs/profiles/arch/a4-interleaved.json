@@ -1,6 +1,6 @@
 {
-  "aggregate_bandwidth_bytes_per_s": 48000000000,
-  "capacity_bytes": 549755813888,
+  "aggregate_bandwidth_bytes_per_s": 1536000000000,
+  "capacity_bytes": 4398046511104,
   "channel_transfer_rate_mtps": 1600,
   "channel_width_bits": 8,
   "channels": 32,
@@ -9,27 +9,21 @@
   "hbfsim_arch": {
     "hbm_budget_bytes": 30532122624,
     "hbm_budget_fraction": 0.5,
-    "id": "a5-cxl",
-    "kind": "off_package",
-    "label": "A5-CXL",
+    "id": "a4-interleaved",
+    "kind": "interleaved",
+    "label": "A4-Interleaved",
     "legacy_approximation": {
       "aggregate_bandwidth_bytes_per_s": "min(pool, link)",
       "read_latency_ns": "pool read_latency_ns + link rtt_ns",
       "valid": "only as a single-pool approximation on builds without per-pool support"
     },
     "model": "qwen3-30b",
-    "name": "Shared HBF pool (CXL.mem switch)",
+    "name": "Interleaved",
     "native_reference": false,
     "overrides": {}
   },
-  "hbm_cache": {
-    "bytes": 30532120576,
-    "page_bytes": 4096,
-    "policy": "clock",
-    "ways": 16
-  },
-  "hbm_cache_bytes": 30532120576,
-  "name": "arch-a5-cxl",
+  "hbm_cache_bytes": 0,
+  "name": "arch-a4-interleaved",
   "page_bytes": 4096,
   "pages_per_block": 256,
   "planes_per_die": 4,
@@ -37,20 +31,16 @@
     {
       "bandwidth_bytes_per_s": 1536000000000,
       "id": 0,
-      "kind": "link_remote",
-      "link": {
-        "bandwidth_bytes_per_s": 48000000000,
-        "rtt_ns": 300,
-        "shared_with_native": false
-      },
+      "kind": "hbf",
+      "native_tsv_utilization": 0.5,
       "page_bytes": 4096,
       "read_latency_ns": 20000,
-      "stacks": 1
+      "stacks": 8
     }
   ],
   "program_latency_ns": 100000,
   "queue_depth": 128,
-  "read_latency_ns": 20300,
+  "read_latency_ns": 20000,
   "reference_sample_rate": 0.01,
   "reference_warmup_requests": 1024,
   "time_scale": 1,

@@ -20,7 +20,7 @@ neither the profile nor the timing model, so it chooses from the environment
 A profile settle models has architecture pools (one pool; any number of
 stacks, with or without a link) and the per-launch page filter
 (`charge_filter: per_launch_page`), with or without the HBM cache in front of
-the pool: `configs/profiles/arch/a2`, `a3` (no cache) and `a1`, `a4-cxl`, `a5-cxl`, `a4-pcie`,
+the pool: `configs/profiles/arch/a2`, `a3`, `a4-interleaved` (no cache) and `a1`, `a5-hbf-pool`, `a4-pcie`,
 `a4-nvlink`, `nvme-*` (HBM cache; the pass builds the module with the cache
 claim, manifest `"fast_cache": true`, section "Pools behind the HBM cache").
 For the others the pass emits the helper and writes the reason into
@@ -125,6 +125,11 @@ on top of it. Per-page transfers are kept in picoseconds and rounded up once
 per launch. The launch record keeps K (`chain`, below); the area totals keep
 the sum of the launches' L (`latency_ns`). All three timing modes and their
 options are described in [fast-timing-modes.md](fast-timing-modes.md).
+
+For `interleaved`, replace `ceil(P / stacks)` with the page count of the
+busiest stack. For example, logical pages 0 and 8 both use stack 0 in
+an eight-stack profile. Their transfers take two page times at the
+[bandwidth available to HBF](../reference/arch-pools.md).
 
 K is counted as follows. A thread's sequence is the number of pages it found
 untouched in this launch, in program order. A warp's is the longest of its
@@ -258,7 +263,7 @@ P x the pool's unscaled page service under the model provider.
 
 ## Pools behind the HBM cache
 
-The daisy chain (`a1`) fills HBM through the HBM-side I/O. The CXL pools (`a4-cxl`, `a5-cxl`), legacy
+The daisy chain (`a1`) fills HBM through the HBM-side I/O. The HBF pool (`a5-hbf-pool`), legacy
 off-package profiles (`a4-pcie`, `a4-nvlink`) and the NVMe calibration
 profiles (`nvme-*`) fill HBM through a link. The linked profiles support computed stall and plain settle. Set `HBFSIM_FAST_PROFILE` before rewriting the module so
 the pass can detect `hbm_cache` and enable the claim

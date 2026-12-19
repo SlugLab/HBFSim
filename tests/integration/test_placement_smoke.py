@@ -32,10 +32,12 @@ class PublicSmoke(unittest.TestCase):
     def test_registered_suffix(self):
         sys.path.insert(0, str(ROOT / "scripts/smoke"))
         try:
-            from fused_moe import routed_pages
+            from fused_moe import resident_experts, routed_pages
         finally:
             sys.path.pop(0)
         # Experts 0..63 are in HBM. Repeated routes to expert 64 count once.
+        for name, resident in (("a2", 64), ("a4-interleaved", 64), ("a5-hbf-pool", 0)):
+            self.assertEqual(resident_experts(name, 128, 0.5), resident)
         routes = [[0, 64], [64, 127]]
         self.assertEqual(routed_pages(routes, 64, 8192, 4096), 4)
         self.assertEqual(routed_pages(routes, 0, 8192, 4096), 6)

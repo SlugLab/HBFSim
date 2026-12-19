@@ -276,7 +276,7 @@ namespace hbfsim
                                  "program_latency_ns", "bandwidth_bytes_per_s",
                                  "stacks", "page_bytes", "capacity_bytes",
                                  "hbm_cached", "link", "read_latency_provider",
-                                 "bandwidth_by_request_bytes"},
+                                 "bandwidth_by_request_bytes", "native_tsv_utilization"},
                                 "pool");
             const auto &id = entry.at("id");
             if (!id.is_number_integer() || id.get<std::int64_t>() < 0 ||
@@ -292,6 +292,13 @@ namespace hbfsim
                 entry.value("program_latency_ns", profile.program_latency_ns);
             pool.bandwidth_bytes_per_s =
                 entry.at("bandwidth_bytes_per_s").get<std::uint64_t>();
+            if (entry.contains("native_tsv_utilization"))
+            {
+                const auto &u = entry.at("native_tsv_utilization");
+                if (!u.is_number())
+                    throw ProfileError("native_tsv_utilization must be a number in [0, 1)");
+                pool.native_tsv_utilization = u.get<double>();
+            }
             pool.stacks = entry.value("stacks", std::uint32_t{1});
             pool.page_bytes = entry.value("page_bytes", profile.page_bytes);
             pool.capacity_bytes =
@@ -493,6 +500,15 @@ namespace hbfsim
                     throw ProfileError(
                         "pool bandwidth_bytes_per_s must be greater than zero");
                 }
+                if (pool.native_tsv_utilization)
+                {
+                    const auto u = *pool.native_tsv_utilization;
+                    if (!(u >= 0 && u < 1) || pool.bandwidth_bytes_per_s * (1.0L - u) < 1)
+                        throw ProfileError("native_tsv_utilization must leave positive bandwidth");
+                    if (pool.kind != arch::PoolKind::Hbf || pool.link || profile.arch_hbm_cache ||
+                        !pool.bandwidth_by_request_bytes.empty())
+                        throw ProfileError("shared TSVs require a fixed-bandwidth uncached HBF pool");
+                }
                 if (pool.stacks == 0 || pool.stacks > arch::kMaxStacks)
                 {
                     throw ProfileError("pool stacks must be in [1, 16]");
@@ -594,7 +610,7 @@ namespace hbfsim
         return load_profile(path, nullptr);
     }
 
-    Profile load_profile(const std::filesystem::path &path, bool *shared_cxl)
+    Profile load_profile(const std::filesystem::path &path, bool *shared_hbf_pool)
     {
         std::ifstream input(path);
         if (!input)
@@ -678,12 +694,12 @@ namespace hbfsim
             }
             parse_arch_pools(document, profile);
             validate_profile(profile);
-            if (shared_cxl)
+            if (shared_hbf_pool)
             {
                 const auto arch = document.find("hbfsim_arch");
-                *shared_cxl = arch == document.end()
-                    ? profile.name == "arch-a5-cxl" || profile.name == "arch-a5-cxl-floor"
-                    : arch->contains("id") && arch->at("id") == "a5-cxl";
+                *shared_hbf_pool = arch == document.end()
+                    ? profile.name == "arch-a5-hbf-pool" || profile.name == "arch-a5-hbf-pool-floor"
+                    : arch->contains("id") && arch->at("id") == "a5-hbf-pool";
             }
             return profile;
         }
@@ -887,6 +903,14 @@ namespace hbfsim
             params.page_bytes = pool.page_bytes;
             params.kind = static_cast<std::uint32_t>(pool.kind);
             params.flags = arch::kPoolPresent;
+            if (pool.native_tsv_utilization)
+            {
+                // One-way reservation: only HBF sees the residual bandwidth.
+                // Both the per-access helper and settle read this pool image.
+                params.flags |= arch::kPoolInterleaved;
+                params.bandwidth_bytes_per_s = static_cast<std::uint64_t>(
+                    pool.bandwidth_bytes_per_s * (1.0L - *pool.native_tsv_utilization));
+            }
             if (pool.link)
             {
                 params.flags |= arch::kPoolHasLink;

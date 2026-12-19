@@ -69,6 +69,7 @@ struct Pool {
     std::uint64_t link_rtt_ns{0};
     std::uint64_t link_bandwidth{0};
     bool link_shared{false};
+    std::uint32_t interleaved_stacks{0};
 };
 namespace fl = hbfsim::fast_latency;
 
@@ -149,6 +150,7 @@ struct Fixture {
     };
     std::vector<RefetchSpec> refetch_entries;
     CUdeviceptr owners{};
+    std::uint32_t file_page_stride{1};
     // request_bytes: TransformRequest::request_bytes (measure the request
     // size of each claim); configure() writes request_table into the area.
     fs::RequestBandwidth request_table{};
@@ -162,7 +164,8 @@ struct Fixture {
     // (TransformRequest::fast_cache).
     explicit Fixture(const std::string& ptx, bool consume = false, bool slack = false,
                      const std::string& l2_priority = {}, bool with_refetch = false,
-                     bool request_bytes = false, bool cache_module = false)
+                     bool request_bytes = false, bool cache_module = false,
+                     bool interleaved = false)
         : refetch(with_refetch)
     {
         ck(cuModuleLoadData(&native, ptx.c_str()), "load native PTX");
@@ -175,6 +178,7 @@ struct Fixture {
         request.fast_refetch = with_refetch;
         request.request_bytes = request_bytes;
         request.fast_cache = cache_module;
+        request.fast_interleaved = interleaved;
 #if defined(HBFSIM_SETTLE_LIVE_PTXAS)
         request.ptxas = HBFSIM_SETTLE_LIVE_PTXAS;
 #endif
@@ -226,6 +230,10 @@ struct Fixture {
         t.pools[0].page_bytes = kPage;
         t.pools[0].kind = static_cast<std::uint32_t>(hbfsim::arch::PoolKind::Hbf);
         t.pools[0].flags = hbfsim::arch::kPoolPresent;
+        if (pool.interleaved_stacks) {
+            t.pools[0].flags |= hbfsim::arch::kPoolInterleaved;
+            t.pools[0].stacks = pool.interleaved_stacks;
+        }
         if (pool.link_bandwidth != 0) {
             t.pools[0].flags |= hbfsim::arch::kPoolHasLink |
                                 (pool.link_shared ? hbfsim::arch::kPoolSharedWithNative : 0U);
@@ -290,7 +298,7 @@ struct Fixture {
             r = {};
             r.base = data + std::uint64_t{ranges[i].first} * kPage;
             r.length = std::uint64_t{ranges[i].second} * kPage;
-            r.file_offset = std::uint64_t{ranges[i].first} * kPage;
+            r.file_offset = std::uint64_t{ranges[i].first} * kPage * file_page_stride;
             r.range_id = static_cast<std::uint32_t>(i + 1);
             r.mode = 1;
             r.permissions = 1;

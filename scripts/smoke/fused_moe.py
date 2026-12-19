@@ -9,6 +9,11 @@ import random
 import sys
 
 
+def resident_experts(arch, count, fraction):
+    """The static placements keep a prefix of the experts in HBM."""
+    return int(count * fraction) if arch in ("a2", "a4-interleaved") else 0
+
+
 def routed_pages(routes, resident, expert_bytes, page_bytes):
     """Count distinct registered pages relative to the start of the HBF suffix."""
     pages = set()
@@ -57,8 +62,8 @@ def run(mode, config, report):
         profile = resolve_profile(os.environ["HBFSIM_PLACEMENT"], os.environ["HBFSIM_FAST_PROFILE"])
         placement = json.loads(Path(profile).read_text())
         page_bytes = placement["pools"][0]["page_bytes"]
-        if placement["hbfsim_arch"]["id"] == "a2":
-            resident = int(experts * hbm_budget_fraction(profile))
+        resident = resident_experts(placement["hbfsim_arch"]["id"], experts,
+                                    hbm_budget_fraction(profile))
 
     binder = None
     with suppress_static_fatbin_scan(instrumented):

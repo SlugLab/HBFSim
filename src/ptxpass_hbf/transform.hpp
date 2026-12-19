@@ -40,6 +40,8 @@ struct TransformRequest {
     // a pool request counts as a page. The enter call carries
     // fast_settle::kCacheEnterFlag.
     bool fast_cache{false};
+    // Use the same first-touch hook for logical-page lookup without caching.
+    bool fast_interleaved{false};
     // With fast_settle: L2 eviction priority of loads that read a registered
     // (HBF) page: "" or "unchanged" (nothing emitted), "normal", "first",
     // "last" (createpolicy.fractional.L2::evict_<p> + .L2::cache_hint).

@@ -618,7 +618,8 @@ GateDecision CoverageGate::check_launch(const KernelLaunch& launch) const
         const char* raw = std::getenv("HBFSIM_PLACEMENT");
         const std::string_view placement = raw ? raw : "";
         const bool split =
-            (placement == "side-by-side" || placement == "side" || placement == "s") &&
+            (placement == "side-by-side" || placement == "side" || placement == "s" ||
+             placement == "interleaved" || placement == "interleave" || placement == "i") &&
             manifest && manifest->instrumented && !manifest->cubin_only &&
             manifest->unsupported_parameters.empty() &&
             std::ranges::any_of(ranges_, [](const AddressRange& range) {

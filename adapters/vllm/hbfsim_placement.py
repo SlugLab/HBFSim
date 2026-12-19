@@ -9,9 +9,10 @@ _OPTIONS = (
     ("daisy-chain", "daisy", "d", "a1"),
     ("side-by-side", "side", "s", "a2"),
     ("hbf-only", "hbf", "h", "a3"),
-    ("cxl-direct", "direct", "c", "a4-cxl"),
-    ("cxl-pool", "pool", "p", "a5-cxl"),
+    ("interleaved", "interleave", "i", "a4-interleaved"),
+    ("hbf-pool", "pool", "p", "a5-hbf-pool"),
 )
+STATIC = ("side-by-side", "interleaved")
 PROFILES = {name: arch for name, _, _, arch in _OPTIONS}
 _ALIASES = {alias: name for name, word, short, _ in _OPTIONS
             for alias in (name, word, short)}
@@ -44,7 +45,7 @@ def add_argument(parser, *, allow_all=False):
 
 
 def hbm_budget_fraction(profile):
-    """Fraction of selected bytes kept in HBM by a direct side-by-side run."""
+    """Fraction of selected bytes kept in HBM by static placement."""
     if not profile:
         return 0.5
     arch = json.loads(Path(profile).read_text())["hbfsim_arch"]
@@ -64,8 +65,8 @@ def resolve_profile(name, profile=None, *, environ=None, launch=True):
         raise ValueError(f"placement {name} requires a {arch} profile, got {path}")
     if launch:
         pool = env.get("HBFSIM_SHARED_POOL")
-        if name == "cxl-pool" and not (pool and Path(pool).is_absolute()):
-            raise ValueError("placement cxl-pool needs an absolute HBFSIM_SHARED_POOL path")
-        if name != "cxl-pool" and pool:
-            raise ValueError("HBFSIM_SHARED_POOL applies only to placement cxl-pool")
+        if name == "hbf-pool" and not (pool and Path(pool).is_absolute()):
+            raise ValueError("placement hbf-pool needs an absolute HBFSIM_SHARED_POOL path")
+        if name != "hbf-pool" and pool:
+            raise ValueError("HBFSIM_SHARED_POOL applies only to placement hbf-pool")
     return str(path)

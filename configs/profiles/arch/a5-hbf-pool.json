@@ -9,16 +9,16 @@
   "hbfsim_arch": {
     "hbm_budget_bytes": 30532122624,
     "hbm_budget_fraction": 0.5,
-    "id": "a4-cxl",
+    "id": "a5-hbf-pool",
     "kind": "off_package",
-    "label": "A4-CXL",
+    "label": "A5-HBF-Pool",
     "legacy_approximation": {
       "aggregate_bandwidth_bytes_per_s": "min(pool, link)",
       "read_latency_ns": "pool read_latency_ns + link rtt_ns",
       "valid": "only as a single-pool approximation on builds without per-pool support"
     },
     "model": "qwen3-30b",
-    "name": "Off-package HBF (CXL.mem)",
+    "name": "Shared HBF pool",
     "native_reference": false,
     "overrides": {}
   },
@@ -29,7 +29,7 @@
     "ways": 16
   },
   "hbm_cache_bytes": 30532120576,
-  "name": "arch-a4-cxl",
+  "name": "arch-a5-hbf-pool",
   "page_bytes": 4096,
   "pages_per_block": 256,
   "planes_per_die": 4,
@@ -40,7 +40,7 @@
       "kind": "link_remote",
       "link": {
         "bandwidth_bytes_per_s": 48000000000,
-        "rtt_ns": 200,
+        "rtt_ns": 300,
         "shared_with_native": false
       },
       "page_bytes": 4096,
@@ -50,7 +50,7 @@
   ],
   "program_latency_ns": 100000,
   "queue_depth": 128,
-  "read_latency_ns": 20200,
+  "read_latency_ns": 20300,
   "reference_sample_rate": 0.01,
   "reference_warmup_requests": 1024,
   "time_scale": 1,

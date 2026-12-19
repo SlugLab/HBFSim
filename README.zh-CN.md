@@ -2,7 +2,7 @@
 
 **一个在真实 GPU 上运行真实 LLM 负载的快速 HBF 模拟器。**
 
-**HBFSim v1.1：**详见[版本说明](docs/releases/v1.1.0.md)。
+[当前放置方式](docs/reference/placements.md) · [v1.1 发布说明](docs/releases/v1.1.0.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -19,22 +19,22 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 📄 [我们的论文](https://arxiv.org/abs/2609.09800) \
 📝 [TODO.md 里还没做完的工作](TODO.md)
 
-## v1.1 新增内容
+## 选择 HBF 放置方式
 
-用 `--placement` 选择 HBF 的放置方式，可以输入全名、短名或单个字母。默认快速路径在首次使用数据时计算还需等待多久，在 GPU 上补足延迟。缓存状态跨内核保留，两个进程还可以共享同一条 CXL.mem 链路的带宽。
+用 `--placement` 选择 HBF 的放置方式，可以输入全名、短名或单个字母。默认快速路径在首次使用数据时计算还需等待多久，在 GPU 上补足延迟。启用缓存时，缓存状态跨内核保留。两个进程还可以共享通往 HBF 池的链路。
 
 | 放置方式 | 短名 | 数据如何存放 |
 |---|---|---|
 | `daisy-chain` | `daisy`、`d` | HBM 和 HBF 串接，HBM 缓存 HBF 页。 |
 | `side-by-side` | `side`、`s` | HBM 和 HBF 并排，分别存放不同权重。 |
 | `hbf-only` | `hbf`、`h` | 选中的权重全部放在封装内的 HBF。 |
-| `cxl-direct` | `direct`、`c` | HBM 未命中时访问直连的 CXL.mem 池。 |
-| `cxl-pool` | `pool`、`p` | 多个客户端经交换机访问同一 CXL.mem 池。 |
+| `interleaved` | `interleave`、`i` | 每个栈内的 HBM 和 HBF 共享硅通孔（TSV），连续的 4 KiB 页轮流映射到各栈。 |
+| `hbf-pool` | `pool`、`p` | 多个客户端共享通往外部 HBF 池的链路，各自保留独立的 HBM 缓存。 |
 
-详见[放置方式](docs/reference/placements.md)和[计时模式](docs/perf/fast-timing-modes.md)。上一版的功能和测量记录见 [v1.0 发布说明](docs/releases/v1.0.0.md)。
+详见[放置方式](docs/reference/placements.md)和[计时模式](docs/perf/fast-timing-modes.md)。早期功能和测量记录见 [v1.0 发布说明](docs/releases/v1.0.0.md)。
 
 <details>
-<summary>上一版 v1.0 的测量记录与适用范围</summary>
+<summary>v1.0 的测量记录与适用范围</summary>
 
 ## v1.0 新增内容
 
@@ -259,7 +259,7 @@ HBFSim 使用派生自 **bpftime / eGPU** 的拦截路径，自动改写受支�
 
 真实 GPU 发出 load 后，可以继续执行不依赖该结果的指令，直到消费者需要数据时才等待。若在 load 发射点同步等完整段模拟延迟，就会阻止这些独立指令提前执行，改变原本的计算与访存重叠。
 
-在五种放置中，默认快速路径记录数据的预计就绪时间，在首次使用时计算剩余停顿。假设一次 HBF 读取需要 10 µs，独立计算已用掉 4 µs，首次使用时还差 6 µs。默认路径记下这 6 µs，在内核退出时结算。对 `side-by-side` 和 `hbf-only`，还可以设置 `HBFSIM_FAST_CONSUME=wait`，让当前 warp 在首次使用时等待，其他 warp 继续执行。`cp.async` 分组和逐次访存路径见[计时指南](docs/perf/fast-timing-modes.md)。
+在五种放置中，默认快速路径记录数据的预计就绪时间，在首次使用时计算剩余停顿。假设一次 HBF 读取需要 10 µs，独立计算已用掉 4 µs，首次使用时还差 6 µs。默认路径记下这 6 µs，在内核退出时结算。对不经过外部或串接链路的 `side-by-side`、`hbf-only` 和 `interleaved`，还可以设置 `HBFSIM_FAST_CONSUME=wait`，让当前 warp 在首次使用时等待，其他 warp 继续执行。`cp.async` 分组和逐次访存路径见[计时指南](docs/perf/fast-timing-modes.md)。
 
 另有一条使用 device future 的实验路径，需要 `HBFSIM_ENABLE_TIMING_FUTURES=ON`、CUDA 13 和 `sm_120`。详见[实现说明](docs/52-main-gpu-thermal-integration/README.md)。
 
@@ -274,7 +274,7 @@ HBFSim 使用派生自 **bpftime / eGPU** 的拦截路径，自动改写受支�
 
 > **Capacity 淘汰路径仍有已知正确性问题：** frame 可能在 GPU 消费完成前被复用，脏页原地重写也不符合 HBF 的顺序编程约束。涉及淘汰或写入的实验应先核对[缺陷说明](docs/51-defect-review-and-fixes.md)与[修复计划](TODO.md#correctness-and-fidelity)。已公开的 110 GiB 稀疏访问验证未经过淘汰路径。
 
-运行时预取与当前默认路径分开：仓库已有离线预取敏感性模型，通过 `HBFSIM_ENABLE_EVAL_TOOLS` 构建；论文描述的运行时预取尚未进入 `main`。容量转换细节见 [Capacity 设计](docs/skills/07-capacity-address-translation.md)。
+运行时预取与当前默认路径分开：仓库已有离线预取敏感性模型，通过 `HBFSIM_ENABLE_EVAL_TOOLS` 构建；启用预取策略后，vLLM 适配器 `adapters/vllm/arch_placement.py` 选择要预取的专家。对带 HBM 缓存的[架构池](docs/reference/arch-pools.md)，`hbfsim_prefetch_async` 为指定范围预留带宽并填充缓存。容量转换细节见 [Capacity 设计](docs/skills/07-capacity-address-translation.md)。
 
 ### 4. 时序后端：详细参考路径与 GPU 本地快速路径
 

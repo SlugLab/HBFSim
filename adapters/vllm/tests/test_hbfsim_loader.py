@@ -556,11 +556,11 @@ def test_deferred_registration_refuses_the_strict_policy(tmp_path):
 
 
 def test_placement_selects_profile_and_fast_timing(tmp_path, monkeypatch):
-    monkeypatch.setenv("HBFSIM_PLACEMENT", "c")
+    monkeypatch.setenv("HBFSIM_PLACEMENT", "i")
     monkeypatch.setenv("HBFSIM_FAST_PROFILE", "")
     chosen = loader_module.TimingConfig.from_mapping({"report_dir": str(tmp_path)})
-    assert pathlib.Path(chosen.profile_path).name == "a4-cxl.json"
-    assert loader_module.os.environ["HBFSIM_PLACEMENT"] == "cxl-direct"
+    assert pathlib.Path(chosen.profile_path).name == "a4-interleaved.json"
+    assert loader_module.os.environ["HBFSIM_PLACEMENT"] == "interleaved"
     assert chosen.timing_model == "fast"
     assert loader_module.os.environ["HBFSIM_FAST_PROFILE"] == chosen.profile_path
 

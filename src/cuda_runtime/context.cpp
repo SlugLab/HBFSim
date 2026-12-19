@@ -673,6 +673,7 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
             << "  \"stack_transfer_ps\": " << d.stack_transfer_ps << ",\n"
             << "  \"wait_cap_ns\": " << d.wait_cap_ns << ",\n"
             << "  \"stacks\": " << d.stacks << ",\n"
+            << "  \"busiest_stack_pages\": " << t.busiest_stack_pages << ",\n"
             << "  \"sm_count\": " << d.sm_count << ",\n"
             << "  \"max_threads_per_sm\": " << d.max_threads_per_sm << ",\n"
             << "  \"max_blocks_per_sm\": " << d.max_blocks_per_sm << ",\n"
@@ -1921,9 +1922,9 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         return HBFSIM_INVALID_ARGUMENT;
     }
     hbfsim::Profile profile;
-    bool shared_cxl = false;
+    bool shared_hbf_pool = false;
     try {
-        profile = hbfsim::load_profile(options->profile_path, &shared_cxl);
+        profile = hbfsim::load_profile(options->profile_path, &shared_hbf_pool);
     } catch (const hbfsim::ProfileError&) {
         return HBFSIM_INVALID_ARGUMENT;
     }
@@ -1934,15 +1935,15 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         return HBFSIM_INVALID_ARGUMENT;
     }
     const auto* shared = std::getenv("HBFSIM_SHARED_POOL");
-    if (shared_cxl) {
+    if (shared_hbf_pool) {
         if (!shared || shared[0] != '/' || !register_with_cuda ||
             hbfsim::fast_impl::profile_refusal(profile) || !profile.pools.front().link ||
             !hbfsim::fast_impl::choose_from_environment().settle) {
-            std::fprintf(stderr, "HBFSim: a5-cxl requires FAST settle and an absolute HBFSIM_SHARED_POOL path\n");
+            std::fprintf(stderr, "HBFSim: a5-hbf-pool requires FAST settle and an absolute HBFSIM_SHARED_POOL path\n");
             return HBFSIM_INVALID_ARGUMENT;
         }
     } else if (shared && *shared) {
-        std::fprintf(stderr, "HBFSim: HBFSIM_SHARED_POOL requires a5-cxl\n");
+        std::fprintf(stderr, "HBFSim: HBFSIM_SHARED_POOL requires a5-hbf-pool\n");
         return HBFSIM_INVALID_ARGUMENT;
     }
     const auto executable = resolve_executable(daemon_path);
@@ -2845,6 +2846,15 @@ extern "C" int hbfsim_register_device(
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
     if (!context->cuda_registered || context->device_control == nullptr) {
         return HBFSIM_CUDA_ERROR;
+    }
+    if (context->profile && context->profile->pools.size() == 1 &&
+        context->profile->pools.front().native_tsv_utilization &&
+        (reinterpret_cast<std::uintptr_t>(device_ptr) % context->profile->page_bytes != 0 ||
+         length % context->profile->page_bytes != 0) &&
+        hbfsim::fast_impl::choose_from_environment().settle) {
+        std::fprintf(stderr, "HBFSim: interleaved settle requires whole aligned pages, "
+                             "use HBFSIM_FAST_IMPL=helper for partial ranges\n");
+        return HBFSIM_INVALID_ARGUMENT;
     }
     const auto validation = hbfsim::runtime::validate_device_range_with_cuda(
         context->cuda_context, context->device_ordinal, device_ptr, length);

@@ -13,7 +13,7 @@ smoke uses seeded tensors shaped like one Qwen3-30B-A3B expert layer. It needs
 no model download. To run just one placement or also check real generation, use
 
 ```bash
-./scripts/deploy.sh --placement side-by-side
+./scripts/deploy.sh --placement interleaved
 ./scripts/deploy.sh --qwen /models/Qwen3-30B-A3B
 ```
 
@@ -37,28 +37,33 @@ and enough VRAM for BF16 weights and the vLLM workspace.
 | `daisy-chain` | `daisy` | `d` | `a1` | HBM caches HBF pages. A miss fills the cache over the HBM interface. |
 | `side-by-side` | `side` | `s` | `a2` | HBM and HBF hold different weights. The default split keeps half the selected bytes in HBM. |
 | `hbf-only` | `hbf` | `h` | `a3` | Every selected weight resides in the in-package HBF pool. |
-| `cxl-direct` | `direct` | `c` | `a4-cxl` | An HBM miss goes to a dedicated CXL.mem pool. |
-| `cxl-pool` | `pool` | `p` | `a5-cxl` | Clients share the bandwidth of a switched CXL.mem pool. |
+| `interleaved` | `interleave` | `i` | `a4-interleaved` | HBM and HBF share TSVs within each stack. Consecutive 4 KiB HBF pages rotate across stacks. |
+| `hbf-pool` | `pool` | `p` | `a5-hbf-pool` | Each client has its own HBM cache. Misses use the shared link to an external HBF pool. |
 
 `--placement` overrides `HBFSIM_PLACEMENT`. Omitting both runs all five.
+Profiles live in `configs/profiles/arch/<profile>.json`. To check a name and
+its path without launching a GPU workload, run
+`python3 scripts/placement.py --placement i`. It resolves to `a4-interleaved.json`. The two static placements,
+`side-by-side` and `interleaved`, keep half of the selected weight bytes in HBM
+by default. See the [placement guide](../reference/placements.md) for the mapping.
 The all-HBM baseline is the native reference. NVMe profiles are calibration
-inputs. Both CXL profiles use load/store semantics. The smoke does not issue
-block I/O or require a physical CXL endpoint.
+inputs. The smoke test issues GPU loads and requires no physical HBF device.
 
 Each placement uses FAST with computed stall, the default consume policy.
 The [timing modes](fast-timing-modes.md) describe consumer waits and the
-per-access comparison path. For `cxl-pool` the smoke allocates a fresh local pool file
+per-access comparison path. For `hbf-pool` the smoke allocates a fresh local pool file
 for each control and nominal run. This checks one client. To exercise contention,
 give the concurrent clients the same absolute `HBFSIM_SHARED_POOL` path in
-a private local directory and select `cxl-pool` in each client. Use a new file for each
+a private local directory and select `hbf-pool` in each client. Use a new file for each
 independent trial.
 
 ## Results and reruns
 
-See [shared-link accounting](shared-cxl.md) for the two-client test.
+See [shared-link accounting](shared-hbf-pool.md) for the two-client test.
 
 The script prints the results directory and a pass/fail table, writes
-`summary.json`, and returns nonzero on a failed check. Inspect each cell's
+`summary.json` with one entry per placement and workload (e.g.,
+`interleaved/k0`), and returns nonzero on a failed check. Inspect each cell's
 `run.log` and raw JSON for details. Native runs populate the Triton cache.
 Each instrumented run gets a separate copy of that native cache and stages
 its own rewritten PTX. The script compares both zero-injected and nominal

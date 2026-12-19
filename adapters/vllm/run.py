@@ -173,13 +173,14 @@ def parse_args() -> argparse.Namespace:
         try:
             args.placement = choice.selected(args.placement)
             # Older matrices pass only the per-cell config and FAST profile.
-            # Split A2 tensors still need the gate to inspect indexed accesses.
+            # Split tensors still need the gate to inspect indexed accesses.
             if (args.placement is None and args.hbf_timing_model == "fast" and
                     os.environ.get("HBFSIM_ARCH_CONFIG") and os.environ.get("HBFSIM_FAST_PROFILE")):
                 import arch_placement
                 config = arch_placement.load_config()
-                if config.get("arch") == "a2" and config["placement"]["policy"] == "static_hot":
-                    args.placement = "side-by-side"
+                static = {choice.PROFILES[name]: name for name in choice.STATIC}
+                if config.get("arch") in static and config["placement"]["policy"] == "static_hot":
+                    args.placement = static[config["arch"]]
                     args.profile = args.profile or os.environ["HBFSIM_FAST_PROFILE"]
             if args.placement:
                 args.profile = choice.resolve_profile(args.placement, args.profile)

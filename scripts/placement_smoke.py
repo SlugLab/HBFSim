@@ -24,7 +24,8 @@ def page_service_ns(pool):
     """Unloaded one-page service, independent of the exposed stall and overlap."""
     def transfer(bandwidth, stacks=1):
         return (pool["page_bytes"] * stacks * 10**9 + bandwidth - 1) // bandwidth
-    ns = max(pool["read_latency_ns"], transfer(pool["bandwidth_bytes_per_s"], pool["stacks"]))
+    bandwidth = int(pool["bandwidth_bytes_per_s"] * (1 - pool.get("native_tsv_utilization", 0)))
+    ns = max(pool["read_latency_ns"], transfer(bandwidth, pool["stacks"]))
     link = pool.get("link")
     if link:
         ns += transfer(link["bandwidth_bytes_per_s"]) + link["rtt_ns"]
@@ -37,9 +38,9 @@ def check_binding(arch, receipt):
     resident = receipt["resident_bytes"]
     require(0 < receipt["registered_bytes"] == total - resident,
             "invalid registered HBF byte count")
-    if arch == "a2":
+    if arch in ("a2", "a4-interleaved"):
         require(receipt["policy"] == "static_hot" and 0 < resident < total,
-                "side-by-side must split the selected weights between HBM and HBF")
+                "static placement must split the selected weights between HBM and HBF")
     else:
         require(receipt["policy"] == "all" and resident == 0,
                 "expected all selected weights registered in HBF")
@@ -61,7 +62,7 @@ def check_k0(native, zero, nominal, profile):
     for run in (native, zero, nominal):
         require(run["weights_sha256"] == native["weights_sha256"], "different K0 inputs")
         if run is not native:
-            resident = SHAPE["num_experts"] // 2 if profile.stem == "a2" else 0
+            resident = SHAPE["num_experts"] // 2 if profile.stem in ("a2", "a4-interleaved") else 0
             require(run["resident_experts"] == resident, "wrong K0 expert partition")
         cases = {c["kernel"]: c for c in run["cases"]}
         require(len(run["cases"]) == 2 and cases.keys() == {"w13", "w2"},
@@ -119,7 +120,7 @@ def run_cell(out, kind, mode, name, model):
                HBFSIM_TRITON_PTX_STAGE=str(work / "stage"))
     if name:
         env.update(HBFSIM_FAST_IMPL="settle", HBFSIM_HBF_WAIT_MODE=mode)
-    if name == "cxl-pool":
+    if name == "hbf-pool":
         env["HBFSIM_SHARED_POOL"] = str(work / "shared.pool")
     if kind == "k0":
         result = work / "k0.json"
@@ -145,11 +146,16 @@ def run_cell(out, kind, mode, name, model):
     with (work / "run.log").open("w") as log:
         subprocess.run(["flock", env["HBFSIM_GPU_LOCK"], "timeout", "-k", "30", "600", *cmd],
                        check=True, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
-    if name == "cxl-pool" and mode == "nominal":
+    if name == "hbf-pool" and mode == "nominal":
         require((work / "shared.pool").stat().st_size > 0, "shared pool unused")
         if kind == "k0":
             report = json.loads((work / "k0.report/fast-settle-report.json").read_text())
             require(report["shared_link_launches"] > 0, "no shared link reservations")
+    if name == "interleaved" and kind == "k0":
+        report = json.loads((work / "k0.report/fast-settle-report.json").read_text())
+        require(report["stacks"] == 8 and report["stack_transfer_ps"] == 42667
+                and 0 < report["busiest_stack_pages"] < report["pages"],
+                "missing interleaved stack traffic or wrong TSV allocation")
     record = json.loads(result.read_text())
     if kind == "k0" and name:
         pool = json.loads(Path(record["profile"]).read_text())["pools"][0]

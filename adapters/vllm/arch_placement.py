@@ -72,7 +72,7 @@ def load_config(environ: dict | None = None) -> dict | None:
         if not option:
             return None
         placement = {"policy": "all"}
-        if option == "side-by-side":
+        if option in choice.STATIC:
             fraction = choice.hbm_budget_fraction(environ.get("HBFSIM_FAST_PROFILE"))
             placement = {"policy": "static_hot", "hbm_budget_fraction": fraction}
         config = {"schema_version": 1, "arch": choice.PROFILES[option],

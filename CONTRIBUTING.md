@@ -120,7 +120,7 @@ quoted:
   (**HBM**) cache, and the run is a sparse logical-capacity proof: the run does not
   claim that 110 GiB of payload was physically read.
 - The calibration source device, a Dell DC NVMe CD8P E3.S 1.92TB at PCIe 5.0 32 GT/s x4,
-  is an ordinary PCIe NVMe endpoint and not a CXL endpoint.
+  provides block storage over PCIe. The calibration measures that NVMe path.
 
 Dropping a qualifier of that kind is the most damaging edit possible in this repository,
 because the shortened sentence still reads as true.

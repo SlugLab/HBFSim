@@ -1835,7 +1835,7 @@ int prefetch_async(void* pointer, std::size_t bytes, CUstream stream) noexcept
         std::uint64_t device_bytes = bytes;
         void* arguments[] = {&device_address, &device_bytes};
         return launch(reinterpret_cast<CUfunction>(loaded->function), 1, 1, 1,
-                      1, 1, 1, 0, stream, arguments, nullptr) == CUDA_SUCCESS
+                      32, 1, 1, 0, stream, arguments, nullptr) == CUDA_SUCCESS
                    ? HBFSIM_PREFETCH_OK
                    : HBFSIM_PREFETCH_LAUNCH_FAILED;
     } catch (...) {
@@ -2205,11 +2205,20 @@ inspect_bounded(Handle handle, std::string runtime_module_id,
 
     hbfsim::KernelLaunch launch{.module_id = runtime_module_id,
                                 .kernel = kernel};
-    const auto manifest = runtime.gate().manifest(runtime_module_id, kernel);
+    if (layout) launch.parameters.reserve(layout->parameters.size());
+    // A scalar or a pointer needs no field map. Fetch the metadata once
+    // only when inspection reaches a by-value aggregate.
+    std::optional<hbfsim::ModuleManifest> manifest;
+    bool looked_up = false;
     const auto parameter_metadata = [&](std::size_t index,
                                         std::size_t offset,
                                         std::size_t width)
         -> const hbfsim::ParameterMetadata* {
+        if (width < sizeof(std::uintptr_t)) return nullptr;
+        if (!looked_up) {
+            manifest = runtime.gate().manifest(runtime_module_id, kernel);
+            looked_up = true;
+        }
         if (!manifest.has_value()) return nullptr;
         const auto found = std::ranges::find_if(
             manifest->parameters, [&](const hbfsim::ParameterMetadata& value) {
@@ -2915,6 +2924,19 @@ using driver_launch_type = CUresult (*)(CUfunction, unsigned int, unsigned int,
                                         unsigned int, unsigned int,
                                         unsigned int, CUstream, void**, void**);
 
+// driver_symbol keeps libcuda loaded. Cache only its own entry, never
+// an interposer or a failed lookup before the driver was loaded.
+template<bool per_thread>
+driver_launch_type next_launch()
+{
+    constexpr auto name = per_thread ? "cuLaunchKernel_ptsz" : "cuLaunchKernel";
+    static const auto direct = [] {
+        auto* entry = dlsym(RTLD_NEXT, name);
+        return entry && entry == driver_symbol(name) ? entry : nullptr;
+    }();
+    return reinterpret_cast<driver_launch_type>(direct ? direct : dlsym(RTLD_NEXT, name));
+}
+
 CUresult driver_launch(const char* symbol, CUfunction function,
                        unsigned int grid_x, unsigned int grid_y,
                        unsigned int grid_z, unsigned int block_x,
@@ -2922,8 +2944,8 @@ CUresult driver_launch(const char* symbol, CUfunction function,
                        unsigned int shared_memory, CUstream stream,
                        void** parameters, void** extra)
 {
-    auto original =
-        reinterpret_cast<driver_launch_type>(dlsym(RTLD_NEXT, symbol));
+    auto original = std::strcmp(symbol, "cuLaunchKernel") == 0
+                        ? next_launch<false>() : next_launch<true>();
     const auto finish = [&](CUresult result) {
         emit_launch_diagnostic({
             .wrapper = symbol,

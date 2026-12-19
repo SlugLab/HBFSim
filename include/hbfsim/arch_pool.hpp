@@ -119,8 +119,9 @@ struct alignas(8) TagArrayDesc {
 struct alignas(16) TagSet {
     std::uint32_t lock;
     std::uint32_t hand;
-    std::uint32_t ref_mask;
-    std::uint32_t sequence;  // odd while a cache entry is being replaced
+    // Low 32 bits: CLOCK references. High 32: sequence, odd during an
+    // install. A speculative reader must not mark a different generation.
+    std::uint64_t clock;
 };
 
 // tag = logical page + 1 (0 = empty). epoch is 0 for the HBM cache and the
@@ -450,21 +451,48 @@ HBFSIM_HD inline void tag_release_fence()
 #endif
 }
 
+inline constexpr std::uint64_t kInstalling = 1ULL << 32;
+inline constexpr std::uint64_t kSequenceMask = 0xffffffff00000000ULL;
+
+// Mark a hit only in the generation that supplied its tag and ready time.
+// A concurrent OR may change other bits, but cannot invalidate the hit.
+// A writer changing the sequence forces a retry under the set lock.
+template <class Ops>
+HBFSIM_HD bool mark_reference(Ops& ops, TagSet& header, std::uint64_t snapshot,
+                              std::uint32_t way)
+{
+    const auto bit = 1ULL << way;
+    auto observed = ops.load64(&header.clock);
+    while (((snapshot ^ observed) & kSequenceMask) == 0) {
+        if ((observed & bit) != 0 || ops.cas64(&header.clock, observed, observed | bit)) return true;
+    }
+    return false;
+}
+
+// The writer owns the set lock. Atomically close the generation and take
+// the latest reference bits before CLOCK scans the ways. A concurrent hit
+// that wins the CAS is included. A later one cannot alter this generation.
+template <class Ops>
+HBFSIM_HD std::uint64_t begin_install(Ops& ops, TagSet& header, std::uint64_t snapshot)
+{
+    while (!ops.cas64(&header.clock, snapshot, snapshot | kInstalling)) {}
+    tag_release_fence();
+    return snapshot;
+}
+
 template <class Ops>
 HBFSIM_HD void install_tag(Ops& ops, TagSet& header, TagEntry& entry,
-                            std::uint64_t key, std::uint64_t ready, std::uint64_t epoch)
+                           std::uint64_t key, std::uint64_t ready, std::uint64_t epoch,
+                           std::uint64_t snapshot, std::uint32_t refs)
 {
-    const auto seq = epoch == 0 ? ops.load32(&header.sequence) : 0;
-    if (epoch == 0) {
-        ops.store32(&header.sequence, seq + 1);
-        tag_release_fence();
-    }
     ops.store64(&entry.tag, key);
     ops.store64(&entry.ready_ns, ready);
     ops.store64(&entry.epoch, epoch);
     if (epoch == 0) {
         tag_release_fence();
-        ops.store32(&header.sequence, seq + 2);
+        ops.store64(&header.clock, ((snapshot & kSequenceMask) + 2 * kInstalling) | refs);
+    } else {
+        ops.store64(&header.clock, refs);  // launch filter has no speculative readers
     }
 }
 
@@ -493,12 +521,13 @@ HBFSIM_HD TagResult tag_access(Ops& ops, const TagArrayDesc& desc,
                     static_cast<std::uint64_t>(set) * desc.ways;
     auto& header = sets[set];
     ops.lock(&header.lock);
-    auto ref_mask = ops.load32(&header.ref_mask);
+    auto snapshot = ops.load64(&header.clock);
     for (std::uint32_t way = 0; way < desc.ways; ++way) {
         if (ops.load64(&entries[way].tag) == key &&
             ops.load64(&entries[way].epoch) == epoch) {
             const auto ready = ops.load64(&entries[way].ready_ns);
-            ops.store32(&header.ref_mask, ref_mask | (1U << way));
+            if (epoch == 0) (void)mark_reference(ops, header, snapshot, way);
+            else ops.store64(&header.clock, snapshot | (1U << way));
             ops.unlock(&header.lock);
             return {TagOutcome::Hit, ready, 0, false};
         }
@@ -508,6 +537,8 @@ HBFSIM_HD TagResult tag_access(Ops& ops, const TagArrayDesc& desc,
         ops.unlock(&header.lock);
         return {};
     }
+    if (epoch == 0) snapshot = begin_install(ops, header, snapshot);
+    auto ref_mask = static_cast<std::uint32_t>(snapshot);
     std::uint32_t victim = desc.ways;
     for (std::uint32_t way = 0; way < desc.ways && victim == desc.ways; ++way) {
         if (ops.load64(&entries[way].tag) == 0) {
@@ -552,8 +583,8 @@ HBFSIM_HD TagResult tag_access(Ops& ops, const TagArrayDesc& desc,
     const auto old_tag = ops.load64(&entries[victim].tag);
     const bool evicted =
         old_tag != 0 && ops.load64(&entries[victim].epoch) == epoch;
-    install_tag(ops, header, entries[victim], key, filled.ready_ns, epoch);
-    ops.store32(&header.ref_mask, ref_mask | (1U << victim));
+    install_tag(ops, header, entries[victim], key, filled.ready_ns, epoch,
+                snapshot, ref_mask | (1U << victim));
     ops.unlock(&header.lock);
     return {TagOutcome::Miss, filled.ready_ns, evicted ? old_tag : 0, evicted};
 }
@@ -743,6 +774,29 @@ struct PrefetchOutcome {
     bool issued{false};  // false: page already resident or in flight
     std::uint64_t ready_ns{0};
 };
+
+// A hit, including an in-flight fill, updates CLOCK under the normal set
+// lock. On a miss, leave the set untouched for ordered bandwidth reservation.
+struct NoPrefetchFill {
+    HBFSIM_HD FillResult operator()() const { return {}; }
+};
+
+template <class Ops>
+HBFSIM_HD bool prefetch_hit(Ops& ops, ArchPoolTable& table,
+                             std::uint32_t pool, std::uint64_t page)
+{
+    if (pool >= kMaxPools || (table.flags & kTableCacheEnabled) == 0 ||
+        (table.pools[pool].flags & (kPoolPresent | kPoolHbmCached)) !=
+            (kPoolPresent | kPoolHbmCached)) {
+        return false;
+    }
+    if (tag_access(ops, table.cache, page + 1, 0, 0, NoPrefetchFill{}).outcome !=
+        TagOutcome::Hit) {
+        return false;
+    }
+    ops.add64(&table.counters[pool].prefetch_already_present, 1);
+    return true;
+}
 
 // Device half of a prefetch: reserve pool bandwidth now and record the fill's
 // completion time in the HBM cache tag, so a later demand access waits only

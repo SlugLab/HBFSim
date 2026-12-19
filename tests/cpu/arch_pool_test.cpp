@@ -911,9 +911,14 @@ void test_prefetch()
     auto image = host_image(pooled_profile(true, false));
     auto& table = *image.table;
     SeqOps ops;
+    check(!arch::prefetch_hit(ops, table, 0, 12) &&
+              table.counters[0].prefetch_requests == 0,
+          "probe misses without reserving or filling a page");
     auto p = arch::arch_prefetch_page(ops, table, 0, 12, 16384, 0, 1);
     check(p.valid && p.issued && p.ready_ns == 1000,
           "prefetch reserves the pool and records ready_ns in the tag");
+    check(arch::prefetch_hit(ops, table, 0, 12),
+          "in-flight prefetch hit does not replace the ready time");
     auto demand = arch::arch_access(ops, table, 0, 12, 16384, 0, 300, 0, 1);
     check(demand.cache == arch::CacheOutcome::InflightHit && !demand.charged &&
               arch::wait_ns(demand.ready_ns, 300) == 700,
@@ -921,7 +926,7 @@ void test_prefetch()
     auto again = arch::arch_prefetch_page(ops, table, 0, 12, 16384, 400, 1);
     check(again.valid && !again.issued, "prefetch of a present page is a no-op");
     check(table.counters[0].prefetch_requests == 1 &&
-              table.counters[0].prefetch_already_present == 1 &&
+              table.counters[0].prefetch_already_present == 2 &&
               table.counters[0].demand_requests == 0,
           "prefetch counters");
 

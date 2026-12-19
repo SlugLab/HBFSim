@@ -41,6 +41,12 @@ extern "C" __global__ void settle_waves(const uint4* __restrict__ data,
     const uint4 v = data[static_cast<std::uint64_t>(warp) * 256 + lane * 8];
     out[thread] = v.x ^ (v.y << 1) ^ (v.z << 2) ^ (v.w << 3);
 }
+// Only lane one reads the registered page. Lane zero settles the warp.
+extern "C" __global__ void settle_lane(const uint4* data, unsigned* out)
+{
+    out[threadIdx.x] = data[threadIdx.x * 256].x;
+}
+
 // Warp w reads page w only, through 40 loads whose values stay live until
 // the end, so the kernel needs many registers and registers, not threads,
 // limit its blocks per SM.

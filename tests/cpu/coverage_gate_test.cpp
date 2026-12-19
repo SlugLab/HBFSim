@@ -7,6 +7,7 @@
 #include <future>
 #include <initializer_list>
 #include <iterator>
+#include <locale>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -61,9 +62,15 @@ int main()
     std::array<std::uint8_t, 32> identity{};
     identity.front() = 0x12;
     identity.back() = 0x34;
+    // An application may change its numeric locale before loading the gate.
+    struct Grouped : std::numpunct<char> {
+        std::string do_grouping() const override { return "\1"; }
+    };
+    const auto previous = std::locale::global(std::locale(std::locale::classic(), new Grouped));
     CHECK(hbfsim::module_id_from_identity(identity) ==
           "ptx:sha256:"
           "1200000000000000000000000000000000000000000000000000000000000034");
+    std::locale::global(previous);
     CHECK(!hbfsim::uninspectable_launch_decision(true, "graph_launch").allowed);
     CHECK(hbfsim::uninspectable_launch_decision(false, "graph_launch").allowed);
     const auto timing_graph = hbfsim::uninspectable_launch_decision(

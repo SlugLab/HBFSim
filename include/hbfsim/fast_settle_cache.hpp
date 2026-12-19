@@ -122,7 +122,7 @@ HBFSIM_SETTLE_CACHE_HD inline void tag_acquire_fence()
 
 // Validate a lock-free hit against the same even sequence on each side
 // of the lookup. On interference the claimant retries under the lock.
-// CLOCK updates touch only the 32-bit mask, never the sequence beside it.
+// The reference bit and sequence are validated together by mark_reference.
 template <class Ops>
 HBFSIM_SETTLE_CACHE_HD bool cache_peek_hit(Ops& ops, const arch::TagArrayDesc& desc, std::uint64_t key,
                                            std::uint64_t now)
@@ -135,17 +135,15 @@ HBFSIM_SETTLE_CACHE_HD bool cache_peek_hit(Ops& ops, const arch::TagArrayDesc& d
     auto* sets = reinterpret_cast<arch::TagSet*>(static_cast<std::uintptr_t>(desc.sets_address));
     auto* entries = reinterpret_cast<arch::TagEntry*>(static_cast<std::uintptr_t>(desc.entries_address)) +
                     static_cast<std::uint64_t>(set) * desc.ways;
-    const auto seq = ops.load32(&sets[set].sequence);
-    if (seq & 1U) return false;
+    const auto snapshot = ops.load64(&sets[set].clock);
+    if (snapshot & arch::kInstalling) return false;
     tag_acquire_fence();
     for (std::uint32_t way = 0; way < desc.ways; ++way) {
         if (ops.load64(&entries[way].tag) != key) continue;
         if (ops.load64(&entries[way].epoch) != 0 || ops.load64(&entries[way].ready_ns) > now)
             return false;
         tag_acquire_fence();
-        if (ops.load32(&sets[set].sequence) != seq) return false;
-        ops.or32(&sets[set].ref_mask, 1U << way);
-        return true;
+        return arch::mark_reference(ops, sets[set], snapshot, way);
     }
     return false;
 }
@@ -176,14 +174,14 @@ HBFSIM_SETTLE_CACHE_HD arch::TagResult cache_tag_access(Ops& ops, const arch::Ta
                     static_cast<std::uint64_t>(set) * ways;
     auto& header = sets[set];
     ops.lock(&header.lock);
-    auto ref_mask = ops.load32(&header.ref_mask);
+    auto snapshot = ops.load64(&header.clock);
     std::uint64_t tags[arch::kMaxWays];
     std::uint64_t readys[arch::kMaxWays];
     for (std::uint32_t way = 0; way < ways; ++way) tags[way] = ops.load64(&entries[way].tag);
     for (std::uint32_t way = 0; way < ways; ++way) readys[way] = ops.load64(&entries[way].ready_ns);
     for (std::uint32_t way = 0; way < ways; ++way) {
         if (tags[way] == key && ops.load64(&entries[way].epoch) == 0) {
-            ops.store32(&header.ref_mask, ref_mask | (1U << way));
+            (void)arch::mark_reference(ops, header, snapshot, way);
             ops.unlock(&header.lock);
             return {arch::TagOutcome::Hit, readys[way], 0, false};
         }
@@ -193,6 +191,8 @@ HBFSIM_SETTLE_CACHE_HD arch::TagResult cache_tag_access(Ops& ops, const arch::Ta
         ops.unlock(&header.lock);
         return {};
     }
+    snapshot = arch::begin_install(ops, header, snapshot);
+    auto ref_mask = static_cast<std::uint32_t>(snapshot);
     std::uint32_t victim = ways;
     for (std::uint32_t way = 0; way < ways && victim == ways; ++way) {
         if (tags[way] == 0) victim = way;
@@ -225,8 +225,8 @@ HBFSIM_SETTLE_CACHE_HD arch::TagResult cache_tag_access(Ops& ops, const arch::Ta
     }
     const auto old_tag = tags[victim];
     const bool evicted = old_tag != 0;
-    arch::install_tag(ops, header, entries[victim], key, filled.ready_ns, 0);
-    ops.store32(&header.ref_mask, ref_mask | (1U << victim));
+    arch::install_tag(ops, header, entries[victim], key, filled.ready_ns, 0,
+                      snapshot, ref_mask | (1U << victim));
     ops.unlock(&header.lock);
     return {arch::TagOutcome::Miss, filled.ready_ns, evicted ? old_tag : 0, evicted};
 }
@@ -308,8 +308,8 @@ HBFSIM_SETTLE_CACHE_HD CacheClaim cache_claim(Ops& ops, arch::ArchPoolTable& tab
         }
         const auto set = static_cast<std::uint32_t>(arch::mix64(key) % desc.sets);
         const auto* sets = reinterpret_cast<const arch::TagSet*>(static_cast<std::uintptr_t>(desc.sets_address));
-        const auto seq = ops.load32(&sets[set].sequence);
-        if (seq & 1U) return out;
+        const auto snapshot = ops.load64(&sets[set].clock);
+        if (snapshot & arch::kInstalling) return out;
         tag_acquire_fence();
         const auto* entries =
             reinterpret_cast<arch::TagEntry*>(static_cast<std::uintptr_t>(desc.entries_address)) +
@@ -318,7 +318,7 @@ HBFSIM_SETTLE_CACHE_HD CacheClaim cache_claim(Ops& ops, arch::ArchPoolTable& tab
             if (ops.load64(&entries[way].tag) != key || ops.load64(&entries[way].epoch) != 0) continue;
             const auto ready = ops.load64(&entries[way].ready_ns);
             tag_acquire_fence();
-            if (ops.load32(&sets[set].sequence) != seq) return out;
+            if (((ops.load64(&sets[set].clock) ^ snapshot) & arch::kSequenceMask) != 0) return out;
             if (ready <= now) {
                 out.kind = CacheClaimKind::Hit;
                 out.entry = 0;

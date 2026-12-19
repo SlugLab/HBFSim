@@ -131,6 +131,14 @@ int main()
     CHECK(consume.modified);
     const auto entry = entry_body(consume.output_ptx, "pipe_kernel");
 
+    // A copy can carry fewer valid bytes than its destination width.
+    CHECK(count(entry, "add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, %r3;") == 3);
+    hbfsim::ptx::TransformRequest sizes{};
+    sizes.full_ptx = kModule;
+    sizes.fast_settle = sizes.fast_consume = sizes.request_bytes = true;
+    const auto counted = hbfsim::ptx::transform_ptx(sizes);
+    CHECK(count(entry_body(counted.output_ptx, "pipe_kernel"), "redux.sync.add.u32") == 3);
+
     // Settle bracketing is kept; the consume parameters are read once.
     // One entry call (the settle view plus the zero-wait flag), not two.
     CHECK(count(entry, "__hbfsim_settle_enter2") == 1);
@@ -194,7 +202,7 @@ int main()
 
     // The pool queue is reserved once per warp and copy instruction (the
     // lowest claiming lane for the warp's claimed pages), not once per page.
-    CHECK(count(entry, "vote.sync.ballot.b32") == 4);
+    CHECK(count(entry, "vote.sync.ballot.b32") == 3);  // only the copies need a ballot
     CHECK(count(entry, "atom.relaxed.gpu.global.add.u64") == 4);
     // Moving an idle queue up to now needs no returned value.
     CHECK(count(entry, "red.relaxed.gpu.global.max.u64") == 4);
@@ -281,7 +289,7 @@ int main()
     // The whole output (kernel + embedded helper) assembles.
     {
         const std::string path = "ptx_consume_transform_test.ptx";
-        std::ofstream(path) << consume.output_ptx;
+        std::ofstream(path) << counted.output_ptx;
         const std::string command = std::string("'") + HBFSIM_TEST_PTXAS +
                                     "' -arch=sm_120 " + path + " -o " + path + ".cubin > " +
                                     path + ".log 2>&1";

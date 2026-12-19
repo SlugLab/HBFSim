@@ -3,7 +3,7 @@
 //
 // Requirement: the gate exports hbfsim_prefetch_async(ptr, bytes, stream).
 // With a timing owner active in the current context and [ptr, ptr + bytes)
-// inside one registered range, it launches exactly one one-thread kernel on
+// inside one registered range, it launches exactly one warp-sized kernel on
 // the caller's stream (arguments: address, bytes) from a module that is bound
 // through the timing-binding flow (control alias and generation written), and
 // returns 0. Otherwise it returns non-zero and launches nothing.
@@ -122,7 +122,7 @@ int child()
     CHECK(fakeCudaModuleLoadCount() == 0);
     const int prefetch_launches = 0;
 #else
-    // A registered span: one kernel, one thread, on the given stream.
+    // A registered span: one kernel, one warp, on the given stream.
     CHECK(prefetch(inside, 4096, stream) == HBFSIM_PREFETCH_OK);
     CHECK(fakeCudaLaunchCount() == launches + 1);
     CHECK(fakeCudaModuleLoadCount() == 1);
@@ -135,7 +135,7 @@ int child()
     CHECK(function != nullptr);
     CHECK(launched_stream == stream);
     CHECK(grid[0] == 1 && grid[1] == 1 && grid[2] == 1);
-    CHECK(block[0] == 1 && block[1] == 1 && block[2] == 1);
+    CHECK(block[0] == 32 && block[1] == 1 && block[2] == 1);
     CHECK(arguments[0] == kRangeBegin + 8192);
     CHECK(arguments[1] == 4096);
     const char* name = fakeCudaLastFunctionName();

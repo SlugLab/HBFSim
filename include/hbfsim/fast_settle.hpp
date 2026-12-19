@@ -182,6 +182,20 @@ struct alignas(64) LaunchSlot {
 };
 static_assert(sizeof(LaunchSlot) == 128);
 
+// Only a converged group containing the entire grid owns all the
+// reductions. A partial return (even in a one-warp grid) must accumulate.
+HBFSIM_SETTLE_HD inline bool store_warp_exit(
+    LaunchSlot& slot, std::uint64_t threads, unsigned arrivals, unsigned pages,
+    unsigned longest, unsigned busy, std::uint64_t latency)
+{
+    if (threads != arrivals || threads > 32 || !arrivals) return false;
+    slot.packed = (static_cast<std::uint64_t>(pages) << 32) | arrivals;
+    slot.chain = longest;
+    slot.busy_threads = busy;
+    slot.latency = latency;
+    return true;
+}
+
 struct alignas(64) LaunchRecord {
     std::uint64_t grid;
     std::uint64_t pages;

@@ -128,6 +128,62 @@ int main()
         else (void)fs::cache_claim(writer, t.table, 0, 7, kPage, 100, miss);
         CHECK(writer.observed);
     }
+    // Pause a reader just before marking way 0. Replace both ways and
+    // sweep CLOCK, leaving only way 1 marked in the new generation.
+    {
+        Table t(1, 2);
+        for (unsigned page = 0; page < 2; ++page)
+            (void)fs::cache_claim(ops, t.table, 0, page, kPage, 0, miss);
+        t.sets[0].clock = (t.sets[0].clock & arch::kSequenceMask) | 2;
+        struct Delayed : SeqOps {
+            Table& t;
+            bool fired{};
+            bool cas64(std::uint64_t* p, std::uint64_t& expected, std::uint64_t desired)
+            {
+                fired = true;
+                SeqOps peer;
+                for (unsigned page = 2; page < 4; ++page)
+                    (void)fs::cache_claim(peer, t.table, 0, page, kPage, 100000 * page, fl::entry(21003));
+                CHECK(static_cast<std::uint32_t>(t.sets[0].clock) == 2);
+                return SeqOps::cas64(p, expected, desired);
+            }
+        } delayed{{}, t};
+        const bool hit = fs::cache_peek_hit(delayed, t.table.cache, 1, 100000);
+        CHECK(delayed.fired && !hit && static_cast<std::uint32_t>(t.sets[0].clock) == 2);
+    }
+    // A second thread hits way 1 after the lock holder snapshots CLOCK.
+    // Locked hits must retain both bits. Replacement must give the newly
+    // referenced way its second chance before choosing the victim.
+    for (bool settle : {true, false}) {
+        for (bool replace : {false, true}) {
+            Table t(1, 4);
+            for (unsigned page = 0; page < 4; ++page)
+                (void)fs::cache_claim(ops, t.table, 0, page, kPage, 0, miss);
+            t.sets[0].clock = (t.sets[0].clock & arch::kSequenceMask) | (replace ? 1 : 0);
+            struct Worker : SeqOps {
+                Table& t;
+                bool fired{};
+                std::uint64_t load64(const std::uint64_t* p)
+                {
+                    const auto v = *p;
+                    if (!fired && p == &t.sets[0].clock) {
+                        fired = true;
+                        SeqOps peer;
+                        CHECK(fs::cache_peek_hit(peer, t.table.cache, 2, 100000));
+                    }
+                    return v;
+                }
+            } worker{{}, t};
+            const auto fill = [] { return arch::FillResult{130000, true}; };
+            const auto key = replace ? 5U : 1U;
+            const auto result = settle
+                ? fs::cache_tag_access(worker, t.table.cache, key, 100000, fill)
+                : arch::tag_access(worker, t.table.cache, key, 0, 100000, fill);
+            CHECK(worker.fired && t.sets[0].lock == 0);
+            CHECK(result.evicted_tag == (replace ? 3U : 0U));
+            CHECK(static_cast<std::uint32_t>(t.sets[0].clock) == (replace ? 4U : 3U));
+        }
+    }
     // Cold: a miss charges the miss entry and accounts one request.
     {
         Table t(64, 16, true, true, false);
@@ -215,10 +271,10 @@ int main()
     {
         Table t(1, 4);
         (void)fs::cache_claim(ops, t.table, 0, 5, kPage, 10, miss);
-        t.sets[0].ref_mask = 0;
+        t.sets[0].clock &= arch::kSequenceMask;
         const auto h = fs::cache_claim(ops, t.table, 0, 5, kPage, 1'000'000, miss);
         CHECK(h.kind == fs::CacheClaimKind::Hit);
-        CHECK(t.sets[0].ref_mask == 1U);
+        CHECK(static_cast<std::uint32_t>(t.sets[0].clock) == 1U);
         CHECK(t.sets[0].lock == 0);
     }
     // count = false: the same outcomes, no counter moves (the device adds
@@ -282,7 +338,7 @@ int main()
             }
             for (std::size_t s2 = 0; s2 < ref.sets.size(); ++s2) {
                 CHECK(ref.sets[s2].hand == mine.sets[s2].hand);
-                CHECK(ref.sets[s2].ref_mask == mine.sets[s2].ref_mask);
+                CHECK(ref.sets[s2].clock == mine.sets[s2].clock);
                 CHECK(mine.sets[s2].lock == 0);
             }
         }

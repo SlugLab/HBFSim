@@ -123,12 +123,17 @@ loads without L2 priority splitting as follows.
   stall's clock read at first use. This makes the clock reflect the time
   when the value actually arrives. The pass also accounts for a
   `cp.async.wait_group` after that instruction completes.
-- On sm_80 and later, `vote.any` and two `redux.sync.max` operations share
-  the largest 64-bit ready time among the lanes of one load. Previously
-  only the winning lane waited. Other lanes could advance and claim later
-  pages while that lane waited, overlapping waits on a dependent chain.
-- The consume-point wait loads the pool's per-page transfer time and queue
-  origin once per thread.
+- On sm_80 and later the pass saves the issuing lanes before they
+  diverge during page lookup. A predicated load includes only the lanes
+  that execute it. They share the latest ready time before the first use.
+  A lane that skips the load retains any pending earlier deadline.
+- In wait mode, a sole first touch reserves its transfer directly.
+  Multiple first touches reserve one contiguous interval and each take
+  their own slot. A transfer ending after page service rounds up to the
+  next nanosecond. Both paths keep the same shared bandwidth queue.
+- When one group contains the entire launch, its leader writes the
+  reductions directly after a warp barrier. Partial returns and larger
+  grids retain the atomic arrival count.
 
 A step then takes approximately max(L, the instrumented step). The CUDA
 event interval also includes launch overhead and instructions between
@@ -249,7 +254,7 @@ Copies are hinted on other devices (not tested on hardware). GPU test
 ## Pool bandwidth by request size (pool key `bandwidth_by_request_bytes`)
 
 A pool can specify bandwidth by the number of bytes one warp instruction reads
-from a page. For example, the following table gives an illustrative 16 GB/s
+from a 128-byte line. For example, the following table gives an illustrative 16 GB/s
 for a 16-byte request and 64 GB/s for a 128-byte request.
 
     "bandwidth_by_request_bytes": [
@@ -259,9 +264,12 @@ for a 16-byte request and 64 GB/s for a 128-byte request.
 
 Up to 8 points, sizes increasing. When the profile named by
 `HBFSIM_FAST_PROFILE` has the key, the PTX pass adds to each claim the
-request size (the lanes of the warp on the claimed page times the access
-size, `match.any` over the page index) and keeps the launch's smallest in
-its launch slot; the manifest says `"request_bytes": true`. The settle
+request size. The pass uses `match.any` to group active lanes by 128-byte
+line. For fixed-width loads it multiplies the lane count by the width.
+For `cp.async` with a register source size, it sums the valid bytes across
+the group. A zero-filled tail adds no global bytes. The launch slot keeps
+the smallest size among the claims. The manifest records
+`"request_bytes": true`. The settle
 step then takes the per-page stack transfer of the largest point at or
 below that size (the first point below the first) instead of the one from
 the pool's `bandwidth_bytes_per_s`; the link term is unchanged. HBF

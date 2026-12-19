@@ -166,7 +166,17 @@ page already resident or in flight is left alone.
 cudaStream_t stream)` (`include/hbfsim/prefetch.h`) is exported by the launch
 gate. It accepts the call only when a timing owner is active in the current
 CUDA context and `[ptr, ptr + bytes)` lies inside one registered range, and
-then enqueues one single-thread kernel on `stream` that runs the device half.
+then enqueues one warp on `stream`. Lanes check pages in distinct cache sets
+in parallel. A hit, including a fill in flight, updates its CLOCK reference
+bit and keeps its ready time. Lane 0 processes misses and pages that share
+a set in address order, preserving replacement order and FIFO reservations.
+
+The cache stores the CLOCK reference bits and replacement sequence in one
+64-bit word. A speculative hit marks its way only if the tag still belongs
+to the observed generation. A replacement closes that generation before
+scanning the reference bits, so a concurrent hit cannot be lost or mark a
+new occupant.
+
 The kernel's module (`src/cuda_runtime/device/prefetch_kernel.cu`, compiled to
 PTX at build time and embedded in the gate) is loaded once per context and
 bound through the same registry as instrumented modules, so it follows

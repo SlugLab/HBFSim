@@ -5,13 +5,29 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <iomanip>
 #include <ranges>
-#include <sstream>
+#include <span>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 
 namespace hbfsim {
+namespace {
+// Module names are wire identifiers. They must not inherit the C++
+// locale of the process that loaded the launch gate.
+std::string hex_id(std::string_view prefix, std::span<const std::uint8_t> bytes)
+{
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string id(prefix.size() + 2 * bytes.size(), '0');
+    auto pos = prefix.copy(id.data(), prefix.size());
+    for (auto byte : bytes) {
+        id[pos++] = digits[byte >> 4];
+        id[pos++] = digits[byte & 15];
+    }
+    return id;
+}
+}  // namespace
+
 std::string future_contract_json(const std::string& original_sha256,
                                  const std::string& helper_sha256)
 {
@@ -29,9 +45,7 @@ std::string future_contract_identity(const std::string& contract)
 {
     unsigned char digest[SHA256_DIGEST_LENGTH];
     SHA256(reinterpret_cast<const unsigned char*>(contract.data()),contract.size(),digest);
-    std::ostringstream out;out<<std::hex<<std::setfill('0');
-    for (auto byte:digest) out<<std::setw(2)<<static_cast<unsigned>(byte);
-    return out.str();
+    return hex_id({}, digest);
 }
 
 std::string future_kernel_contract_symbol(const std::string& kernel)
@@ -144,12 +158,7 @@ const char* range_policy_name(RangePolicy policy) noexcept
 std::string
 module_id_from_identity(const std::array<std::uint8_t, 32>& identity)
 {
-    std::ostringstream output;
-    output << "ptx:sha256:" << std::hex << std::setfill('0');
-    for (const auto byte : identity) {
-        output << std::setw(2) << static_cast<unsigned>(byte);
-    }
-    return output.str();
+    return hex_id("ptx:sha256:", identity);
 }
 
 GateDecision uninspectable_launch_decision(bool has_hbf_ranges,

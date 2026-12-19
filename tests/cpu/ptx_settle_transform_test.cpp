@@ -157,7 +157,8 @@ int main()
     // Each of the three loads counts an in-range access and its bytes when its
     // page is registered (16-byte vector load, 4-byte load, 16-byte copy).
     CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hits, %hbfsim_sl_hits, 1;") == 3);
-    CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, 16;") == 2);
+    CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, 16;") == 1);
+    CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, %r7;") == 1);
     CHECK(count(entry, "@%hbfsim_sl_lreg add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, 4;") == 1);
     // The thread that finds a page untouched in this launch looks the page's
     // latency up in the launch's latency table (include/hbfsim/fast_latency.hpp)

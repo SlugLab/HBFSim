@@ -491,6 +491,14 @@ void refetch_scales_the_transfer_pages()
 
 int main()
 {
+    fs::LaunchSlot slot{};
+    slot.start = 42;
+    CHECK(!fs::store_warp_exit(slot, 32, 16, 3, 2, 7, 900));
+    CHECK(!fs::store_warp_exit(slot, 64, 32, 3, 2, 7, 900));
+    CHECK(slot.packed == 0);
+    CHECK(fs::store_warp_exit(slot, 16, 16, 3, 2, 7, 900));
+    CHECK(slot.packed == (3ULL << 32) + 16 && slot.start == 42);
+    CHECK(slot.chain == 2 && slot.busy_threads == 7 && slot.latency == 900);
     CHECK(fs::serial_match(7, 8, 32, 20, 20));
     CHECK(!fs::serial_match(7, 9, 32, 20, 20));
     CHECK(!fs::serial_match(7, 8, 64, 20, 20));

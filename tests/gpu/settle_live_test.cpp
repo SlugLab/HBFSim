@@ -575,6 +575,18 @@ void run_interleaved()
     check(8, 16'000'000);
     profile.pools[0].native_tsv_utilization = 0;
     check(8, 8'000'000);
+
+    const auto lane = [&](RunMode mode) {
+        return f.launch(mode, "settle_lane", 1, 32, {&f.data, &f.out});
+    };
+    const auto reference = lane(RunMode::Native);
+    const auto pool = hbfsim::make_arch_pool_image(profile, kGeneration, 0).table.pools[0];
+    f.configure({pool.read_latency_ns, pool.bandwidth_bytes_per_s, 0, 0, false, pool.stacks},
+                false, fs::Mode::Apply, {{1, 1}});
+    const auto single = lane(RunMode::Apply);
+    expect(single.out == reference.out && single.record.pages == 1 &&
+               single.record.delay_ns >= 900'000 && single.record.delay_ns <= 1'000'000,
+           "interleaved: the settling lane sees another lane's page");
 }
 
 }  // namespace
@@ -604,6 +616,10 @@ int main(int argc, char** argv)
             json << "[";
             const Pool slow{200'000, 1'536'000'000'000ULL};
             const Pool narrow{20'000, 1'000'000'000ULL};
+            // A single returning warp owns the whole launch, including the
+            // in-range byte counters. Repeated launches reuse the slot format.
+            run_case(f, {"one_warp", slow, {{0, kDataPages}}, "settle_chain", 1, 32, 4,
+                         4, 4, 800'000});
             // Latency-bound: 512 warps, 4 first touches each.
             run_case(f, {"chain4", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
                          2048, 4, 800'000});

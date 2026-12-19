@@ -198,6 +198,17 @@ int main()
             // A state newer than the launch epoch takes an exchange.
             CHECK(block.find("setp.gt.u32", claim) != std::string::npos);
             CHECK(block.find("atom.relaxed.gpu.global.exch.b32", claim) != std::string::npos);
+            // Single claimant: no warp exchange. Zero transfer skips the
+            // reservation, and a later queue deadline still rounds up.
+            const auto multi = block.find("$L__hbfsim_cw_multi_", claim);
+            CHECK((multi != std::string::npos) == (mode == "wait"));
+            if (mode == "wait") {
+                const auto reserve = block.find("atom.relaxed.gpu.global.add.u64", claim);
+                CHECK(block.find("bra $L__hbfsim_cw_lat_", claim) < reserve && reserve < multi);
+                CHECK(block.find("vote.sync.ballot", claim) == std::string::npos);
+                const auto round = block.find("div.u64", reserve);
+                CHECK(round != std::string::npos && block.find("$L__hbfsim_cw_to_ns_", reserve) < round);
+            }
             if (mode == "settle") continue;
             // Issue time stamped before the load; the fold uses it.
             const auto stamp = block.find("mov.u64 %hbfsim_cw_tc, %globaltimer;");
@@ -207,6 +218,9 @@ int main()
             // The need is shared by the warp after the lanes reconverge.
             const auto skip = block.rfind("$L__hbfsim_sl_skip_");
             CHECK(skip != std::string::npos);
+            CHECK(block.find("activemask.b32 %hbfsim_cw_issue_") < stamp);
+            CHECK(block.find("activemask.b32", skip) == std::string::npos);
+            CHECK(count(block.substr(skip), ", %hbfsim_cw_issue_") == 3);
             CHECK(block.find("vote.sync.any.pred", skip) != std::string::npos);
             CHECK(block.find("redux.sync.max.u32", skip) != std::string::npos);
             CHECK(block.find("%hbfsim_cw_ld", skip) != std::string::npos);
@@ -234,6 +248,15 @@ int main()
         }
         assemble(result.output_ptx, mode);
     }
+    // A predicated-off lane neither submits a need nor joins the reduction.
+    std::string guarded = kChain;
+    guarded.insert(guarded.find(loads.front()),
+                   "mov.u32 %r1, %tid.x;\n\tsetp.eq.u32 %p1, %r1, 0;\n\t@!%p1 ");
+    const auto predicated = transformed(guarded, "wait");
+    const auto pred_body = entry_body(predicated.output_ptx, "chain_kernel");
+    CHECK(pred_body.find(", !%p1, %hbfsim_cw_issue_") < pred_body.find(loads.front()));
+    CHECK(pred_body.find("@%p1 bra $L__hbfsim_cw_sh_") < pred_body.find(kClaim));
+    assemble(predicated.output_ptx, "guarded");
     // cp.async: unchanged claim; the computed stall is accounted after the wait.
     for (const std::string mode : {"slack", "wait"}) {
         const auto result = transformed(kCopy, mode);

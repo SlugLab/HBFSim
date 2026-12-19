@@ -1,5 +1,5 @@
-# Host entry hbfsim_prefetch_async: a one-thread kernel that runs the device
-# half __hbfsim_arch_prefetch_v1, launched by the launch gate on the caller's
+# Host entry hbfsim_prefetch_async: the launch gate enqueues a one-warp
+# variant of the device prefetch helper on the caller's
 # stream (include/hbfsim/prefetch.h).
 if(TARGET hbfsim_launch_gate)
     target_sources(hbfsim_launch_gate PRIVATE src/cuda_runtime/prefetch_entry.cpp)

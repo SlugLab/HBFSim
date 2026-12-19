@@ -4,10 +4,10 @@
  *
  * int hbfsim_prefetch_async(void* ptr, size_t bytes, cudaStream_t stream)
  * is exported by the launch gate (libhbfsim_launch_gate.so). It enqueues, on
- * the caller's stream, one single-thread kernel that runs the device half
- * __hbfsim_arch_prefetch_v1(ptr, bytes): for every page of [ptr, ptr + bytes)
+ * the caller's stream, one warp that checks independent cache sets in
+ * parallel. For every page of [ptr, ptr + bytes)
  * whose pool sits behind the modeled HBM cache, pool and link bandwidth is
- * reserved at the kernel's start time and the fill's ready time is recorded
+ * reserved in page order for misses and the fill's ready time is recorded
  * in the cache tag, so a later demand access waits only for what is left of
  * the fill. Pages of pools that are not behind the HBM cache are left alone
  * (the device half returns Unsupported, which the host does not observe).

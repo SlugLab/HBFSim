@@ -1859,13 +1859,13 @@ extern "C" __device__ void __hbfsim_fault(std::uint32_t status)
 // [address, address + bytes) inside one registered TIMING range whose pool sits
 // behind the HBM cache, reserve pool bandwidth now and record the fill's ready
 // time in the cache tag (hbfsim::arch::arch_prefetch_page). A later demand
-// access to such a page waits only for what is left of the fill. One calling
-// thread walks the pages in order. Returns a RequestStatus value: Ready, or
+// access to such a page waits only for what is left of the fill. Misses reserve
+// bandwidth in page order. Returns a RequestStatus value: Ready, or
 // Unsupported when there is no valid table, no such range, or the pool is not
 // cached. The host-side launch (hbfsim_prefetch_async) is not part of this
 // helper.
-extern "C" __device__ std::uint32_t
-__hbfsim_arch_prefetch_v1(std::uint64_t address, std::uint64_t bytes)
+template <bool Cooperative>
+static __device__ std::uint32_t prefetch_span(std::uint64_t address, std::uint64_t bytes)
 {
     constexpr auto kUnsupported = static_cast<std::uint32_t>(RequestStatus::Unsupported);
     const auto control_address =
@@ -1906,20 +1906,57 @@ __hbfsim_arch_prefetch_v1(std::uint64_t address, std::uint64_t bytes)
     hbfsim::arch::DeviceArchOps ops{};
     const auto first = (address - range->base) / range->page_bytes;
     const auto last = (address - range->base + bytes - 1) / range->page_bytes;
-    for (auto index = first; index <= last; ++index) {
-        const auto media = hbfsim::device::media_descriptor(
-            *range, range->base + index * range->page_bytes, 1, 0);
-        if (!media.valid) {
-            return kUnsupported;
+    const auto begin = hbfsim::device::media_descriptor(
+        *range, range->base + first * range->page_bytes, 1, 0);
+    const auto end = hbfsim::device::media_descriptor(
+        *range, range->base + last * range->page_bytes, 1, 0);
+    if (!begin.valid || !end.valid) return kUnsupported;
+    const auto page = begin.logical_address / begin.bytes;
+    const auto scale = header->time_scale;
+    constexpr unsigned width = Cooperative ? 32 : 1;
+    for (auto offset = 0ULL; ; offset += width) {
+        const auto remaining = last - first - offset + 1;
+        unsigned pending = remaining >= width ? (Cooperative ? ~0U : 1U)
+                                              : (1U << remaining) - 1;
+        if constexpr (Cooperative) {
+            // Probe only independent sets. A preceding miss may evict a
+            // later hit in the same set, so serialize every such collision.
+            const auto sets = pools.table->cache.sets;
+            const auto lane = threadIdx.x;
+            bool hit = false;
+            if (lane < remaining && sets != 0) {
+                const auto key = page + offset + lane;
+                const auto set = hbfsim::arch::mix64(key + 1) % sets;
+                if (__match_any_sync(pending, set) == (1U << lane)) {
+                    hit = hbfsim::arch::prefetch_hit(ops, *pools.table, pool.index, key);
+                }
+            }
+            pending &= ~__ballot_sync(~0U, hit);
         }
-        const auto outcome = hbfsim::arch::arch_prefetch_page(
-            ops, *pools.table, pool.index, media.logical_address / media.bytes,
-            media.bytes, gpu_time_ns(), header->time_scale);
-        if (!outcome.valid) {
-            return kUnsupported;
+        bool valid = true;
+        if (!Cooperative || threadIdx.x == 0) {
+            while (pending) {
+                const auto i = __ffs(pending) - 1;
+                pending &= pending - 1;
+                if (!hbfsim::arch::arch_prefetch_page(
+                        ops, *pools.table, pool.index, page + offset + i,
+                        begin.bytes, gpu_time_ns(), scale).valid) {
+                    valid = false;
+                    break;
+                }
+            }
         }
+        if constexpr (Cooperative) valid = __all_sync(~0U, valid);
+        if (!valid) return kUnsupported;
+        if (remaining <= width) break;
     }
     return static_cast<std::uint32_t>(RequestStatus::Ready);
+}
+
+extern "C" __device__ std::uint32_t
+__hbfsim_arch_prefetch_v1(std::uint64_t address, std::uint64_t bytes)
+{
+    return prefetch_span<false>(address, bytes);
 }
 
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES) && HBFSIM_ENABLE_TIMING_FUTURES
@@ -2586,13 +2623,18 @@ __device__ hbfsim::device::DeviceTimingState* settle_timing_state(
 {
     const auto* cache = reinterpret_cast<const volatile unsigned long long*>(
         __hbfsim_device_state_cache);
-    if (cache[0] == control_address && cache[1] == generation && cache[2] != 0) {
+    const auto control = cache[0];
+    const auto epoch = cache[1];
+    const auto pointer = cache[2];
+    if (control == control_address && epoch == generation && pointer != 0) {
         auto* state = reinterpret_cast<hbfsim::device::DeviceTimingState*>(
-            static_cast<std::uintptr_t>(cache[2]));
+            static_cast<std::uintptr_t>(pointer));
         const auto* fields = reinterpret_cast<const volatile std::uint64_t*>(state);
-        if (fields[0] == hbfsim::device::kDeviceTimingStateMagic &&
-            fields[1] == generation &&
-            *reinterpret_cast<const volatile std::uint64_t*>(&state->poisoned) == 0) {
+        const auto magic = fields[0];
+        const auto version = fields[1];
+        const auto poisoned = *reinterpret_cast<const volatile std::uint64_t*>(&state->poisoned);
+        if (magic == hbfsim::device::kDeviceTimingStateMagic &&
+            version == generation && poisoned == 0) {
             return state;
         }
     }
@@ -2612,9 +2654,9 @@ __device__ settle::Area* settle_area_of(
     auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(address));
     const auto* fields =
         reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor);
-    return fields[0] == settle::kDescriptorMagic && fields[1] == generation
-               ? area
-               : nullptr;
+    const auto magic = fields[0];
+    const auto version = fields[1];
+    return magic == settle::kDescriptorMagic && version == generation ? area : nullptr;
 }
 
 __device__ std::uint64_t device_load(const std::uint64_t* address)
@@ -2758,7 +2800,9 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     asm volatile("mov.u32 %0, %%total_smem_size;" : "=r"(block_smem));
     // Blocks resident at once (32-bit arithmetic: the same count as
     // fast_settle::resident_blocks, shorter code on the device).
-    const auto resident = settle::resident_blocks32(
+    // One block always fits in one wave, including its claim-time bucket.
+    const auto grid_blocks = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
+    const auto resident = grid_blocks == 1 ? 1U : settle::resident_blocks32(
         static_cast<std::uint32_t>(block_threads), block_smem, registers,
         settle::DeviceLimits{area->descriptor.sm_count, area->descriptor.max_threads_per_sm,
                              area->descriptor.max_blocks_per_sm,
@@ -2778,7 +2822,6 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     // that claimed a page in it (fast_settle::wave_latency_sum_by); a wave
     // that found its pages fetched in this launch adds nothing. A grid of one
     // wave writes no bucket: its term is the largest warp latency.
-    const std::uint64_t grid_blocks = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z;
     std::uint64_t latency = warp_latency;
     if (resident != 0 && grid_blocks > resident) {
         const auto grid_waves = (grid_blocks + resident - 1) / resident;
@@ -2906,21 +2949,29 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
         // In computed-stall/settle mode the link overlaps the local term.
         delay = consume ? remaining : hbfsim::arch::max_u64(delay, remaining);
     }
+    std::uint64_t origin = 0;
+    bool matched_serial = false;
+    std::uint64_t transfer = 0;
     // The serial entry is separate so ordinary launches retain their
     // register footprint, including 1,024-thread blocks.
     if constexpr (serial) {
         if (!consume && !slack && !cached && !mailboxes && !descriptor.interleaved &&
             !descriptor.has_link &&
             settle::serial_match(area->totals.serial_grid, grid, threads, pages, chain)) {
-            const auto origin = area->totals.serial_start_ns;
-            const auto transfer = settle_transfer_delay(area, grid, request_word, pages, 0, 0);
+            matched_serial = true;
+            origin = area->totals.serial_start_ns;
+            transfer = settle_transfer_delay(area, grid, request_word, pages, 0, 0);
             (void)device_fetch_add(&area->totals.serial_launches, 1);
-            delay = settle::serial_remaining_ns(latency, transfer, origin, gpu_time_ns());
         }
+    }
+    // Use the same clock sample to debit work already done and begin
+    // the residual wait. A second sample here would add dispatch time.
+    const auto begin = gpu_time_ns();
+    if constexpr (serial) {
+        if (matched_serial) delay = settle::serial_remaining_ns(latency, transfer, origin, begin);
     }
     const bool apply = !zero && (!consume || mailboxes) && delay != 0 &&
                        descriptor.mode == static_cast<std::uint32_t>(settle::Mode::Apply);
-    const auto begin = gpu_time_ns();
     auto end = begin;
     bool timed_out = false;
     if (apply) {
@@ -2979,8 +3030,8 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     record.settle_begin_ns = begin;
     record.applied = apply ? 1U : 0U;
     record.waves = static_cast<std::uint32_t>(waves);
-    __threadfence();
-    *reinterpret_cast<volatile std::uint64_t*>(&record.sequence) = sequence + 1;
+    cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device> ready(record.sequence);
+    ready.store(sequence + 1, cuda::memory_order_release);
 
     if (access_accounting_enabled()) {
         // Settle mode counts the loads that read a registered page: each is
@@ -3030,6 +3081,8 @@ static_assert(sizeof(HbfsimSettleView) == 48);
 // kernel's registers per thread, 0 = unknown).
 __device__ std::uint32_t settle_block_wave(const settle::Descriptor& d, std::uint32_t registers)
 {
+    if (gridDim.x == 1 && gridDim.y == 1 && gridDim.z == 1)
+        return settle::kSingleWave;
     std::uint32_t block_smem = 0;
     asm volatile("mov.u32 %0, %%total_smem_size;" : "=r"(block_smem));
     const std::uint64_t block_threads = static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z;
@@ -3183,6 +3236,9 @@ __device__ __forceinline__ void settle_exit_impl(
         static_cast<std::uint64_t>(__reduce_add_sync(mask, access_bytes & 0xffffU)) +
         (static_cast<std::uint64_t>(__reduce_add_sync(mask, access_bytes >> 16)) << 16);
     const auto busy = __popc(__ballot_sync(mask, accesses != 0));
+    // Order the lanes' stack counts and request widths before the
+    // leader settles them, even when no inter-warp atomic is needed.
+    __syncwarp(mask);
     if (static_cast<int>(lane_id()) != __ffs(static_cast<int>(mask)) - 1) {
         return;
     }
@@ -3190,6 +3246,19 @@ __device__ __forceinline__ void settle_exit_impl(
         static_cast<std::uintptr_t>(area_address));
     const auto grid = grid_epoch();
     auto* slot = &area->slots[grid % settle::kLaunchSlots];
+    const auto threads =
+        static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z *
+        (static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z);
+    const std::uint64_t arrivals = __popc(mask);
+    if (settle::store_warp_exit(*slot, threads, arrivals, touched, longest, busy, group_latency)) {
+        if (group_accesses && access_accounting_enabled()) {
+            slot->accesses = group_accesses;
+            slot->access_bytes = group_bytes;
+        }
+        // The caller is also the only reader of these reductions.
+        settle_launch<serial>(area, slot, grid, threads, registers);
+        return;
+    }
     // Request accounting (module-local, off unless the driver enabled it):
     // the slot collects the launch's in-range loads; the settling thread
     // adds them to the module's counters once.
@@ -3223,10 +3292,6 @@ __device__ __forceinline__ void settle_exit_impl(
                      "l"(static_cast<unsigned long long>(group_latency))
                      : "memory");
     }
-    const auto threads =
-        static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z *
-        (static_cast<std::uint64_t>(blockDim.x) * blockDim.y * blockDim.z);
-    const std::uint64_t arrivals = __popc(mask);
     if (threads < (1ULL << 32)) {
         // One atomic: first touches in the high half, threads in the low
         // half. acq_rel orders the chain update above before the count, so

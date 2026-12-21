@@ -42,6 +42,7 @@ struct LoadedModule {
     std::uintptr_t module{0};
     std::uintptr_t function{0};
     std::uintptr_t clock{0};
+    std::uintptr_t routed{0};
 };
 
 // One loaded prefetch module per CUDA context. An entry is dropped when the

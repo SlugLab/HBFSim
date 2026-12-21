@@ -202,6 +202,19 @@ int main(int argc, char** argv)
                 cuCtxDestroy(context);
                 return failures == 0 ? 0 : 1;
             }
+            if (!slack_mode) {
+                // Check the per-lane completion, not just the kernel runtime.
+                for (const unsigned lanes : {19U, 32U}) {
+                    f.configure(slow, false, fs::Mode::Apply, {{0, 1}});
+                    const auto peers = f.launch(RunMode::Apply, "consume_page_peers", 1, lanes,
+                                                {&f.data, &f.out});
+                    expect(peers.record.pages == 1 && peers.accounting.service_requests == 1 &&
+                               peers.accounting.in_range_intersection_bytes == lanes * 16,
+                           "shared page: one request for all lanes");
+                    expect(*std::min_element(peers.out.begin(), peers.out.end()) >= 180'000,
+                           "shared page: all lanes wait at least 90% of 200 us");
+                }
+            }
             // 512 warps, two first touches each in one group: one service.
             run_case(f, {"pair", slow, "consume_pair", 64, 256, ~0u, L, 1024}, L);
             // Independent work of 150 us between copy and wait: 50 us left.

@@ -63,6 +63,10 @@ int child()
         dlsym(RTLD_DEFAULT, "hbfsim_prefetch_async"));
     auto get_api = reinterpret_cast<hbfsim::LaunchGateGetApi>(
         dlsym(RTLD_DEFAULT, "hbfsim_launch_gate_get_api"));
+    using routed_type = int (*)(void*, std::size_t, unsigned, const int*, unsigned, CUstream_st*);
+    auto routed = reinterpret_cast<routed_type>(dlsym(RTLD_DEFAULT, "hbfsim_prefetch_routed_async"));
+    CHECK(routed != nullptr);
+    if (!routed) return 1;
     CHECK(prefetch != nullptr);
     CHECK(get_api != nullptr);
     if (prefetch == nullptr || get_api == nullptr) return 1;
@@ -153,7 +157,15 @@ int child()
                              arguments, 2) == 2);
     CHECK(launched_stream == nullptr);
     CHECK(arguments[1] == kRangeEnd - kRangeBegin);
-    const int prefetch_launches = 2;
+    const auto* ids = reinterpret_cast<const int*>(0x70000000);
+    CHECK(routed(inside, 4096, 2, nullptr, 1, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(routed(inside, 4096, 256, ids, 1, stream) == HBFSIM_PREFETCH_OUTSIDE_RANGE);
+    CHECK(routed(inside, 4096, 2, ids, 1, stream) == HBFSIM_PREFETCH_OK);
+    CHECK(fakeCudaLastLaunch(&function, grid, block, &launched_stream,
+                             arguments, 2) == 2);
+    CHECK(launched_stream == stream && grid[1] == 1);
+    CHECK(arguments[0] == kRangeBegin + 8192 && arguments[1] == 4096);
+    const int prefetch_launches = 3;
 #endif
 
     // After the owner retires, the module's alias is cleared and calls fail.

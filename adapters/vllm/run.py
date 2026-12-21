@@ -22,6 +22,9 @@ import time
 import traceback
 from typing import Any
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import hbfsim_timing as timing  # noqa: E402
+
 # Phases of one run, in order, reported in result.json "phases" (seconds):
 # process_start  from process creation (incl. the preloaded bpftime agent) to main()
 # imports        vLLM / HBFSim loader imports and loader registration
@@ -118,6 +121,7 @@ def suppress_static_fatbin_scan(enabled: bool):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    timing.add_hybrid_args(parser)
     parser.add_argument("--mode", choices=("baseline", "timing"), required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--tokenizer")
@@ -149,7 +153,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--hbf-timing-model",
-        choices=("reference", "fast", "hybrid"),
+        choices=timing.MODELS,
         default=None,
     )
     parser.add_argument("--seed", type=int, default=0)
@@ -185,15 +189,16 @@ def parse_args() -> argparse.Namespace:
                     args.placement = static[config["arch"]]
                     args.profile = args.profile or os.environ["HBFSIM_FAST_PROFILE"]
             if args.placement:
-                args.profile = choice.resolve_profile(args.placement, args.profile)
-                if args.hbf_timing_model not in (None, "fast"):
-                    parser.error("--placement requires fast timing")
-                args.hbf_timing_model = "fast"
+                ratio = args.comprehensive_ratio is not None or "HBFSIM_COMPREHENSIVE_RATIO" in os.environ
+                args.hbf_timing_model = args.hbf_timing_model or ("hybrid" if ratio else "fast")
+                args.profile = choice.resolve_profile(
+                    args.placement, args.profile, timing_model=args.hbf_timing_model)
         except (ValueError, OSError) as error:
             parser.error(str(error))
     elif args.placement:
         parser.error("--placement requires --mode timing")
-    args.hbf_timing_model = args.hbf_timing_model or "hybrid"
+    args.hbf_timing_model = timing.validate_hybrid_args(
+        parser, args, args.hbf_timing_model or "hybrid")
     return args
 
 
@@ -319,6 +324,8 @@ def base_manifest(args: argparse.Namespace, cache: pathlib.Path) -> dict[str, An
             "max_bytes_per_storage": args.hbf_range_bytes,
         },
         "hbf_timing_model": args.hbf_timing_model,
+        "comprehensive_ratio": args.comprehensive_ratio,
+        "hybrid_seed": args.hybrid_seed,
     }
 
 
@@ -597,6 +604,7 @@ def main() -> int:
     phases.add("process_start", process_age_seconds())
     args = parse_args()
     validate_args(args)
+    timing.configure_hybrid(args, os.environ)
     if args.paired_wait_blocks and (
             args.paired_wait_blocks < 0 or args.mode != "timing" or
             args.hbf_timing_model != "fast" or not args.warmup_native or
@@ -608,7 +616,11 @@ def main() -> int:
                          "native warmup and no request accounting")
     if args.placement:
         os.environ["HBFSIM_PLACEMENT"] = args.placement
-        os.environ["HBFSIM_FAST_PROFILE"] = args.profile
+        if args.hbf_timing_model == "fast":
+            os.environ["HBFSIM_FAST_PROFILE"] = args.profile
+        else:
+            os.environ["HBFSIM_FAST_IMPL"] = "helper"
+            os.environ.pop("HBFSIM_FAST_PROFILE", None)
     weight_policy = resolve_weight_policy(args)
     if args.mode == "timing":
         configure_instrumentation_policy(weight_policy)

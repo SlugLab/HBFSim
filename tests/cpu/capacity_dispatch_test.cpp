@@ -100,6 +100,12 @@ hbfsim::HbfCompletion engine_completion(
 
 int main()
 {
+    // Keep short GPU-dependent bursts responsive, then give the CPU back.
+    using hbfsim::host_service::poll_sleep_ns;
+    static_assert(poll_sleep_ns(0) == 0);
+    static_assert(poll_sleep_ns(200'000) < 100'000);
+    static_assert(poll_sleep_ns(5'000'000) == 1'000'000);
+
     using hbfsim::host_service::PreparedDispatch;
     using hbfsim::host_service::RequestDispatcher;
 

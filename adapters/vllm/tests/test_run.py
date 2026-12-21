@@ -392,3 +392,32 @@ def test_legacy_matrix_infers_only_split_a2(monkeypatch, tmp_path):
                                          "--hbf-timing-model", "fast"])
         assert run_module.parse_args().placement == expected
         assert "HBFSIM_PLACEMENT" not in os.environ
+
+
+def test_hybrid_controls(monkeypatch):
+    import pytest
+    argv = ["run.py", "--mode", "timing", "--model", "m", "--report-dir", "r"]
+    monkeypatch.setattr(sys, "argv", argv + ["--comprehensive-ratio", "0.1", "--hybrid-seed", "42"])
+    args = run_module.parse_args()
+    assert (args.hbf_timing_model, args.comprehensive_ratio, args.hybrid_seed) == ("hybrid", 0.1, 42)
+    for value in ("nan", "-0.1", "1.01"):
+        monkeypatch.setattr(sys, "argv", argv + ["--comprehensive-ratio", value])
+        with pytest.raises(SystemExit):
+            run_module.parse_args()
+
+
+def test_single_hbf_hybrid_uses_matching_device(monkeypatch):
+    import json
+    import pytest
+    base = ["run.py", "--mode", "timing", "--model", "m", "--report-dir", "r", "--placement"]
+    monkeypatch.setattr(sys, "argv", base + ["h"])
+    fast = json.loads(pathlib.Path(run_module.parse_args().profile).read_text())
+    monkeypatch.setattr(sys, "argv", base + ["h", "--comprehensive-ratio", "0.25"])
+    args = run_module.parse_args()
+    profile = json.loads(pathlib.Path(args.profile).read_text())
+    assert args.hbf_timing_model == "hybrid" and not profile.get("pools")
+    for key in ("capacity_bytes", "page_bytes", "read_latency_ns", "aggregate_bandwidth_bytes_per_s"):
+        assert fast[key] == profile[key]
+    monkeypatch.setattr(sys, "argv", base + ["i", "--comprehensive-ratio", "0.25"])
+    with pytest.raises(SystemExit):
+        run_module.parse_args()

@@ -290,7 +290,7 @@ int main(int argc, char** argv)
         hbfsim::host_service::atomic_store(
             control.header()->reserved0,
             hbfsim::host_service::kControlCapabilityCapacityMedia |
-                zero_wait_flag,
+                zero_wait_flag | (requested_flags & hbfsim::control_flags::kHybridQuota),
             std::memory_order_release);
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
             control, hbfsim::host_service::RequestDispatcher::Engine{
@@ -393,6 +393,9 @@ int main(int argc, char** argv)
 #else
         const auto gate_tick=[] {};
 #endif
+        const bool adaptive = dispatcher &&
+            control.header()->timing_model != HBFSIM_MODEL_FAST;
+        std::uint64_t last_progress_ns = 0;
         for (;;) {
             gate_tick();
             bool progressed = false;
@@ -406,9 +409,14 @@ int main(int argc, char** argv)
                 0) {
                 break;
             }
-            if (!progressed) {
+            if (progressed) {
+                if (adaptive) last_progress_ns = monotonic_ns();
+            } else {
                 gate_tick();
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const auto pause = last_progress_ns
+                    ? hbfsim::host_service::poll_sleep_ns(monotonic_ns() - last_progress_ns)
+                    : 1'000'000;
+                if (pause) std::this_thread::sleep_for(std::chrono::nanoseconds(pause));
             }
         }
 

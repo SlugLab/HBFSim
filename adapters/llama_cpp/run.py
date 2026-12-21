@@ -8,7 +8,11 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import hbfsim_timing as timing  # noqa: E402
 
 
 def generated_text(stdout: str, prompt: str) -> str:
@@ -35,12 +39,15 @@ def run_once(args: argparse.Namespace, mode: str, destination: pathlib.Path) -> 
     ]
     config = None
     if mode == "timing":
+        timing.configure_hybrid(args, environment)
         profile = json.loads(args.profile.read_text())
         delay_ns = args.delay_ns or int(profile["read_latency_ns"]) * int(profile["time_scale"])
         config = {
             "profile_path": str(args.profile.resolve()),
             "report_dir": str(destination.resolve()),
             "timing_model": args.timing_model,
+            "comprehensive_ratio": args.comprehensive_ratio,
+            "hybrid_seed": args.hybrid_seed,
             "probe_ptx": str((args.hbf_build / "hbfsim_llama_probe.ptx").resolve()),
             "probe_library": str((args.hbf_build / "libhbfsim_llama_probe.so").resolve()),
             "delay_ns": delay_ns,
@@ -78,19 +85,22 @@ def run_once(args: argparse.Namespace, mode: str, destination: pathlib.Path) -> 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    timing.add_hybrid_args(parser)
     parser.add_argument("--mode", choices=("baseline", "timing", "compare"), default="compare")
     parser.add_argument("--llama-cli", type=pathlib.Path, required=True)
     parser.add_argument("--model", type=pathlib.Path, required=True)
     parser.add_argument("--hbf-build", type=pathlib.Path, required=True)
     parser.add_argument("--profile", type=pathlib.Path, required=True)
     parser.add_argument("--report-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--timing-model", choices=("reference", "fast", "hybrid"), default="hybrid")
+    parser.add_argument("--timing-model", choices=timing.MODELS, default="hybrid")
     parser.add_argument("--delay-ns", type=int, default=0)
     parser.add_argument("--prompt", default="The fastest route to reliable systems is")
     parser.add_argument("--tokens", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--dry-run", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.timing_model = timing.validate_hybrid_args(parser, args, args.timing_model)
+    return args
 
 
 def main() -> int:

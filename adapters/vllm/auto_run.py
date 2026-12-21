@@ -17,6 +17,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import hbfsim_timing as timing  # noqa: E402
+
 import auto_prepare_ptx
 
 
@@ -155,6 +158,9 @@ def _timing_args(args: argparse.Namespace, report: pathlib.Path) -> list[str]:
         "--hbf-instrumentation-policy", args.hbf_instrumentation_policy,
         "--hbf-timing-model", args.hbf_timing_model,
     ]
+    if args.comprehensive_ratio is not None:
+        result += ["--comprehensive-ratio", str(args.comprehensive_ratio),
+                   "--hybrid-seed", str(args.hybrid_seed)]
     for pattern in args.hbf_include_pattern:
         result += ["--hbf-include-pattern", pattern]
     for pattern in args.hbf_exclude_pattern:
@@ -857,6 +863,7 @@ def execute(args: argparse.Namespace, *,
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    timing.add_hybrid_args(parser)
     parser.add_argument("--model", required=True)
     parser.add_argument("--tokenizer")
     parser.add_argument("--profile")
@@ -872,7 +879,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hbf-instrumentation-policy",
                         choices=("strict", "partial"), default="strict")
     parser.add_argument("--hbf-timing-model",
-                        choices=("reference", "fast", "hybrid"), default="hybrid")
+                        choices=timing.MODELS, default="hybrid")
     parser.add_argument("--kernel-pattern", action="append", default=[])
     parser.add_argument("--num-prompts", type=int, default=4)
     parser.add_argument("--input-len", type=int, default=32)
@@ -898,6 +905,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--objdump", default="llvm-objdump")
     args = parser.parse_args(argv)
+    args.hbf_timing_model = timing.validate_hybrid_args(parser, args, args.hbf_timing_model)
     if args.hbf_weight_selection == "include" and not args.hbf_include_pattern:
         parser.error("include selection requires --hbf-include-pattern")
     if args.hbf_weight_selection != "include" and args.hbf_include_pattern:

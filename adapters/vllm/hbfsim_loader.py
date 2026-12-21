@@ -219,9 +219,8 @@ class TimingConfig:
         if option:
             if _arch_placement is None:
                 raise ValueError("placement requires the arch_placement module")
-            profile = choice.resolve_profile(option, profile)
-            if raw.get("timing_model", "fast") != "fast":
-                raise ValueError("placement requires fast timing")
+            profile = choice.resolve_profile(
+                option, profile, timing_model=raw.get("timing_model", "fast"))
         report = str(raw.get("report_dir", ""))
         ring = int(raw.get("ring_capacity", 64))
         timeout = int(raw.get("request_timeout_ns", 1_000_000_000))
@@ -230,6 +229,8 @@ class TimingConfig:
         parameter_regex = str(raw.get("parameter_regex", ""))
         max_bytes = int(raw.get("max_bytes_per_storage", 0))
         timing_model = str(raw.get("timing_model", "fast" if option else "hybrid"))
+        if timing_model == "comprehensive":
+            timing_model = "reference"
         explicit_selection = "weight_selection" in raw
         weight_selection = str(raw.get(
             "weight_selection", "include" if parameter_regex else "all"))
@@ -285,7 +286,7 @@ class TimingConfig:
             raise ValueError("max_bytes_per_storage must be nonnegative")
         if timing_model not in _TIMING_MODELS:
             raise ValueError(
-                "timing_model must be reference, fast, or hybrid"
+                "timing_model must be comprehensive (reference), fast, or hybrid"
             )
         config = cls(
             profile_path=profile,
@@ -311,7 +312,11 @@ class TimingConfig:
         )
         if option:
             os.environ["HBFSIM_PLACEMENT"] = option
-            os.environ["HBFSIM_FAST_PROFILE"] = profile
+            if timing_model == "fast":
+                os.environ["HBFSIM_FAST_PROFILE"] = profile
+            else:
+                os.environ.pop("HBFSIM_FAST_PROFILE", None)
+                os.environ["HBFSIM_FAST_IMPL"] = "helper"
         return config
 
 

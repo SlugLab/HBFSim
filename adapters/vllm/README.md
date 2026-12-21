@@ -13,6 +13,13 @@ pass manifest and one coverage decision with `modeled: true`. Cubin-only
 FlashInfer or Triton kernels may run in timing mode, but are reported as
 `opaque_unmodeled_timing` and do not count as delay injection.
 
+For [Hybrid timing](../../docs/reference/hybrid.md), build with
+`HBFSIM_ENABLE_MQSIM=ON adapters/vllm/build.sh`. Replace the example
+`--profile` argument with
+`--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1` in the
+timing runner. The ratio takes effect immediately. Use `--hybrid-seed`
+to vary the initial sampling phase.
+
 ## Build
 
 The validated stack is recorded in [compatibility.json](compatibility.json).
@@ -121,3 +128,28 @@ per-warp GPU/host emulator overhead; it is not a prediction of HBF hardware.
 
 See the [exact live-delay proof](../../docs/proofs/2026-08-11-vllm-exact-live-delay.md)
 for the benchmark, CD8P comparison, durable artifacts, and claim boundary.
+
+## Prefetch the down projection after routing
+
+On the daisy chain, Fast can start fetching W2 while the GPU computes W13.
+Save the following configuration as `routed.json` and set
+`HBFSIM_ARCH_CONFIG=$PWD/routed.json` before running `run_timing.sh`. Replace the example `--profile` argument with
+`--placement daisy-chain --hbf-timing-model fast`. Register the complete
+W2 tensors so each layer's expert rows lie in a single timing range.
+
+```json
+{
+  "schema_version": 1,
+  "arch": "a1",
+  "placement": {"policy": "all"},
+  "routing_hook": "select_experts",
+  "prefetch": {"policy": "routed_w2", "min_routes": 32}
+}
+```
+
+The GPU reads contiguous CUDA int32 expert IDs on the routing stream and
+fetches each selected row once. `min_routes` counts IDs before deduplication.
+With eight IDs per token, 32 skips single-token decoding. Use 1 to prefetch
+at every step, or set the policy to `none` for demand reads. Check
+`prefetch_calls` in `arch-runtime.json` and page counts in
+`arch-pool-report.json`.

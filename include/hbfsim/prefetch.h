@@ -41,6 +41,14 @@ enum {
 
 int hbfsim_prefetch_async(void* ptr, size_t bytes, struct CUstream_st* stream);
 
+/* Prefetch rows selected by a device array of int32 indices. Repeated
+ * indices select a row once. Negative and out-of-range indices are ignored.
+ * The row matrix must be a single registered timing range. Keep indices
+ * accessible on this CUDA device until the operation on stream completes. */
+int hbfsim_prefetch_routed_async(void* ptr, size_t row_bytes, unsigned rows,
+                                 const int* indices, unsigned count,
+                                 struct CUstream_st* stream);
+
 #ifdef __cplusplus
 }
 #endif

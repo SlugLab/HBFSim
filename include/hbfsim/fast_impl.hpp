@@ -204,6 +204,10 @@ inline bool prefilter_owns_fast_area(const char* prefilter, const Choice& choice
 // be loaded: the helper models every profile).
 inline Choice choose_from_environment()
 {
+    // An explicit Hybrid quota requires the per-request dispatcher even if
+    // the parent shell selected a settle profile for a previous Fast run.
+    if (std::getenv("HBFSIM_COMPREHENSIVE_RATIO") != nullptr)
+        return choose("helper", nullptr, false);
     const char* impl = std::getenv("HBFSIM_FAST_IMPL");
     const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
     const char* refusal = nullptr;

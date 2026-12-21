@@ -24,6 +24,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -1246,6 +1248,38 @@ bool valid_options(const hbfsim_options* options,
            options->request_timeout_ns != 0;
 }
 
+struct HybridQuota {
+    std::uint32_t ppm{};
+    std::uint32_t seed{};
+};
+
+template <class T>
+bool parse_number(std::string_view text, T& value)
+{
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool hybrid_quota(std::uint32_t mode, std::optional<HybridQuota>& quota)
+{
+    const auto* ratio = std::getenv("HBFSIM_COMPREHENSIVE_RATIO");
+    const auto* seed = std::getenv("HBFSIM_HYBRID_SEED");
+    if (!ratio) return !seed;
+    double share{};
+    HybridQuota q{};
+    if (mode != HBFSIM_MODEL_HYBRID || !parse_number(ratio, share) ||
+        !std::isfinite(share) || share < 0 || share > 1 ||
+        (seed && !parse_number(seed, q.seed))) {
+        return false;
+    }
+    q.ppm = static_cast<std::uint32_t>(std::round(share * 1'000'000));
+    if ((q.ppm == 0 && share != 0) || (q.ppm == 1'000'000 && share != 1))
+        return false;
+    quota = q;
+    return true;
+}
+
 struct UcieLaunchOptions {
     std::string top_profile;
     std::string worker;
@@ -1904,6 +1938,8 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
     if (!valid_options(options, out)) {
         return HBFSIM_INVALID_ARGUMENT;
     }
+    std::optional<HybridQuota> quota;
+    if (!hybrid_quota(options->mode, quota)) return HBFSIM_INVALID_ARGUMENT;
     std::optional<UcieLaunchOptions> ucie;
     try {
         ucie = configured_ucie_launch_options();
@@ -2073,6 +2109,11 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
                   profile.reference_sample_rate *
                   static_cast<long double>(
                       std::numeric_limits<std::uint64_t>::max()));
+    if (quota) {
+        control.header()->reference_sample_threshold = quota->ppm;
+        control.header()->reference_warmup_requests = quota->seed;
+        control.header()->reserved0 |= hbfsim::control_flags::kHybridQuota;
+    }
     try {
         context->ranges = std::make_unique<RangeTable>(
             control, profile.page_bytes, profile.capacity_bytes);
@@ -2332,6 +2373,12 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
         (hbfsim::host_service::atomic_load(
              control.header()->reserved0, std::memory_order_acquire) &
          hbfsim::host_service::kControlCapabilityUcieBackend) == 0) {
+        release_context(context.release(), true);
+        return HBFSIM_IO_ERROR;
+    }
+    if (quota &&
+        !(host_service::atomic_load(control.header()->reserved0, std::memory_order_acquire) &
+          control_flags::kHybridQuota)) {
         release_context(context.release(), true);
         return HBFSIM_IO_ERROR;
     }

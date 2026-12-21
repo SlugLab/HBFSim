@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <initializer_list>
 
 #define CHECK(condition)                                                       \
     do {                                                                       \
@@ -70,6 +71,17 @@ int main()
     static_assert(offsetof(SharedControlHeader, empirical_flags) ==
                   offsetof(host_service::SharedControlHeader,
                            empirical_flags));
+    // Explicit shares apply from the first request, even in short runs.
+    for (auto seed : {0u, 42u}) {
+        unsigned selected = 0;
+        for (unsigned n = 0; n < 100; ++n) {
+            CHECK(!hybrid_quota_sample(n, 0, seed));
+            CHECK(hybrid_quota_sample(n, 1'000'000, seed));
+            selected += hybrid_quota_sample(n, 100'000, seed);
+            CHECK(selected >= (n + 1) / 10 && selected <= (n + 10) / 10);
+        }
+        CHECK(selected == 10);
+    }
     static_assert(hbfsim::device::hybrid_reference_sample(0, 4, 0, 7));
     static_assert(!hbfsim::device::hybrid_reference_sample(
         100, 4, 0, 7));

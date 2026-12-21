@@ -7,6 +7,8 @@ HBFSIM_TRITON_PTX_STAGE=${HBFSIM_TRITON_PTX_STAGE:-/dev/shm/hbfsim-vllm-ptx-stag
 # Select the FAST implementation before preparing PTX, including per-cell
 # profile overrides supplied by run_matrix.py.
 profile=
+timing_model=
+has_ratio=${HBFSIM_COMPREHENSIVE_RATIO+x}
 use_tmpfs=0
 args=()
 while (( $# )); do
@@ -15,6 +17,10 @@ while (( $# )); do
             echo "--coverage-tmpfs stages coverage in DRAM until activation checks finish."
             exec python3 "$HBFSIM_ROOT/adapters/vllm/run.py" --help ;;
         --coverage-tmpfs) use_tmpfs=1; shift ;;
+        --hbf-timing-model) timing_model=${2:?missing model}; args+=("$1" "$2"); shift 2 ;;
+        --hbf-timing-model=*) timing_model=${1#*=}; args+=("$1"); shift ;;
+        --comprehensive-ratio|--hybrid-ratio|--comprehensive-ratio=*|--hybrid-ratio=*)
+            has_ratio=x; args+=("$1"); shift ;;
         --placement) HBFSIM_PLACEMENT=${2:?missing placement}; shift 2 ;;
         --placement=*) HBFSIM_PLACEMENT=${1#*=}; shift ;;
         --profile) profile=${2:?missing profile}; args+=("$1" "$2"); shift 2 ;;
@@ -22,12 +28,22 @@ while (( $# )); do
         *) args+=("$1"); shift ;;
     esac
 done
+use_helper=0
+if [[ -n $has_ratio || ( -n $timing_model && $timing_model != fast ) ]]; then
+    use_helper=1
+    unset HBFSIM_FAST_PROFILE
+    export HBFSIM_FAST_IMPL=helper
+fi
 if [[ -v HBFSIM_PLACEMENT ]]; then
     selector="$HBFSIM_ROOT/scripts/placement.py"
     HBFSIM_PLACEMENT=$(python3 "$selector" --name --placement "$HBFSIM_PLACEMENT")
     export HBFSIM_PLACEMENT
-    HBFSIM_FAST_PROFILE=$(python3 "$selector" --launch --profile "$profile")
-    export HBFSIM_FAST_PROFILE
+    if (( use_helper )); then
+        [[ $HBFSIM_PLACEMENT == hbf-only ]] || { echo "$HBFSIM_PLACEMENT requires fast timing" >&2; exit 64; }
+    else
+        HBFSIM_FAST_PROFILE=$(python3 "$selector" --launch --profile "$profile")
+        export HBFSIM_FAST_PROFILE
+    fi
 fi
 triton_cache="$HBFSIM_VLLM_CACHE/triton"
 pass_library="${HBFSIM_BUILD_DIR:?HBFSIM_BUILD_DIR is required}/libptxpass_hbf.so"

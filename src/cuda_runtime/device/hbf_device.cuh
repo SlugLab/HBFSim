@@ -812,6 +812,17 @@ HBFSIM_HOST_DEVICE constexpr std::uint64_t fast_hash(
     return value ^ (value >> 31);
 }
 
+// Count the crossings of a fixed-point accumulator. Any consecutive N
+// tickets select floor(N*r) or ceil(N*r) requests, even across a period.
+// Reduce first so long contexts cannot overflow the product.
+HBFSIM_HOST_DEVICE constexpr bool hybrid_quota_sample(
+    std::uint64_t sequence, std::uint64_t ppm, std::uint32_t seed) noexcept
+{
+    constexpr std::uint64_t period = 1'000'000;
+    const auto phase = fast_hash(seed) % period;
+    return ((sequence % period) * ppm + phase) % period + ppm >= period;
+}
+
 HBFSIM_HOST_DEVICE constexpr bool hybrid_reference_sample(
     std::uint64_t sequence, std::uint32_t warmup,
     std::uint64_t threshold, std::uint64_t key) noexcept

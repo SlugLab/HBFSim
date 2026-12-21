@@ -32,7 +32,10 @@ The second command prints `daisy-chain` and the third prints the path to
 ```
 
 Use the same selector in [the vLLM launcher](../../adapters/vllm/run_timing.sh).
-It sets `HBFSIM_FAST_PROFILE` before rewriting PTX. A custom profile must
+Fast sets `HBFSIM_FAST_PROFILE` before rewriting PTX. For HBF-only,
+`--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1`
+uses the equivalent single-device profile and sends 10% of requests to
+[Comprehensive](hybrid.md). A custom profile must
 match the architecture ID. Supply an absolute profile path to an installed
 adapter running outside the source tree. Keep the selected profile fixed
 throughout a run.

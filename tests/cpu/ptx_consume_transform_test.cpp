@@ -131,6 +131,13 @@ int main()
     CHECK(consume.modified);
     const auto entry = entry_body(consume.output_ptx, "pipe_kernel");
 
+    // Only the active lanes copying a page share that instruction's deadline.
+    CHECK(count(entry, "match.any.sync.b64 %hbfsim_cw_peers_") == 3);
+    CHECK(count(entry, "max.u64 %hbfsim_cw_cur, %hbfsim_cw_cur, %hbfsim_cw_ln;") == 3);
+    CHECK(count(entry, "bar.sync") == count(kModule, "bar.sync"));
+    CHECK(count(entry_body(transformed(kModule, true, true).output_ptx, "pipe_kernel"),
+                "%hbfsim_cw_peers_") == 0);
+
     // A copy can carry fewer valid bytes than its destination width.
     CHECK(count(entry, "add.u32 %hbfsim_sl_hitb, %hbfsim_sl_hitb, %r3;") == 3);
     hbfsim::ptx::TransformRequest sizes{};
@@ -276,6 +283,10 @@ int main()
         const auto body = entry_body(capped.output_ptx, "pipe_kernel");
         CHECK(count(body, ".maxnreg 128") == 1);
         CHECK(body.find(".maxnreg 128") < body.find("{"));
+        request.full_ptx.insert(at + 2, ".maxnreg 120\n");
+        CHECK(count(entry_body(hbfsim::ptx::transform_ptx(request).output_ptx,
+                               "pipe_kernel"), ".maxnreg") == 1);
+        request.full_ptx = limited;
         request.fast_consume = false;
         CHECK(entry_body(hbfsim::ptx::transform_ptx(request).output_ptx, "pipe_kernel")
                   .find(".maxnreg") == std::string::npos);
@@ -283,6 +294,15 @@ int main()
         request.full_ptx = kModule;
         CHECK(entry_body(hbfsim::ptx::transform_ptx(request).output_ptx, "pipe_kernel")
                   .find(".maxnreg") == std::string::npos);
+
+        // Preserve a native 1,024-thread launch across toolkit versions.
+        std::ofstream(fake) << "#!/bin/sh\n"
+                               "echo \"ptxas info    : Compiling entry function 'pipe_kernel' for 'sm_120'\"\n"
+                               "echo \"ptxas info    : Used 32 registers\"\n";
+        request.full_ptx += "\n// wide native kernel\n";
+        request.fast_consume = false;
+        CHECK(count(entry_body(hbfsim::ptx::transform_ptx(request).output_ptx,
+                               "pipe_kernel"), ".maxnreg 64") == 1);
     }
 
 #if defined(HBFSIM_TEST_PTXAS)

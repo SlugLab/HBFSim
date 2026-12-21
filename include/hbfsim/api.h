@@ -36,7 +36,10 @@ enum hbfsim_cache_policy {
 
 enum hbfsim_model_mode {
     HBFSIM_MODEL_REFERENCE = 0,
+    HBFSIM_MODEL_COMPREHENSIVE = HBFSIM_MODEL_REFERENCE,
     HBFSIM_MODEL_FAST = 1,
+    /* For timing ranges set HBFSIM_COMPREHENSIVE_RATIO in [0,1] before
+     * context creation, or omit it for profile sampling and warmup. */
     HBFSIM_MODEL_HYBRID = 2
 };
 

@@ -16,11 +16,14 @@ def test_microbench_matrix() -> None:
         subprocess.run(
             [sys.executable, str(runner), "--build-dir", str(build),
              "--profile", str(root / "configs/profiles/nominal.json"),
-             "--quick", "--output", str(summary)],
+             "--quick", "--comprehensive-ratio", "0.25", "--output", str(summary)],
             cwd=root, check=True, timeout=120)
         report = json.loads(summary.read_text())
         assert report["schema_version"] == 1
-        assert report["cases"]
+        hybrid, = (c for c in report["cases"] if c["mode"] == "hybrid")
+        counts = hybrid["requests"]
+        assert counts["reference"] == counts["completed"] > 0
+        assert abs(counts["reference"] - 0.25 * (counts["fast"] + counts["reference"])) < 1
         for case in report["cases"]:
             assert case["checksum"] == case["baseline_checksum"]
             if case["mode"] != "baseline":

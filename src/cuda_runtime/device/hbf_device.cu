@@ -1258,18 +1258,22 @@ __device__ CompletionResult resolve_fast_or_hybrid(
     const auto sample_key = media.logical_address ^
                             (static_cast<std::uint64_t>(range.range_id) << 32) ^
                             operation;
+    const auto flags = config == header ? system_acquire(&header->reserved0)
+                                        : config->reserved0;
     if (config->timing_model == kHybrid &&
-        hbfsim::device::hybrid_reference_sample(
-            sequence, config->reference_warmup_requests,
-            config->reference_sample_threshold, sample_key)) {
+        ((flags & hbfsim::control_flags::kHybridQuota)
+             ? hbfsim::device::hybrid_quota_sample(
+                   sequence, config->reference_sample_threshold,
+                   config->reference_warmup_requests)
+             : hbfsim::device::hybrid_reference_sample(
+                   sequence, config->reference_warmup_requests,
+                   config->reference_sample_threshold, sample_key))) {
         (void)(state != nullptr ? device_fetch_add(&state->reference_requests, 1) : system_fetch_add(&header->reference_requests, 1));
         return resolve_leader(header, state, range, media, operation);
     }
     if (config->timing_model != kFast && config->timing_model != kHybrid) {
         return {.status = RequestStatus::Unsupported, .admitted = 0};
     }
-    const auto flags = config == header ? system_acquire(&header->reserved0)
-                                        : config->reserved0;
     const bool zero_injected_wait =
         (flags & hbfsim::control_flags::kZeroInjectedWait) != 0;
     const auto pools = arch_pool_lookup(config);

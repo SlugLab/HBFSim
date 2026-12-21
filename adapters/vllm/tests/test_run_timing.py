@@ -121,3 +121,10 @@ def test_coverage_tmpfs_is_published_after_validation(tmp_path):
     path = pathlib.Path(seen["HBFSIM_COVERAGE_PATH"])
     assert path.is_relative_to("/dev/shm") and not path.exists()
     assert (tmp_path / "coverage.jsonl").read_text() == "checked\n"
+
+
+def test_hybrid_overrides_inherited_fast_profile_before_ptx_staging(tmp_path):
+    seen = _run(_tree(tmp_path), "--comprehensive-ratio", "0.1",
+                HBFSIM_FAST_IMPL="settle", HBFSIM_FAST_PROFILE="stale")
+    assert seen["HBFSIM_FAST_IMPL"] == "helper"
+    assert "HBFSIM_FAST_PROFILE" not in seen

@@ -119,6 +119,18 @@ int main(int argc, char** argv)
         ("hbfsim-wait-mode-" + std::to_string(::getpid()));
     std::filesystem::create_directories(report_dir);
 
+    ::setenv("HBFSIM_COMPREHENSIVE_RATIO", "nan", 1);
+    CHECK(expect_status(nominal, report_dir, daemon, HBFSIM_MODEL_HYBRID) ==
+          HBFSIM_INVALID_ARGUMENT);
+    ::setenv("HBFSIM_COMPREHENSIVE_RATIO", "0.1", 1);
+    CHECK(expect_status(nominal, report_dir, daemon, HBFSIM_MODEL_FAST) ==
+          HBFSIM_INVALID_ARGUMENT);
+    ::setenv("HBFSIM_HYBRID_SEED", "42", 1);
+    CHECK(expect_status(nominal, report_dir, daemon, HBFSIM_MODEL_HYBRID) ==
+          HBFSIM_OK);
+    ::unsetenv("HBFSIM_HYBRID_SEED");
+    ::unsetenv("HBFSIM_COMPREHENSIVE_RATIO");
+
     // Default (unset) and explicit nominal keep the wait.
     ::unsetenv("HBFSIM_HBF_WAIT_MODE");
     expect_created(nominal, report_dir, daemon, false);

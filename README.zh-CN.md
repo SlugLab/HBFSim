@@ -284,7 +284,9 @@ HBFSim 将 **MQSim 用作 flash 介质模型，而不是 SSD 主机软件栈模�
 |---|---|
 | `reference` | 请求交给在线 MQSim，使用详细介质服务模型 |
 | `fast` | 根据所选 profile，在 GPU 本地计算时序，避免逐请求的主机往返 |
-| `hybrid` | 结合快速路径与参考路径，在可配置预热后将部分请求送入 MQSim |
+| `hybrid` | 按比例把计时请求送入 Comprehensive（MQSim），其余请求由 GPU 上的 Fast 辅助函数处理 |
+
+在 vLLM 启动参数中加入 `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1`，即可从第一个请求开始，每十个请求中有一个交给 MQSim。[Hybrid 使用说明](docs/reference/hybrid.md)介绍了采样种子、C 接口、请求计数和验证命令。
 
 **Capacity 模式始终走参考路径。** `fast` 的参数由 profile 决定：合成 profile 用于假设扫描，`cd8p-vmem-p50` 则来自实测软件路径的标定曲线，二者不能混同。[后端实现与实验](docs/proofs/2026-08-11-hybrid-complete.md)
 

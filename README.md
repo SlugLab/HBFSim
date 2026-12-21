@@ -301,7 +301,9 @@ HBFSim uses **MQSim as a flash media model, not as a model of the SSD host softw
 |---|---|
 | `reference` | Requests go to online MQSim, which uses a detailed media service model |
 | `fast` | Computes timing locally on the GPU from the selected profile, avoiding a host round trip per request |
-| `hybrid` | Combines the fast path and the reference path; after a configurable warm-up, sends part of the requests to MQSim |
+| `hybrid` | Routes a fraction of timing requests through Comprehensive (MQSim) and the rest through the Fast helper |
+
+Use `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1` in the vLLM launcher to send one in ten requests to MQSim from the start. The [Hybrid guide](docs/reference/hybrid.md) covers the seed, C API, counters and a small runnable check.
 
 **Capacity mode always uses the reference path.** The parameters of `fast` are determined by the profile: synthetic profiles are for hypothetical sweeps, whereas `cd8p-vmem-p50` comes from a calibration curve of a measured software path, and synthetic profiles must not be confused with `cd8p-vmem-p50`. [Backend implementation and experiments](docs/proofs/2026-08-11-hybrid-complete.md)
 

@@ -9,7 +9,8 @@ Config schema v1:
    "placement": {"policy": "all" | "static_hot",
                  "hbm_budget_bytes": int | null, "hbm_budget_fraction": float | null,
                  "routing_counts_path": path | null},
-   "prefetch": {"policy": "none" | "same_layer" | "next_layer"},
+   "prefetch": {"policy": "none" | "same_layer" | "next_layer" | "routed_w2",
+                "min_routes": int},
    "routing_hook": "none" | "auto" | "select_experts" | "capturer",
    "record_routing": bool, "output_dir": path | null}
 
@@ -21,6 +22,7 @@ Placement:
               registered as HBF timing ranges.  Without routing counts the
               order is (layer, expert) and the record says so.
 Prefetch: after the router of layer l returns top-k ids,
+  routed_w2   prefetches selected W2 rows on the GPU at or above min_routes,
   same_layer  prefetches layer l's routed expert slices,
   next_layer  prefetches layer l+1's slices for the same ids (prediction = the
               previous layer's top-k).
@@ -48,7 +50,8 @@ import hbfsim_placement as choice
 
 ENV = "HBFSIM_ARCH_CONFIG"
 PLACEMENTS = ("all", "static_hot")
-PREFETCH_POLICIES = ("none", "same_layer", "next_layer")
+HOST_POLICIES = ("none", "same_layer", "next_layer")
+PREFETCH_POLICIES = (*HOST_POLICIES, "routed_w2")
 ROUTING_HOOKS = ("none", "auto", "select_experts", "capturer")
 _EXPERT_ALIAS = re.compile(r"layers\.(\d+)\..*experts\.(w13_weight|w2_weight)$")
 _LAYER_MODULE = re.compile(r"layers\.(\d+)\.")
@@ -244,7 +247,7 @@ def _ids(value: Any) -> list[int]:
 class PrefetchEngine:
     def __init__(self, table: dict, policy: str, api: Callable | None,
                  stream_getter: Callable[[], int] | None = None):
-        if policy not in PREFETCH_POLICIES:
+        if policy not in HOST_POLICIES:
             raise ValueError(f"unknown prefetch policy {policy}")
         self.policy, self.api = policy, api
         self.by_layer: dict[int, dict[int, list[tuple[int, int]]]] = {}
@@ -278,6 +281,55 @@ class PrefetchEngine:
                 self.stats["prefetch_bytes"] += size
                 if status:
                     self.stats["api_errors"] += 1
+
+
+class RoutedW2:
+    """Issue W2 service on the router stream after min_routes input IDs.
+
+    The device deduplicates valid expert IDs and accounts for page fills
+    in arch-pool-report.json. The host counts launches without reading IDs.
+    """
+
+    def __init__(self, slices: Iterable[Slice], api=None, stream_getter=None, *, min_routes=1):
+        if type(min_routes) is not int or min_routes < 1:
+            raise ValueError("min_routes must be a positive integer")
+        self.min_routes = min_routes
+        if api is None:
+            api = ctypes.CDLL(None).hbfsim_prefetch_routed_async
+            api.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint,
+                            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
+            api.restype = ctypes.c_int
+        self.api = api
+        self.stream_getter = stream_getter or _current_stream
+        self.rows = {}
+        for item in slices:
+            if item.kind != "w2_weight":
+                continue
+            base, size, n = self.rows.get(item.layer, (item.address, item.size, 0))
+            if item.expert != n or item.address != base + n * size or item.size != size:
+                raise ValueError("routed_w2 requires contiguous expert weights")
+            self.rows[item.layer] = (base, size, n + 1)
+        self.stats = {"policy": "routed_w2", "api_status": "AVAILABLE",
+                      "min_routes": self.min_routes, "route_calls": 0, "prefetch_calls": 0,
+                      "missing_slices": 0, "api_errors": 0, "skipped_no_api": 0}
+
+    def on_route(self, layer: int, ids: Any) -> None:
+        self.stats["route_calls"] += 1
+        if layer not in self.rows:
+            self.stats["missing_slices"] += 1
+            return
+        if not ids.is_cuda or str(ids.dtype) != "torch.int32" or not ids.is_contiguous():
+            raise ValueError("routed_w2 requires contiguous CUDA int32 indices")
+        n = ids.numel()
+        if n < self.min_routes:
+            return
+        if n > 0xffffffff:
+            raise ValueError("too many route indices")
+        status = self.api(*self.rows[layer], ids.data_ptr(), n, self.stream_getter())
+        if status:
+            self.stats["api_errors"] += 1
+            raise RuntimeError(f"routed_w2 launch failed ({status})")
+        self.stats["prefetch_calls"] += 1
 
 
 def _current_stream() -> int:
@@ -369,7 +421,7 @@ class ArchSession:
         self.storages: list[Any] = []
         self.placement: dict | None = None
         self.output_dir: pathlib.Path | None = None
-        self.engine: PrefetchEngine | None = None
+        self.engine: PrefetchEngine | RoutedW2 | None = None
         self.counts: dict[int, dict[int, int]] = {}
         self.hook = {"kind": config["routing_hook"], "wrapped_modules": 0, "calls": 0}
         self.tap: CapturerTap | None = None
@@ -431,8 +483,12 @@ class ArchSession:
         if storages is not None:
             self.storages = list(storages)
         policy = self.config["prefetch"]["policy"]
-        self.engine = PrefetchEngine(prefetch_table(expert_slices(self.storages)), policy,
-                                     _default_prefetch_api() if policy != "none" else None)
+        slices = expert_slices(self.storages)
+        if policy == "routed_w2":
+            self.engine = RoutedW2(slices, min_routes=self.config["prefetch"].get("min_routes", 1))
+        else:
+            self.engine = PrefetchEngine(prefetch_table(slices), policy,
+                                         _default_prefetch_api() if policy != "none" else None)
         if self.config["routing_hook"] in ("auto", "select_experts"):
             self.hook["wrapped_modules"] = install_select_experts_hook(model, self.on_route)
             if self.hook["wrapped_modules"] and self.config["routing_hook"] == "auto":

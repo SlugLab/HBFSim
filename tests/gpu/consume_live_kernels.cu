@@ -36,6 +36,20 @@ __device__ __forceinline__ unsigned mix(uint4 v) { return v.x ^ (v.y * 3) ^ (v.z
 
 }  // namespace
 
+// Timestamp each lane immediately after wait_group, before any barrier
+// can hide a premature return by the other lanes copying the same page.
+extern "C" __global__ void consume_page_peers(const uint4* data, unsigned* out)
+{
+    __shared__ uint4 buffer[32];
+    const unsigned lane = threadIdx.x;
+    const auto start = now();
+    copy16(&buffer[lane], data + lane * 8);
+    commit();
+    wait_group<0>();
+    out[lane] = static_cast<unsigned>(now() - start);
+    out[32 + lane] = mix(buffer[lane]);
+}
+
 // Each warp copies two pages (2w, 2w+1) in one commit group, then waits.
 extern "C" __global__ void consume_pair(const uint4* __restrict__ data, unsigned* out)
 {

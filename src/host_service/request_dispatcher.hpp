@@ -10,6 +10,15 @@
 
 namespace hbfsim::host_service {
 
+// A GPU consumer can issue its next dependent read immediately after a
+// completion. Keep polling for a short burst, then back off to the idle rate.
+constexpr std::uint64_t poll_sleep_ns(std::uint64_t idle_ns) noexcept
+{
+    if (idle_ns < 100'000) return 0;
+    if (idle_ns < 2'000'000) return 25'000;
+    return 1'000'000;
+}
+
 struct PreparedDispatch {
     HbfCompletion completion{};
     std::array<HbfRequest, 2> media_actions{};

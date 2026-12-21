@@ -55,13 +55,22 @@ def hbm_budget_fraction(profile):
     return fraction
 
 
-def resolve_profile(name, profile=None, *, environ=None, launch=True):
+def resolve_profile(name, profile=None, *, environ=None, launch=True, timing_model="fast"):
     """Explicit profiles allow the matrix to specialize the model and budget."""
     env = os.environ if environ is None else environ
     name = selected(name, env)
     arch = PROFILES[name]
-    path = Path(profile).resolve() if profile else DIRECTORY / f"{arch}.json"
-    if json.loads(path.read_text()).get("hbfsim_arch", {}).get("id") != arch:
+    single = timing_model in ("hybrid", "reference", "comprehensive")
+    if single and name != "hbf-only":
+        raise ValueError(f"{name} requires fast timing")
+    default = "a3-single.json" if single else f"{arch}.json"
+    path = Path(profile).resolve() if profile else DIRECTORY / default
+    config = json.loads(path.read_text())
+    if single and config.get("pools"):
+        raise ValueError("Hybrid and Comprehensive require a single-device profile without pools")
+    if not single and name == "hbf-only" and not config.get("pools"):
+        raise ValueError("FAST placement hbf-only requires the a3 pool profile")
+    if config.get("hbfsim_arch", {}).get("id") != arch:
         raise ValueError(f"placement {name} requires a {arch} profile, got {path}")
     if launch:
         pool = env.get("HBFSIM_SHARED_POOL")

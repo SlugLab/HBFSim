@@ -1,0 +1,25 @@
+{
+  "aggregate_bandwidth_bytes_per_s": 1536000000000,
+  "capacity_bytes": 549755813888,
+  "channel_transfer_rate_mtps": 1600,
+  "channel_width_bits": 8,
+  "channels": 32,
+  "dies_per_channel": 8,
+  "hbfsim_arch": {
+    "id": "a3",
+    "kind": "hbf_only",
+    "name": "HBF-only"
+  },
+  "hbm_cache_bytes": 0,
+  "name": "hbf-only-single-device",
+  "page_bytes": 4096,
+  "pages_per_block": 256,
+  "planes_per_die": 4,
+  "program_latency_ns": 100000,
+  "queue_depth": 128,
+  "read_latency_ns": 20000,
+  "reference_sample_rate": 0.01,
+  "reference_warmup_requests": 1024,
+  "time_scale": 1,
+  "timing_tolerance_ns": 10000
+}

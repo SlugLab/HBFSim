@@ -98,6 +98,7 @@ def test_timing_model_is_explicit_and_validated(tmp_path):
     assert config(tmp_path).timing_model == "hybrid"
     assert config(tmp_path, timing_model="fast").timing_model == "fast"
     assert config(tmp_path, timing_model="reference").timing_model == "reference"
+    assert config(tmp_path, timing_model="comprehensive").timing_model == "reference"
     with pytest.raises(ValueError, match="timing_model"):
         config(tmp_path, timing_model="unknown")
 

@@ -191,6 +191,11 @@ class RuntimeGate {
         std::lock_guard ranges_lock(ranges_mutex_);
         return registered_ranges_;
     }
+    bool registered_matrix(std::uintptr_t address, std::size_t bytes)
+    {
+        std::lock_guard ranges_lock(ranges_mutex_);
+        return hbfsim::prefetch::inside_one(registered_ranges_, address, bytes);
+    }
     void mark_launch_seen() noexcept
     {
         range_launch_sync_.mark_launch_seen();
@@ -1757,6 +1762,8 @@ load_prefetch_module(const CudaDomain& domain) noexcept
             module == nullptr) {
             return std::nullopt;
         }
+        CUfunction routed = nullptr;
+        (void)get_function(&routed, module, "__hbfsim_prefetch_routed_v1");
         CUfunction function = nullptr;
         if (get_function(&function, module, hbfsim::prefetch::kKernelName) !=
                 CUDA_SUCCESS ||
@@ -1777,7 +1784,8 @@ load_prefetch_module(const CudaDomain& domain) noexcept
         const hbfsim::prefetch::LoadedModule loaded{
             .module = reinterpret_cast<std::uintptr_t>(module),
             .function = reinterpret_cast<std::uintptr_t>(function),
-            .clock = reinterpret_cast<std::uintptr_t>(clock)};
+            .clock = reinterpret_cast<std::uintptr_t>(clock),
+            .routed = reinterpret_cast<std::uintptr_t>(routed)};
         prefetch_modules().insert(domain.context, loaded);
         return loaded;
     } catch (...) {
@@ -1785,7 +1793,8 @@ load_prefetch_module(const CudaDomain& domain) noexcept
     }
 }
 
-int prefetch_async(void* pointer, std::size_t bytes, CUstream stream) noexcept
+int prefetch_async(void* pointer, std::size_t bytes, CUstream stream,
+                   const int* indices = nullptr, unsigned count = 0, unsigned rows = 0) noexcept
 {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     if (!hbfsim::prefetch::valid_span(address, bytes)) {
@@ -1802,8 +1811,7 @@ int prefetch_async(void* pointer, std::size_t bytes, CUstream stream) noexcept
         // Checked before loading so that a refused call loads nothing, and
         // again under the launch guard, which keeps unregistration and owner
         // retirement out until the kernel is enqueued.
-        if (!hbfsim::prefetch::inside_one(runtime_gate().registered_snapshot(),
-                                          address, bytes)) {
+        if (!runtime_gate().registered_matrix(address, bytes)) {
             return HBFSIM_PREFETCH_OUTSIDE_RANGE;
         }
         const auto loaded = load_prefetch_module(*domain);
@@ -1827,12 +1835,22 @@ int prefetch_async(void* pointer, std::size_t bytes, CUstream stream) noexcept
                                                 domain->device)) {
             return HBFSIM_PREFETCH_UNAVAILABLE;
         }
-        if (!hbfsim::prefetch::inside_one(runtime_gate().registered_snapshot(),
-                                          address, bytes)) {
+        if (!runtime_gate().registered_matrix(address, bytes)) {
             return HBFSIM_PREFETCH_OUTSIDE_RANGE;
         }
         std::uint64_t device_address = address;
         std::uint64_t device_bytes = bytes;
+        if (rows) {
+            if (!loaded->routed) return HBFSIM_PREFETCH_UNAVAILABLE;
+            device_bytes /= rows;
+            void* arguments[] = {&device_address, &device_bytes, &indices, &count, &rows};
+            const unsigned blocks = static_cast<unsigned>(std::min<std::size_t>(
+                64, (device_bytes - 1) / (128 * 4096) + 1));
+            const unsigned tasks = std::min(rows, count);
+            return launch(reinterpret_cast<CUfunction>(loaded->routed), blocks, tasks, 1,
+                          128, 1, 1, 0, stream, arguments, nullptr) == CUDA_SUCCESS
+                       ? HBFSIM_PREFETCH_OK : HBFSIM_PREFETCH_LAUNCH_FAILED;
+        }
         void* arguments[] = {&device_address, &device_bytes};
         return launch(reinterpret_cast<CUfunction>(loaded->function), 1, 1, 1,
                       32, 1, 1, 0, stream, arguments, nullptr) == CUDA_SUCCESS
@@ -3834,6 +3852,15 @@ extern "C" int hbfsim_first_fault_abort_v1() noexcept
 extern "C" int hbfsim_coverage_flush_v1() noexcept
 {
     return runtime_gate().flush_coverage() ? 0 : -1;
+}
+
+extern "C" int hbfsim_prefetch_routed_async(void* ptr, std::size_t row_bytes,
+                                              unsigned rows, const int* indices,
+                                              unsigned count, CUstream stream)
+{
+    if (!indices || !count || !rows || rows > 65535 || row_bytes > SIZE_MAX / rows)
+        return HBFSIM_PREFETCH_INVALID_ARGUMENT;
+    return prefetch_async(ptr, row_bytes * rows, stream, indices, count, rows);
 }
 
 // Host entry of an architecture-pool prefetch (include/hbfsim/prefetch.h).

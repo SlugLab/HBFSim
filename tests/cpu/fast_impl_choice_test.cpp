@@ -62,6 +62,10 @@ int main()
     CHECK(fi::choose_from_environment().settle && !fi::choose_from_environment().cache);
     setenv("HBFSIM_FAST_IMPL", "per-access", 1);
     CHECK(!fi::choose_from_environment().settle);
+    setenv("HBFSIM_FAST_IMPL", "settle", 1);
+    setenv("HBFSIM_COMPREHENSIVE_RATIO", "0.1", 1);
+    CHECK(!fi::choose_from_environment().settle);
+    unsetenv("HBFSIM_COMPREHENSIVE_RATIO");
     unsetenv("HBFSIM_FAST_IMPL");
     unsetenv("HBFSIM_FAST_PROFILE");
     // Profiles it does not model: no pools (the legacy single channel of the

@@ -7,10 +7,13 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "adapters"))
+import hbfsim_timing as timing  # noqa: E402
 
 
 def parse_size(text: str) -> int:
@@ -59,7 +62,8 @@ def coverage_summary(path: pathlib.Path) -> dict[str, int]:
 def run_case(binary: pathlib.Path, build: pathlib.Path, bpftime_build: pathlib.Path,
              profile: pathlib.Path, report_root: pathlib.Path, pattern: str,
              mode: str, logical_bytes: int, iterations: int,
-             backing_dir: pathlib.Path, extra_args: list[str] | tuple = ()) -> dict:
+             backing_dir: pathlib.Path, extra_args: list[str] | tuple = (),
+             *, hybrid=None) -> dict:
     case_dir = report_root / f"{pattern}-{mode}"
     case_dir.mkdir(parents=True)
     output = case_dir / "run.json"
@@ -70,6 +74,12 @@ def run_case(binary: pathlib.Path, build: pathlib.Path, bpftime_build: pathlib.P
                "--output", str(output), *extra_args]
     environment = os.environ.copy()
     environment["HBFSIM_DAEMON_PATH"] = str(build / "hbfsimd")
+    if mode == "hybrid":
+        if hybrid is not None:
+            timing.configure_hybrid(hybrid, environment)
+    else:
+        environment.pop("HBFSIM_COMPREHENSIVE_RATIO", None)
+        environment.pop("HBFSIM_HYBRID_SEED", None)
     coverage = case_dir / "coverage.jsonl"
     manifest = case_dir / "pass-manifests.jsonl"
     if mode != "baseline":
@@ -88,6 +98,9 @@ def run_case(binary: pathlib.Path, build: pathlib.Path, bpftime_build: pathlib.P
     result["profile_sha256"] = sha256(profile)
     result["executable_sha256"] = sha256(binary)
     result["command"] = command
+    if mode == "hybrid" and "HBFSIM_COMPREHENSIVE_RATIO" in environment:
+        result["comprehensive_ratio"] = float(environment["HBFSIM_COMPREHENSIVE_RATIO"])
+        result["hybrid_seed"] = int(environment.get("HBFSIM_HYBRID_SEED", 0))
     if mode != "baseline":
         result["coverage"] = coverage_summary(coverage)
     output.write_text(json.dumps(result, indent=2) + "\n")
@@ -96,6 +109,7 @@ def run_case(binary: pathlib.Path, build: pathlib.Path, bpftime_build: pathlib.P
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    timing.add_hybrid_args(parser)
     parser.add_argument("--build-dir", type=pathlib.Path,
                         default=pathlib.Path(os.environ.get(
                             "HBFSIM_BUILD_DIR", ROOT / "build")))
@@ -114,6 +128,9 @@ def main() -> int:
     parser.add_argument("--backing-dir", type=pathlib.Path,
                         default=pathlib.Path("/mnt/disk2"))
     args = parser.parse_args()
+    timing.validate_hybrid_args(parser, args, "hybrid")
+    if args.over_vram and args.comprehensive_ratio is not None:
+        parser.error("--over-vram uses capacity mode")
 
     build = args.build_dir.resolve()
     bpftime_build = args.bpftime_build_dir.resolve()
@@ -141,6 +158,8 @@ def main() -> int:
         iterations = args.iterations or 256
     else:
         matrix = [("sequential", "baseline"), ("sequential", "fast")]
+        if args.comprehensive_ratio is not None or "HBFSIM_COMPREHENSIVE_RATIO" in os.environ:
+            matrix.append(("sequential", "hybrid"))
         iterations = args.iterations or 64
 
     cases = []
@@ -148,7 +167,7 @@ def main() -> int:
         selected_profile = capacity_profile if mode == "capacity" else args.profile.resolve()
         cases.append(run_case(binary, build, bpftime_build, selected_profile,
                               report_root, pattern, mode, args.logical_bytes,
-                              iterations, args.backing_dir))
+                              iterations, args.backing_dir, hybrid=args))
     summary = {
         "schema_version": 1,
         "gpu": subprocess.run(

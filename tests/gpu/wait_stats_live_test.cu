@@ -673,6 +673,19 @@ struct Runner {
         return static_cast<std::uint64_t>(double(s.p.spin_iters) * target_ms / ms);
     }
 
+    // T2b is a single-residency check. With 170 SMs and three 256-thread
+    // blocks per SM the last two blocks would start a second wave. Repack
+    // the same 4,096 warps without changing the page stream or latency.
+    CaseResult resident_chain(const std::string& id, Model model)
+    {
+        for (unsigned threads : {256u, 1024u, 512u, 128u}) {
+            const auto blocks = 4096u * 32 / threads;
+            if (f.resident_blocks(threads, 0) >= static_cast<int>(blocks))
+                return chain_case(id, blocks, threads, 0, 16, 16, model);
+        }
+        throw std::runtime_error(id + ": device cannot host 4,096 resident warps");
+    }
+
     // Chain cases T1, T2, T2b, T3, T3b, T3c, T4, T5a and the pool variants.
     // groups = number of successive groups of resident blocks.
     CaseResult chain_case(const std::string& id, std::uint32_t blocks,
@@ -1105,11 +1118,11 @@ std::vector<CaseDef> case_table()
         {"T2", "1,504 warps resident, k 16, d 20 us",
          [=](Runner& r) { return r.chain_case("T2", 1504, 32, 0, 16, 16, single(20'000, x4)); }},
         {"T2b", "4,096 warps resident, k 16, d 20 us",
-         [=](Runner& r) { return r.chain_case("T2b", 512, 256, 0, 16, 16, single(20'000, x4)); }},
+         [=](Runner& r) { return r.resident_chain("T2b", single(20'000, x4)); }},
         {"T2-a3", "T2 on the a3 pool path",
          [=](Runner& r) { return r.chain_case("T2-a3", 1504, 32, 0, 16, 16, pool(20'000)); }},
         {"T2b-a3", "T2b on the a3 pool path",
-         [=](Runner& r) { return r.chain_case("T2b-a3", 512, 256, 0, 16, 16, pool(20'000)); }},
+         [=](Runner& r) { return r.resident_chain("T2b-a3", pool(20'000)); }},
         {"T3", "3,008 one-warp blocks, 48 KiB shared, 8 groups, k 16, d 500 us",
          [=](Runner& r) {
              return r.chain_case("T3", 3008, 32, 48 * 1024, 16, 16, single(500'000, x4));

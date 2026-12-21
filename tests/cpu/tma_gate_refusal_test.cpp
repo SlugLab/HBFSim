@@ -1,8 +1,5 @@
-// A TMA kernel that the PTX pass cannot model yet must be refused by the
-// launch gate with a reason that names TMA. Stage B of the TMA port
-// transforms the tensor copies on the host but does not splice them into
-// the module until the device helpers exist; this test runs the real plugin
-// on the TMA fixture and feeds its manifest to the coverage gate.
+// Kernels without a verified wait loop retain the native instruction and
+// must be refused if they can access registered memory.
 // Usage: tma_gate_refusal_test <ptxpass_hbf plugin> <tma_sm120.ptx>
 
 #include "hbfsim/coverage.hpp"
@@ -31,7 +28,7 @@ void require(bool condition, const char* message)
 
 #define CHECK(expression) require(static_cast<bool>(expression), #expression)
 
-constexpr const char* kPending = " [tma_device_helpers_pending]";
+constexpr const char* kRejected = " [tma_rejected:unchecked_tma_poll]";
 
 }  // namespace
 
@@ -82,7 +79,7 @@ int main(int argc, char** argv)
         gate.add_range(0x100000, 0x101000);
         for (const auto& unsupported : manifest.unsupported_parameters) {
             CHECK(unsupported.operation.starts_with("cp.async.bulk.tensor."));
-            CHECK(unsupported.operation.ends_with(kPending));
+            CHECK(unsupported.operation.ends_with(kRejected));
             std::vector<hbfsim::LaunchParameter> parameters;
             for (const auto& parameter : manifest.parameters) {
                 parameters.push_back({
@@ -103,6 +100,10 @@ int main(int argc, char** argv)
             CHECK(!decision.allowed);
             CHECK(decision.reason == "unsupported_operation");
             CHECK(decision.operation == unsupported.operation);
+            // The descriptor can reside entirely outside the weight range.
+            for (auto& p : parameters) p.slots.front().value = 0x200000U;
+            CHECK(!gate.check_launch({.module_id=manifest.module_id,
+                .kernel=manifest.kernel, .parameters=parameters}).allowed);
         }
         return 0;
     } catch (const std::exception& error) {

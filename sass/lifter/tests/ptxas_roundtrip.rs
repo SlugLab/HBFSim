@@ -141,7 +141,7 @@ fn cases() -> Vec<(&'static str, String, Expect)> {
         ("isetp_and", p("setp.lt.s32 %p1, %r2, %r1;;setp.ge.and.s32 %p0, %r0, %r1, %p1"), Exact(&["ISETP.GE.AND P#, PT, R#, R#, !P#"])),
         ("isetp_or", p("setp.lt.s32 %p1, %r2, %r1;;setp.ne.or.s32 %p0, %r0, 0, %p1"), Exact(&["ISETP.NE.OR P#, PT, R#, RZ, !P#"])),
         ("isetp_xor", p("setp.lt.s32 %p1, %r2, %r1;;setp.eq.xor.u32 %p0, %r0, %r1, %p1"), Exact(&["ISETP.EQ.U32.XOR P#, PT, R#, R#, !P#"])),
-        ("isetp_u64", p("cvt.u64.u32 %rd2, %r0;;cvt.u64.u32 %rd3, %r1;;setp.lt.u64 %p0, %rd2, %rd3"), Rejected("ISETP.GE.U64.AND", STR)),
+        ("isetp_u64", p("cvt.u64.u32 %rd2, %r0;;cvt.u64.u32 %rd3, %r1;;setp.lt.u64 %p0, %rd2, %rd3"), Exact(&["ISETP.GE.U64.AND"])),
         // Float to integer conversions.
         ("f2i_rzs", r("cvt.rzi.s32.f32 %r3, %f0"), Exact(&["F2I.TRUNC.NTZ R#, R#"])),
         ("f2i_rzu", r("cvt.rzi.u32.f32 %r3, %f0"), Exact(&["F2I.U32.TRUNC.NTZ R#, R#"])),
@@ -150,7 +150,7 @@ fn cases() -> Vec<(&'static str, String, Expect)> {
         ("f2i_rns", r("cvt.rni.s32.f32 %r3, %f0"), Exact(&["F2I.NTZ R#, R#"])),
         ("f2i_rnu", r("cvt.rni.u32.f32 %r3, %f0"), Exact(&["F2I.U32.NTZ R#, R#"])),
         ("f2i_ftz", r("cvt.rzi.ftz.s32.f32 %r3, %f0"), Exact(&["F2I.FTZ.TRUNC.NTZ R#, R#"])),
-        ("f2i_s64", "cvt.rzi.s64.f32 %rd3, %f0;;st.global.u64 [%rd1+32], %rd3;".to_string(), Rejected("F2I.S64.TRUNC", STR)),
+        ("f2i_s64", "cvt.rzi.s64.f32 %rd3, %f0;;st.global.u64 [%rd1+32], %rd3;".to_string(), Exact(&["F2I.S64.TRUNC"])),
         ("frnd_trunc", f("cvt.rzi.f32.f32 %f3, %f0"), Exact(&["FRND.TRUNC R#, R#"])),
         ("frnd_rn", f("cvt.rni.f32.f32 %f3, %f0"), Exact(&["FRND R#, R#"])),
         ("frnd_floor", f("cvt.rmi.f32.f32 %f3, %f0"), Exact(&["FRND.FLOOR R#, R#"])),
@@ -203,7 +203,7 @@ fn cases() -> Vec<(&'static str, String, Expect)> {
         ("inot_add", r("not.b32 %r4, %r0;;add.s32 %r3, %r4, %r1"),
             Equivalent(&["LOP3.LUT R#, RZ, R#, RZ, 0x33, !PT"], "ptxas moves the operand of a one-input LUT to the first slot (0x33 on b becomes 0x0f on a)")),
         ("iaddc", "add.cc.u32 %r3, %r0, %r1;;addc.u32 %r4, %r2, %r1;;st.global.u32 [%rd1+32], %r3;;st.global.u32 [%rd1+36], %r4;".to_string(),
-            Rejected("IADD3 R#, P#, PT, R#, R#, RZ", STR)),
+            Exact(&["IADD3 R#, P#, PT, R#, R#, RZ", "IADD3.X"])),
         ("imad", r("mad.lo.s32 %r3, %r0, %r1, %r2"), Exact(&["IMAD R#, R#, R#, R#"])),
         ("imad_sub", r("mul.lo.s32 %r4, %r0, 24;;sub.s32 %r3, %r4, %r1"), Exact(&["IMAD R#, R#, 0x18, -R#"])),
         ("imad_negc", r("neg.s32 %r4, %r2;;mad.lo.s32 %r3, %r0, %r1, %r4"), Exact(&["IMAD R#, R#, R#, -R#"])),
@@ -227,6 +227,10 @@ fn cases() -> Vec<(&'static str, String, Expect)> {
         // Global-load qualifiers.
         ("ldg_qualifiers", r("ld.global.L1::evict_first.u16 %rs0, [%rd1+24];;ld.relaxed.cta.global.u16 %rs1, [%rd1+26];;ld.relaxed.gpu.global.u32 %r4, [%rd1+28];;ld.global.nc.u32 %r5, [%rd1+12];;cvt.u32.u16 %r6, %rs0;;cvt.u32.u16 %r7, %rs1;;add.s32 %r6, %r6, %r7;;add.s32 %r6, %r6, %r4;;add.s32 %r3, %r6, %r5"),
             Exact(&["LDG.E.EF.U16", "LDG.E.U16.STRONG.SM", "LDG.E.STRONG.GPU", "LDG.E.CONSTANT"])),
+        ("branch_loop", "L: ld.volatile.global.u32 %r0, [%rd1+12];;setp.lt.u32 %p0, %r0, %r1;;@%p0 bra L;;st.global.u32 [%rd1+32], %r0;".into(),
+            Exact(&["@!P# BRA 0x40", "ISETP.GE.U32.AND"])),
+        ("hmma_bf16", "ld.global.v4.u32 {%r4,%r5,%r6,%r7}, [%rd1+32];;ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd1+48];;mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f8,%f9,%f10,%f11}, {%r4,%r5,%r6,%r7}, {%r0,%r1}, {%f4,%f5,%f6,%f7};;st.global.v4.f32 [%rd1+64], {%f8,%f9,%f10,%f11};".into(),
+            Exact(&["HMMA.16816.F32.BF16"])),
         // Shared memory in a kernel without a recovered shared layout.
         ("shared", "mov.u32 %r4, smem;;st.shared.u32 [%r4], %r0;;bar.sync 0;;ld.shared.u32 %r3, [%r4+4];;st.global.u32 [%rd1+32], %r3;".to_string(),
             Rejected("STS [UR#], R#", STR)),

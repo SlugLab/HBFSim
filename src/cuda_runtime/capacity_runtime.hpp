@@ -51,6 +51,10 @@ class CapacityRuntime {
     CapacityRuntime& operator=(const CapacityRuntime&) = delete;
 
     host_service::CapacityBackingRouter& router() noexcept { return router_; }
+    // FAST capacity (capacity_fast.hpp) resolves misses through the page
+    // service and vetoes frame reuse in the cache.
+    host_service::CapacityPageService& service() noexcept { return service_; }
+    HbmCache& cache() noexcept { return cache_; }
     VmmDriver& vmm() noexcept { return driver_; }
     RequestStatus flush(
         host_service::CapacityPageService::ModelProgram model_program,

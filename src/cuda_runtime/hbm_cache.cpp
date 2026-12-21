@@ -1,5 +1,6 @@
 #include "hbm_cache.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -16,6 +17,7 @@ HbmCache::HbmCache(std::vector<std::uint64_t> frame_addresses)
         address_to_frame_.emplace(address, frames_.size());
         frames_.push_back(Frame{.address = address});
     }
+    free_frames_ = frames_.size();
 }
 
 bool HbmCache::publish(std::uint64_t logical_page,
@@ -35,6 +37,12 @@ bool HbmCache::publish(std::uint64_t logical_page,
     state.referenced = true;
     state.dirty = false;
     page_to_frame_.emplace(logical_page, frame->second);
+    --free_frames_;
+    if (frame->second == free_hint_) {
+        // The frame free_frame returned last (a reuse publishes into the
+        // frame an eviction just freed): keep the scan from restarting there.
+        ++free_hint_;
+    }
     return true;
 }
 
@@ -102,12 +110,21 @@ std::size_t HbmCache::dirty_pages() const
 
 std::optional<std::uint64_t> HbmCache::free_frame() const
 {
+    // The lowest free frame, as a scan from frame 0 finds it; frames below
+    // free_hint_ are all in use, so the scan starts there (a fill of N frames
+    // costs O(N) in total instead of O(N^2), and a full cache O(1) a call).
     std::lock_guard lock(mutex_);
-    for (const auto& frame : frames_) {
+    if (free_frames_ == 0) {
+        return std::nullopt;  // a full pool: no scan
+    }
+    for (auto index = free_hint_; index < frames_.size(); ++index) {
+        const auto& frame = frames_[index];
         if (!frame.logical_page.has_value() && !frame.evicting) {
+            free_hint_ = index;
             return frame.address;
         }
     }
+    free_hint_ = frames_.size();
     return std::nullopt;
 }
 
@@ -154,6 +171,9 @@ std::optional<CacheEviction> HbmCache::begin_eviction_locked(
             frame.referenced = false;
             continue;
         }
+        if (evictable_ && !evictable_(*frame.logical_page, frame.address)) {
+            continue;
+        }
         const CacheEviction result{
             .logical_page = *frame.logical_page,
             .frame_address = frame.address,
@@ -172,6 +192,12 @@ std::optional<CacheEviction> HbmCache::begin_eviction_locked(
         return result;
     }
     return std::nullopt;
+}
+
+void HbmCache::set_evictable(std::function<bool(std::uint64_t, std::uint64_t)> evictable)
+{
+    std::lock_guard lock(mutex_);
+    evictable_ = std::move(evictable);
 }
 
 bool HbmCache::cancel_eviction(const CacheEviction& eviction)
@@ -229,6 +255,8 @@ bool HbmCache::complete_eviction(const CacheEviction& eviction)
     frame.referenced = false;
     frame.dirty = false;
     frame.evicting = false;
+    free_hint_ = std::min(free_hint_, found->second);
+    ++free_frames_;
     ++frame.generation;
     if (frame.generation == 0) {
         ++frame.generation;

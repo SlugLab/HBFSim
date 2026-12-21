@@ -33,6 +33,15 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 
 详见[放置方式](docs/reference/placements.md)和[计时模式](docs/perf/fast-timing-modes.md)。早期功能和测量记录见 [v1.0 发布说明](docs/releases/v1.0.0.md)。
 
+## [v1.1](docs/releases/v1.1.0.md) 之后的更新
+
+- [FAST 计时](docs/perf/fast-timing-modes.md#serialized-page-reads)自动识别 C1 这类单 warp 指针追逐循环。`serial_launches` 记录实际采用串行计时的启动次数。
+- [Hybrid](docs/reference/hybrid.md) 可指定交给 MQSim 的计时请求比例。[FAST Capacity](docs/reference/capacity-fast.md) 在 GPU 上处理满足条件的只读文件映射命中。
+- [TMA](docs/reference/tma.md) 支持在一个 CTA 内让分块读取与独立计算重叠。原生屏障和模拟服务都完成后，使用数据的线程才能继续。
+- [HBF Pool](docs/perf/shared-hbf-pool.md) 支持不同主机上的 GPU 通过 SSH 共用一条按需读取队列。每块 GPU 保留独立缓存。
+- [SASS 工具](scripts/sass_workflow.py) 按原始启动参数布局恢复实际调用的内核，在 GPU 上核对输出后再绑定。详见[恢复指南](docs/reference/sass-recovery.md)。
+- 独立的 [HBF-IR 原型](tools/hbfir/README.md) 可为 PTX 和 AMDGPU LLVM IR 插桩。AMD 端只验证了编译和反汇编。
+
 <details>
 <summary>v1.0 的测量记录与适用范围</summary>
 
@@ -54,8 +63,8 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 v1.0 已知限制:
 
 - 模型层面的短请求,墙上时间受主机侧工作限制,20 us 的延迟与主机工作重叠。
-- TMA kernel 运行时仍会被拒绝:主机侧 TensorMap 库与 PTX 变换已有,设备侧未实现。
-- `wait_stats_live_test`:T2 的墙钟时间正好落在 0.5 ms 上限附近(多次运行在 0.498 到 0.511 ms 之间),时过时不过;它和 T1、T3、T3b、T3c、T4、T5b 一起放在预期失败的测试 wait_stats_synthetic_open 里,后面这几个用例的 helper 路径计数器定义还没有定。
+- v1.0 在启动时拒绝 TMA 内核。当前的[分块读取路径](docs/reference/tma.md)已支持 CTA 内的单次传输。
+- v1.0 曾把七个等待统计用例标为预期失败。当前 `wait_stats_synthetic` 运行全部用例，分别检查单个 warp 的累计等待和内核运行时间。
 - 本版本未测试 OLMoE 规模与 CUDA graph 捕获。
 
 </details>
@@ -96,13 +105,7 @@ HBFSim 的设计目标有下面四条：
 
 HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 
-- **HBM 与 HBF 的容量划分**：HBF 和 HBM 的组织架构目前并无定论。目前至少有 4 种架构：
-  - HBM 作 HBF cache 的菊花链架构
-  - HBF 和 HBM 并排放置占用 GPU 引脚的架构
-  - 全 HBF 架构
-  - HBF 和 HBM 交织架构
-
-  如何衡量不同架构、不同 HBF 和 HBM 容量划分比例，是我们模拟器努力的方向之一。
+- **HBM 与 HBF 的容量划分**。可以比较[五种放置方式](docs/reference/placements.md)，调整 HBM 中的数据占比。前四种把 HBF 放在封装内，HBF Pool 则模拟多个客户端共享的外部存储池。
 - **数据放置**：权重、不同生命周期的 KV cache，哪些放到 HBM 上，哪些放到 HBF 上。
 - **HBF 物理参数如何反过来影响架构设置**：HBF 高于 HBM 两个数量级的读写延迟极大地考验 LLM KV 的预取算法。此外，一个 GPU 连接的 HBF device 数、UCIe 模拟以及 page 条带化也是我们的目标之一。
 - **温度带来的降速**：芯片内部晶体管所在处的温度，比封装表面的温度高。
@@ -114,7 +117,7 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 ## 主要特性
 
 - **自动改写 PTX，无需手工修改 kernel**：HBFSim 使用 eBPF 拦截 GPU 执行路径，自动改写受支持的 PTX global load/store，不需要逐个手工修改 CUDA kernel。
-- **闭源 kernel 的 SASS→PTX 恢复（可选）**：让缺少 PTX 的闭源预编译 kernel 也能进入同一套插桩流程。 [编译 PTX、内嵌 SASS 或混合 fatbin](tools/sass_runtime/README.md#compile-a-ptx-or-mixed-kernel)。
+- **闭源 kernel 的 SASS→PTX 恢复（可选）**：缺少 PTX 的预编译内核通过准入检查后，也可以进入同一套插桩流程。 [编译 PTX、内嵌 SASS 或混合 fatbin](tools/sass_runtime/README.md#compile-a-ptx-or-mixed-kernel)。
 - **按地址注册，只给 HBF 地址计时**：应用通过 [C API](include/hbfsim/api.h) 注册 HBF 地址范围；未注册的地址保持原生访存路径，不注入 HBF 延迟。
 - **Timing-only 与 Capacity 两种模式**：Timing-only 模式下数据留在 GPU 显存中，只对已注册访问注入模拟延迟。Capacity 模式用文件承载逻辑数据，GPU 显存中的有界 page cache 保存常驻页面，让超出物理显存的逻辑容量也能运行；已在显存为 98 GB 的 GPU 上验证 110 GiB 逻辑地址范围的稀疏访问。
 - **两种时序后端**：`reference` 把请求交给在线 MQSim，使用详细介质服务模型；`fast` 根据所选 profile 在 GPU 本地计算时序，避免逐请求的主机往返；另有结合两者的 `hybrid` 模式。
@@ -270,11 +273,11 @@ HBFSim 使用派生自 **bpftime / eGPU** 的拦截路径，自动改写受支�
 | **Timing-only** | 数据留在真实 GPU 显存中，对已注册访问注入模拟延迟 | 延迟、带宽与争用敏感性 |
 | **Capacity** | 文件承载逻辑数据，GPU 显存中的有界 page cache 保存常驻页面 | 超出物理显存的逻辑容量、分页与 cache 行为 |
 
-两种模式共用地址注册、覆盖规则与 profile。Capacity 模式下，同一上下文中的文件映射共享有界 page cache：命中访问常驻 frame；未命中由主机容量服务从承载文件读取准确的页面字节，并计入模拟介质读；脏页淘汰涉及承载文件写回与模拟介质编程。
+同一上下文的文件映射共用容量有限的 HBM 页缓存。未命中时，主机从文件读取缺失的页。参考路径淘汰脏页时还会写回文件，并计入介质编程时间。详见[淘汰和写入限制](docs/51-defect-review-and-fixes.md)。早期的 110 GiB 稀疏访问验证没有触发淘汰。
 
-> **Capacity 淘汰路径仍有已知正确性问题：** frame 可能在 GPU 消费完成前被复用，脏页原地重写也不符合 HBF 的顺序编程约束。涉及淘汰或写入的实验应先核对[缺陷说明](docs/51-defect-review-and-fixes.md)与[修复计划](TODO.md#correctness-and-fidelity)。已公开的 110 GiB 稀疏访问验证未经过淘汰路径。
+使用 [FAST Capacity](docs/reference/capacity-fast.md) 时，在改写 PTX 前设置 `HBFSIM_CAPACITY=1` 和 `HBFSIM_FAST_PROFILE`。settle 模块在 GPU 上完成命中页的地址转换。文件须只读映射，存储池不能启用模拟 HBM 缓存或交织，也不能启用容量写入义务跟踪（`HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS`）。跨流读取可能暂时占用额外页框。请按并发读取的工作集预留空间。settle 模块拒绝读写映射。逐次访存路径把容量请求交给 MQSim 服务。
 
-运行时预取与当前默认路径分开：仓库已有离线预取敏感性模型，通过 `HBFSIM_ENABLE_EVAL_TOOLS` 构建；启用预取策略后，vLLM 适配器 `adapters/vllm/arch_placement.py` 选择要预取的专家。对带 HBM 缓存的[架构池](docs/reference/arch-pools.md)，`hbfsim_prefetch_async` 为指定范围预留带宽并填充缓存。容量转换细节见 [Capacity 设计](docs/skills/07-capacity-address-translation.md)。
+对于带模拟 HBM 缓存的计时区间，[`hbfsim_prefetch_async`](include/hbfsim/prefetch.h) 在未命中时预留带宽并记录填充完成时间。后续按需读取只等剩余时间。预取不会填充 Capacity 页框，也不占用共享的按需读取队列。离线敏感性模型由 `HBFSIM_ENABLE_EVAL_TOOLS` 单独控制。
 
 ### 4. 时序后端：详细参考路径与 GPU 本地快速路径
 
@@ -286,9 +289,9 @@ HBFSim 将 **MQSim 用作 flash 介质模型，而不是 SSD 主机软件栈模�
 | `fast` | 根据所选 profile，在 GPU 本地计算时序，避免逐请求的主机往返 |
 | `hybrid` | 按比例把计时请求送入 Comprehensive（MQSim），其余请求由 GPU 上的 Fast 辅助函数处理 |
 
-在 vLLM 启动参数中加入 `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1`，即可从第一个请求开始，每十个请求中有一个交给 MQSim。[Hybrid 使用说明](docs/reference/hybrid.md)介绍了采样种子、C 接口、请求计数和验证命令。
+在 vLLM 启动参数中加入 `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1`，warp 合并后的计时请求每十个有一个交给 MQSim。种子和请求计数见 [Hybrid 使用说明](docs/reference/hybrid.md)。
 
-**Capacity 模式始终走参考路径。** `fast` 的参数由 profile 决定：合成 profile 用于假设扫描，`cd8p-vmem-p50` 则来自实测软件路径的标定曲线，二者不能混同。[后端实现与实验](docs/proofs/2026-08-11-hybrid-complete.md)
+FAST 的合成配置用于假设参数扫描，`cd8p-vmem-p50` 则采用实测软件路径的标定曲线。详见[后端实验](docs/proofs/2026-08-11-hybrid-complete.md)。
 
 可选的 **UCIe 多 HBF device 后端**（代码与配置中称 multistack）模拟一个 GPU 连接多个 HBF device 的情形，进一步建模 AXI 读传输、跨 HBF device 的 page 条带化、请求合并与独立服务上限，每个 HBF device 对应一个 MQSim worker。该路径通过 `HBFSIM_ENABLE_UCIE=ON` 启用，当前为只读接口，已完成 CPU 侧验证。[UCIe 文档](docs/ucie/README.md) · [v0.1.1 发布说明](docs/releases/v0.1.1.md)
 
@@ -296,7 +299,7 @@ HBFSim 将 **MQSim 用作 flash 介质模型，而不是 SSD 主机软件栈模�
 
 可选的 **EQ3 模块**将结温、服务策略、数据保持期限与刷新连接起来。温度不只是报告末尾的一列：它会影响可持续服务速率，也会缩短数据保持期限；为保持数据而执行的刷新，又会增加读写流量与维护开销。
 
-EQ3 模拟一个 GPU 连接多个存储器件时封装内的发热：[`configs/eq3_thermal/topologies/`](configs/eq3_thermal/topologies/) 下的四个拓扑配置都在一个 GPU 周围排布 8 个存储器件（HBM 或 HBF device），对应[设计目标第 4 条](#question)列出的四种架构，其中 HBF device 为 8-Hi（一个 HBF device 内堆叠 8 层 NAND die）或 16-Hi。这四个拓扑的参数都是假设值，热阻与热容是未经标定的测试取值。
+EQ3 模拟一个 GPU 连接多个存储器件时封装内的发热：[`configs/eq3_thermal/topologies/`](configs/eq3_thermal/topologies/) 下的四个拓扑配置都在一个 GPU 周围排布 8 个存储器件（HBM 或 HBF device），对应[设计目标第 4 条](#question)中的四种封装内架构，其中 HBF device 为 8-Hi（一个 HBF device 内堆叠 8 层 NAND die）或 16-Hi。这四个拓扑的参数都是假设值，热阻与热容是未经标定的测试取值。
 
 EQ3 记录服务与维护相关统计，并在成功擦除时累加磨损计数；当前尚无用于输出 MTBF 的寿命模型。模块设计、启用方式与验证记录见 [EQ3 热学文档](docs/eq3_thermal/README.md)和[系统热学实验](experiments/eq3_system_thermal/README.md)。
 
@@ -392,7 +395,7 @@ HBFSim 的公开验证覆盖真实推理框架接入、权重注册与消费者�
 
 **热行为。** 上表 -8.10% 来自冷热独占矩阵乘对照；另一组矩阵乘与 fio 并发实验得到 -3.72%，热学配置采用后者。两个数对应不同运行条件，不应相互替代。[相关记录](docs/proofs/2026-08-11-hybrid-complete.md)
 
-**端到端性能。** 当前公开 `main` 的评估记录尚未核实完整 prefill/decode 时延与 TPOT，不能将上表运行耗时直接解读为 HBF 上的端到端推理预测。[评估范围](docs/eval/capacity_qwen3_30b_a3b.md)
+**端到端性能。** 上表给出模拟器运行时间，未单独报告预填、解码或每个输出 token 的耗时。[评估范围](docs/eval/capacity_qwen3_30b_a3b.md)
 
 </details>
 

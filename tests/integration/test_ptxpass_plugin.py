@@ -2,6 +2,7 @@
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import pathlib
@@ -34,7 +35,8 @@ def main() -> int:
     # This test checks the per-access helper emission (resolver calls, stores
     # rewritten, coverage counts); settle mode, the default, has its own
     # tests (fast_impl_plugin, ptx_settle_transform).
-    os.environ["HBFSIM_FAST_IMPL"] = "helper"
+    if "--isolated-settle" not in sys.argv:
+        os.environ["HBFSIM_FAST_IMPL"] = "helper"
     source = pathlib.Path(sys.argv[2]).read_text()
     ptxas = pathlib.Path(sys.argv[3]).resolve()
     configured_target = sys.argv[4]
@@ -52,6 +54,25 @@ def main() -> int:
         require(forbidden not in source,
                 "PTX pass still publishes stale process-global trust: "
                 f"{forbidden}")
+    if "--isolated-settle" in sys.argv:
+        # bpftime may load the pass before any normal CUDA plugin. Use a
+        # separate process so this namespace sees the initial environment.
+        dlmopen = ctypes.CDLL(None).dlmopen
+        dlmopen.restype = ctypes.c_void_p
+        handle = dlmopen(ctypes.c_long(-1), os.fsencode(sys.argv[1]), os.RTLD_NOW)
+        require(handle, "isolated settle load failed")
+        isolated = ctypes.CDLL(None, handle=handle)
+        output = ctypes.create_string_buffer(16 << 20)
+        ptx = configured_fixture("tests/fixtures/ptx/supported.ptx")
+        for kernel in ("kernel", "unused"):
+            require(isolated.process_input(request_for(ptx, kernel), len(output), output) == 0,
+                    "isolated settle transform failed")
+            ptx = json.loads(output.value)["output_ptx"]
+        return 0
+    if hasattr(ctypes.CDLL(None), "dlmopen"):
+        subprocess.run([sys.executable, *sys.argv, "--isolated-settle"], check=True,
+                       env=dict(os.environ, HBFSIM_FAST_IMPL="settle", HBFSIM_CAPACITY="1",
+                                HBFSIM_PTXAS=str(ptxas)))
     plugin = ctypes.CDLL(str(pathlib.Path(sys.argv[1]).resolve()))
     plugin.print_config.argtypes = [ctypes.c_int, ctypes.c_char_p]
     plugin.process_input.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p]
@@ -65,6 +86,17 @@ def main() -> int:
     ptx = configured_fixture("tests/fixtures/ptx/supported.ptx")
     request = request_for(ptx, "kernel")
     output = ctypes.create_string_buffer(16 * 1024 * 1024)
+    # bpftime loads each pass in its own glibc namespace.
+    dlmopen = getattr(ctypes.CDLL(None), "dlmopen", None)
+    if dlmopen:
+        dlmopen.restype = ctypes.c_void_p
+        handle = dlmopen(ctypes.c_long(-1), os.fsencode(plugin._name), os.RTLD_NOW)
+        require(handle, "cannot load the plugin in bpftime's namespace")
+        isolated = ctypes.CDLL(None, handle=handle)
+        require(isolated.process_input(request, len(output), output) == 0,
+                "isolated plugin transform failed")
+        require(json.loads(output.value)["transform_identity"] ==
+                hashlib.sha256(ptx.encode()).hexdigest(), "wrong isolated PTX identity")
     with tempfile.TemporaryDirectory(prefix="hbfsim-pass-") as directory:
         manifest_path = pathlib.Path(directory) / "manifests.jsonl"
         os.environ["HBFSIM_PASS_MANIFEST_PATH"] = str(manifest_path)

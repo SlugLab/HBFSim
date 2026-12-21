@@ -7,7 +7,16 @@ this file says where each kind of document lives.
 
 Start with the [GPU deployment guide](perf/deploy.md), choose a
 [placement](reference/placements.md) and select a [timing mode](perf/fast-timing-modes.md).
-The [shared HBF pool guide](perf/shared-hbf-pool.md) covers two clients on one host.
+The [shared HBF pool guide](perf/shared-hbf-pool.md) covers local clients and
+GPUs on different hosts connected through a private SSH tunnel.
+
+## Current guides
+
+- [Automatic timing for serialized reads](perf/fast-timing-modes.md#serialized-page-reads),
+  [Hybrid request sampling](reference/hybrid.md) and [FAST Capacity](reference/capacity-fast.md).
+- [CTA-local TMA reads](reference/tma.md) and the [runtime prefetch API](../include/hbfsim/prefetch.h).
+- [SASS recovery](reference/sass-recovery.md) and the [per-entry workflow](../scripts/sass_workflow.py).
+- [HBF-IR](../tools/hbfir/README.md), a standalone PTX and AMDGPU prototype.
 
 ## Read in this order
 

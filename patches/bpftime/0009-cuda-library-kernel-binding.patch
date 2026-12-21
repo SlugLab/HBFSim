@@ -1,0 +1,762 @@
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+index b7fef3c..869f629 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -303,6 +303,14 @@ CUresult cuda_driver_function__cuModuleGetFunction(CUfunction *function,
+ 						   CUmodule module,
+ 						   const char *name);
+ CUresult cuda_driver_function__cuModuleUnload(CUmodule module);
++decltype(cuLibraryLoadData) cuda_driver_function__cuLibraryLoadData;
++decltype(cuLibraryGetKernel) cuda_driver_function__cuLibraryGetKernel;
++decltype(cuLibraryGetModule) cuda_driver_function__cuLibraryGetModule;
++decltype(cuKernelGetFunction) cuda_driver_function__cuKernelGetFunction;
++decltype(cuLibraryUnload) cuda_driver_function__cuLibraryUnload;
++decltype(cuLaunchKernel) cuda_driver_function__cuLaunchKernel_ptsz;
++void *sass_driver_launch_hook(bool extended, bool per_thread);
++
+ }
+ 
+ // Present in agents that read HBFSIM_ENABLE_SASS_LIFTER and
+@@ -591,6 +599,60 @@ nv_attach_impl::nv_attach_impl()
+ 			  (gpointer)&cuda_driver_function__cuLaunchKernelEx_ptsz,
+ 			  hook_state.orig_cu_launch_kernel_ex_ptsz);
+ 	if (sass_hooks_requested()) {
++		// A private libcuda handle or cuGetProcAddress can bypass the
++		// process-global launch interposer. Hook the distinct driver entries.
++		// HBFSim interposes dlsym for Triton's private Ex lookup. Resolve
++		// the underlying driver, not that wrapper, for direct callbacks.
++		auto lookup = reinterpret_cast<decltype(&dlsym)>(
++			dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5"));
++		auto *driver = lookup ? dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD) : nullptr;
++		if (driver) {
++			// The gate also exports these two names. Its wrappers call
++			// through to libcuda, but a private driver lookup bypasses
++			// them. Hook the common driver entry once. The global hooks
++			// below fill only slots whose driver entry was unavailable.
++			replace_hook_address_once("cuModuleUnload", lookup(driver, "cuModuleUnload"),
++						  (gpointer)&cuda_driver_function__cuModuleUnload,
++						  hook_state.orig_cu_module_unload);
++			replace_hook_address_once("cuModuleLoadDataEx", lookup(driver, "cuModuleLoadDataEx"),
++						  (gpointer)&cuda_driver_function__cuModuleLoadDataEx,
++						  hook_state.orig_cu_module_load_data_ex);
++			for (bool extended : { false, true }) {
++				for (bool per_thread : { false, true }) {
++					std::string name = extended ? "cuLaunchKernelEx" : "cuLaunchKernel";
++					if (per_thread)
++						name += "_ptsz";
++					auto *entry = lookup(driver, name.c_str());
++					auto *global = GSIZE_TO_POINTER(
++						gum_module_find_export_by_name(nullptr, name.c_str()));
++					if (entry && entry != global)
++						replace_hook_address_once(name.c_str(), entry,
++							sass_driver_launch_hook(extended, per_thread),
++							extended ? hook_state.direct_launch_ex[per_thread]
++								 : hook_state.direct_launch[per_thread]);
++				}
++			}
++			dlclose(driver);
++		}
++		replace_hook_once("cuLibraryLoadData",
++				  (gpointer)&cuda_driver_function__cuLibraryLoadData,
++				  hook_state.orig_cu_library_load_data);
++		replace_hook_once("cuLibraryGetKernel",
++				  (gpointer)&cuda_driver_function__cuLibraryGetKernel,
++				  hook_state.orig_cu_library_get_kernel);
++		replace_hook_once("cuLibraryGetModule",
++				  (gpointer)&cuda_driver_function__cuLibraryGetModule,
++				  hook_state.orig_cu_library_get_module);
++		replace_hook_once("cuKernelGetFunction",
++				  (gpointer)&cuda_driver_function__cuKernelGetFunction,
++				  hook_state.orig_cu_kernel_get_function);
++		replace_hook_once("cuLibraryUnload",
++				  (gpointer)&cuda_driver_function__cuLibraryUnload,
++				  hook_state.orig_cu_library_unload);
++		replace_hook_once("cuLaunchKernel_ptsz",
++				  (gpointer)&cuda_driver_function__cuLaunchKernel_ptsz,
++				  hook_state.orig_cu_launch_kernel_ptsz);
++
+ 		replace_hook_once("cuModuleLoadData",
+ 				  (gpointer)&cuda_driver_function__cuModuleLoadData,
+ 				  hook_state.orig_cu_module_load_data);
+@@ -816,7 +878,9 @@ void nv_attach_impl::record_patched_kernel_variant(
+ 			return;
+ 		}
+ 	}
+-	record_patched_kernel_function(kernel_name, function);
++	// A recovered variant is eligible only under its exact image identity.
++	if (!hbfsim_sass::internal_load_depth())
++		record_patched_kernel_function(kernel_name, function);
+ }
+ 
+ std::optional<CUfunction> nv_attach_impl::find_patched_kernel_function(
+@@ -2692,7 +2756,7 @@ void nv_attach_impl::sass_init_once()
+ 		    dir != nullptr && dir[0] == '/') {
+ 			sass_discovery = std::make_unique<hbfsim_sass::discovery>(
+ 				dir, digest);
+-			SPDLOG_INFO("SASS discovery writes PTX-less module images to {}", dir);
++			SPDLOG_INFO("SASS discovery writes images containing cubins to {}", dir);
+ 		} else if (dir != nullptr && dir[0] != '\0') {
+ 			SPDLOG_ERROR("HBFSIM_SASS_DISCOVERY_DIR must be absolute: {}", dir);
+ 		}
+@@ -2731,7 +2795,7 @@ void nv_attach_impl::sass_log_binding(const std::string &line)
+ 	hbfsim_sass::append_line(sass_manifest_dir / "bindings.jsonl", line);
+ }
+ 
+-void nv_attach_impl::sass_note_module(CUmodule module, const void *image)
++void nv_attach_impl::sass_note_module(const void *module, const void *image)
+ {
+ 	if (module == nullptr || hbfsim_sass::internal_load_depth() > 0)
+ 		return;
+@@ -2743,8 +2807,7 @@ void nv_attach_impl::sass_note_module(CUmodule module, const void *image)
+ 		sha = sass_discovery->record_module(image);
+ 	} else {
+ 		const auto info = hbfsim_sass::inspect_image(image);
+-		if (info.format != hbfsim_sass::image_format::unknown &&
+-		    !info.has_ptx && info.bytes != 0)
++		if (info.has_cubin && info.bytes != 0)
+ 			sha = sha256(info.data, info.bytes);
+ 	}
+ 	if (!sha)
+@@ -2753,28 +2816,140 @@ void nv_attach_impl::sass_note_module(CUmodule module, const void *image)
+ 	sass_module_sha[module] = *sha;
+ }
+ 
+-void nv_attach_impl::sass_forget_module(CUmodule module)
++void nv_attach_impl::sass_note_submodule(CUlibrary library, CUmodule module)
++{
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	if (module && sass_module_sha.count(library))
++		sass_submodules[module] = library;
++}
++
++void nv_attach_impl::sass_note_kernel(CUlibrary library, const char *name, CUkernel kernel)
++{
++	if (!kernel || !name)
++		return;
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	auto image = sass_module_sha.find(library);
++	if (image == sass_module_sha.end())
++		return;
++	sass_kernels[kernel] = { library, name };
++	if (sass_discovery)
++		sass_discovery->record_function(name, image->second);
++}
++
++void nv_attach_impl::sass_note_resolved(CUkernel kernel, CUfunction function)
++{
++	std::pair<CUlibrary, std::string> source;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		auto found = sass_kernels.find(kernel);
++		if (found == sass_kernels.end())
++			return;
++		source = found->second;
++	}
++	sass_note_function(source.first, source.second.c_str(), function);
++}
++
++bool nv_attach_impl::sass_tracked(CUfunction function)
+ {
+ 	if (!sass_active.load(std::memory_order_acquire))
++		return false;
++	std::lock_guard<std::mutex> guard(sass_mutex);
++	return sass_owners.count(function) ||
++	       sass_kernels.count(reinterpret_cast<CUkernel>(function));
++}
++
++CUfunction nv_attach_impl::sass_resolve_launch(CUfunction handle, CUstream stream)
++{
++	if (!sass_active.load(std::memory_order_acquire))
++		return handle;
++	auto kernel = reinterpret_cast<CUkernel>(handle);
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		if (!sass_kernels.count(kernel))
++			return handle;
++	}
++	// CUkernel is context-independent. Never substitute a CUfunction
++	// from the current context for a launch on a different context's stream.
++	if (stream && stream != CU_STREAM_LEGACY && stream != CU_STREAM_PER_THREAD) {
++		CUcontext current = nullptr, target = nullptr;
++		if (cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
++		    cuStreamGetCtx(stream, &target) != CUDA_SUCCESS || current != target)
++			return handle;
++	}
++	auto resolve = reinterpret_cast<decltype(&cuKernelGetFunction)>(
++		nv_attach_get_hook_state().orig_cu_kernel_get_function.load(std::memory_order_acquire));
++	CUfunction function = nullptr;
++	if (!resolve || resolve(&function, kernel) != CUDA_SUCCESS || !function)
++		return handle;
++	sass_note_resolved(kernel, function);
++	return function;
++}
++
++// Caller holds sass_bind_mutex and sass_mutex.
++void nv_attach_impl::sass_forget_function_locked(CUfunction f)
++{
++	using unbind_fn = void (*)(CUfunction, CUfunction);
++	auto unbind = reinterpret_cast<unbind_fn>(
++		dlsym(RTLD_DEFAULT, "hbfsim_unbind_original_cuda_function"));
++	std::lock_guard<std::mutex> symbols(cuda_symbol_map_mutex);
++	sass_function_identity.erase(f);
++	if (sass_bindings.erase(f)) {
++		auto alias = patched_kernel_by_original_function.find(f);
++		if (alias != patched_kernel_by_original_function.end()) {
++			if (unbind)
++				unbind(f, alias->second);
++			patched_kernel_by_original_function.erase(alias);
++		}
++		kernel_name_by_cufunction.erase(f);
++	}
++}
++
++void nv_attach_impl::sass_forget_module(const void *module)
++{
++	if (!sass_active.load(std::memory_order_acquire) ||
++	    hbfsim_sass::internal_load_depth() > 0)
+ 		return;
++	std::lock_guard<std::mutex> transaction(sass_bind_mutex);
+ 	std::lock_guard<std::mutex> guard(sass_mutex);
+-	sass_module_sha.erase(module);
++	if (!sass_module_sha.erase(module))
++		return;
++	std::erase_if(sass_kernels, [module](const auto &p) { return p.second.first == module; });
++	std::erase_if(sass_submodules, [module](const auto &p) { return p.second == module; });
++	for (auto it = sass_owners.begin(); it != sass_owners.end();) {
++		if (it->second != module) {
++			++it;
++			continue;
++		}
++		sass_forget_function_locked(it->first);
++		it = sass_owners.erase(it);
++	}
+ }
+ 
+-void nv_attach_impl::sass_note_function(CUmodule module, const char *name,
++void nv_attach_impl::sass_note_function(const void *module, const char *name,
+ 					CUfunction function)
+ {
+ 	if (module == nullptr || name == nullptr || function == nullptr ||
+ 	    hbfsim_sass::internal_load_depth() > 0 ||
+ 	    !sass_active.load(std::memory_order_acquire))
+ 		return;
++	std::lock_guard<std::mutex> transaction(sass_bind_mutex);
+ 	std::string sha;
+ 	{
+ 		std::lock_guard<std::mutex> guard(sass_mutex);
++		if (auto sub = sass_submodules.find(module); sub != sass_submodules.end())
++			module = sub->second;
+ 		auto found = sass_module_sha.find(module);
+ 		if (found == sass_module_sha.end())
+ 			return;
+ 		sha = found->second;
++		// A recycled CUfunction must never inherit a different
++		// entry's argument map, even if an unload escaped observation.
++		if (auto old = sass_function_identity.find(function);
++		    old != sass_function_identity.end() &&
++		    (old->second.first != name || old->second.second != sha ||
++		     sass_owners.at(function) != module))
++			sass_forget_function_locked(function);
++		sass_owners[function] = module;
+ 		sass_function_identity[function] = { name, sha };
+ 		if (sass_bindings.count(function) != 0)
+ 			return;
+@@ -2871,7 +3046,7 @@ int nv_attach_impl::sass_bind(CUfunction original, const hbfsim_sass::variant &v
+ 	if (result != 0)
+ 		return result;
+ 	std::lock_guard<std::mutex> guard(sass_mutex);
+-	sass_bindings[original] = sass_binding{ v, std::move(layout) };
++	sass_bindings[original] = std::make_shared<sass_binding>(v, std::move(layout));
+ 	return 0;
+ }
+ 
+@@ -2911,13 +3086,13 @@ bool nv_attach_impl::sass_prepare_launch(CUfunction original,
+ 	replaced = false;
+ 	if (!sass_active.load(std::memory_order_acquire))
+ 		return true;
+-	const sass_binding *binding = nullptr;
++	std::shared_ptr<const sass_binding> binding;
+ 	{
+ 		std::lock_guard<std::mutex> guard(sass_mutex);
+ 		auto found = sass_bindings.find(original);
+ 		if (found == sass_bindings.end())
+ 			return true;
+-		binding = &found->second; // entries are never erased
++		binding = found->second;
+ 	}
+ 	if (kernel_params != nullptr) {
+ 		packed = hbfsim_sass::pack_parameters(kernel_params, binding->layout);
+diff --git a/attach/nv_attach_impl/nv_attach_impl.hpp b/attach/nv_attach_impl/nv_attach_impl.hpp
+index e3a5c75..405e3a9 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.hpp
++++ b/attach/nv_attach_impl/nv_attach_impl.hpp
+@@ -157,6 +157,15 @@ struct nv_attach_hook_state {
+ 	std::atomic<void *> orig_cu_module_get_function{ nullptr };
+ 	std::atomic<void *> orig_cu_module_unload{ nullptr };
+ 
++	std::atomic<void *> orig_cu_library_load_data{ nullptr };
++	std::atomic<void *> orig_cu_library_get_kernel{ nullptr };
++	std::atomic<void *> orig_cu_library_get_module{ nullptr };
++	std::atomic<void *> orig_cu_kernel_get_function{ nullptr };
++	std::atomic<void *> orig_cu_library_unload{ nullptr };
++	std::atomic<void *> orig_cu_launch_kernel_ptsz{ nullptr };
++	std::atomic<void *> direct_launch[2]{};
++	std::atomic<void *> direct_launch_ex[2]{};
++
+ 	// Whether Frida replace hooks have been installed in this process.
+ 	std::atomic<bool> replacements_installed{ false };
+ };
+@@ -230,10 +239,16 @@ class nv_attach_impl final : public base_attach_impl {
+ 	// recovered kernels (HBFSIM_ENABLE_SASS_LIFTER=1 with
+ 	// HBFSIM_SASS_RECOVERED_MANIFEST); see sass_recovered_binding.hpp.
+ 	static bool sass_hooks_requested();
+-	void sass_note_module(CUmodule module, const void *image);
+-	void sass_forget_module(CUmodule module);
+-	void sass_note_function(CUmodule module, const char *name,
++	void sass_note_module(const void *module, const void *image);
++	void sass_forget_module(const void *module);
++	void sass_forget_function_locked(CUfunction function);
++	void sass_note_function(const void *module, const char *name,
+ 				CUfunction function);
++	void sass_note_kernel(CUlibrary library, const char *name, CUkernel kernel);
++	void sass_note_submodule(CUlibrary library, CUmodule module);
++	void sass_note_resolved(CUkernel kernel, CUfunction function);
++	CUfunction sass_resolve_launch(CUfunction handle, CUstream stream);
++	bool sass_tracked(CUfunction function);
+ 	// Unmodeled launch of a discovered kernel: recorded once.
+ 	void sass_note_unmodeled_launch(CUfunction function);
+ 	// Parameters for the recovered kernel bound to original. Returns false
+@@ -324,14 +339,20 @@ class nv_attach_impl final : public base_attach_impl {
+ 		std::unique_ptr<hbfsim_sass::discovery> sass_discovery;
+ 		std::filesystem::path sass_manifest_dir;
+ 		std::string sass_manifest_text;
+-		std::map<CUmodule, std::string> sass_module_sha;
++		// CUlibrary and CUmodule are opaque image owners. A library's
++		// context-specific modules and functions die with the library.
++		std::map<const void *, std::string> sass_module_sha;
++		std::map<const void *, CUlibrary> sass_submodules;
++		std::map<CUkernel, std::pair<CUlibrary, std::string>> sass_kernels;
++		std::map<CUfunction, const void *> sass_owners;
++		std::mutex sass_bind_mutex;
+ 		std::map<CUfunction, std::pair<std::string, std::string>>
+ 			sass_function_identity;
+ 		struct sass_binding {
+ 			hbfsim_sass::variant v;
+ 			std::vector<std::pair<std::size_t, std::size_t>> layout;
+ 		};
+-		std::map<CUfunction, sass_binding> sass_bindings;
++		std::map<CUfunction, std::shared_ptr<const sass_binding>> sass_bindings;
+ 		void record_patched_launch_event(CUstream stream);
+ 		void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
+ 		void clear_patched_state_for_next_session();
+diff --git a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+index a9fecc1..5c2920f 100644
+--- a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+@@ -1272,6 +1272,29 @@ static CUresult cu_launch_kernel_common(
+ 		SPDLOG_ERROR("Original cuLaunchKernel function is null");
+ 		return CUDA_ERROR_UNKNOWN;
+ 	}
++	// The gate inspects the recovered function's ABI. One original
++	// aggregate may expand to many scalar parameters in the lifted PTX.
++	// Keep the native arguments intact if the gate chooses the original.
++	CUfunction gate_function = func;
++	void **gate_params = kernel_params, **gate_extra = extra;
++	std::vector<unsigned char> packed;
++	std::vector<void *> params;
++	if (impl && impl->is_enabled() && impl->is_late_bootstrap_done()) {
++		func = impl->sass_resolve_launch(func, stream);
++		const unsigned grid[] = { grid_dim_x, grid_dim_y, grid_dim_z };
++		const unsigned block[] = { block_dim_x, block_dim_y, block_dim_z };
++		bool replaced = false;
++		if (!impl->sass_prepare_launch(func, grid, block, shared_mem_bytes,
++					       gate_params, gate_extra, packed, params, replaced))
++			return CUDA_ERROR_NOT_SUPPORTED;
++		gate_function = func;
++		if (replaced) {
++			auto recovered = impl->find_patched_kernel_function_for_original(func);
++			if (!recovered)
++				return CUDA_ERROR_NOT_SUPPORTED;
++			gate_function = *recovered;
++		}
++	}
+ 	const bool strict = strict_launch_bridge_enabled();
+ 	if (strict) {
+ 		const CUfunction original_func = func;
+@@ -1285,7 +1308,7 @@ static CUresult cu_launch_kernel_common(
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+ 		const int gate_decision =
+-			strict_gate_decision(func, kernel_params, extra);
++			strict_gate_decision(gate_function, gate_params, gate_extra);
+ 		const auto no_alias_action = strict_launch_policy(
+ 			true, gate_decision, false);
+ 		if (no_alias_action == strict_launch_action::reject &&
+@@ -1321,22 +1344,8 @@ static CUresult cu_launch_kernel_common(
+ 					  CUDA_ERROR_NOT_SUPPORTED);
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+-		std::vector<unsigned char> sass_packed;
+-		std::vector<void *> sass_params;
+-		bool sass_replaced = false;
+-		{
+-			const unsigned grid[3] = { grid_dim_x, grid_dim_y, grid_dim_z };
+-			const unsigned block[3] = { block_dim_x, block_dim_y, block_dim_z };
+-			if (!impl->sass_prepare_launch(original_func, grid, block,
+-						       shared_mem_bytes, kernel_params,
+-						       extra, sass_packed, sass_params,
+-						       sass_replaced)) {
+-				strict_bridge_log("cuLaunchKernel", 2, false, original_func,
+-						  nullptr, nullptr, "REJECTED",
+-						  CUDA_ERROR_NOT_SUPPORTED);
+-				return CUDA_ERROR_NOT_SUPPORTED;
+-			}
+-		}
++		kernel_params = gate_params;
++		extra = gate_extra;
+ 		func = *patched;
+ 		impl->record_patched_launch(
+ 			reinterpret_cast<cudaStream_t>(stream));
+@@ -1370,19 +1379,12 @@ static CUresult cu_launch_kernel_common(
+ 			RTLD_DEFAULT, "hbfsim_approve_original_cuda_function"));
+ 		const auto gate_decision = gate_approve == nullptr
+ 						   ? 2
+-						   : gate_approve(func, kernel_params, extra);
++						   : gate_approve(gate_function, gate_params, gate_extra);
+ 		if (gate_decision == 0)
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		if (gate_decision > 1) {
+-			std::vector<unsigned char> sass_packed;
+-			std::vector<void *> sass_params;
+-			bool sass_replaced = false;
+-			const unsigned grid[3] = { grid_dim_x, grid_dim_y, grid_dim_z };
+-			const unsigned block[3] = { block_dim_x, block_dim_y, block_dim_z };
+-			if (!impl->sass_prepare_launch(func, grid, block, shared_mem_bytes,
+-						       kernel_params, extra, sass_packed,
+-						       sass_params, sass_replaced))
+-				return CUDA_ERROR_NOT_SUPPORTED;
++			kernel_params = gate_params;
++			extra = gate_extra;
+ 			func = *patched;
+ 			impl->record_patched_launch(
+ 				reinterpret_cast<cudaStream_t>(stream));
+@@ -1393,8 +1395,9 @@ static CUresult cu_launch_kernel_common(
+ 		impl->sass_note_unmodeled_launch(func);
+ 	} else {
+ 		impl->sass_note_unmodeled_launch(func);
+-		auto kernel_name = cuda_graph_maybe_get_kernel_name_from_cufunction(
+-			*impl, func);
++		// Never replace an unadmitted image by a same-named kernel.
++		auto kernel_name = impl->sass_tracked(func) ? std::nullopt :
++			cuda_graph_maybe_get_kernel_name_from_cufunction(*impl, func);
+ 		if (kernel_name) {
+ 			if (auto patched = impl->find_patched_kernel_function(*kernel_name);
+ 		    patched) {
+@@ -1481,9 +1484,87 @@ extern "C" CUresult cuda_driver_function__cuModuleUnload(CUmodule module)
+ 		state->orig_cu_module_unload.load(std::memory_order_acquire));
+ 	if (original == nullptr)
+ 		return CUDA_ERROR_NOT_INITIALIZED;
+-	if (auto *impl = state->active_impl.load(std::memory_order_acquire))
+-		impl->sass_forget_module(module);
+-	return original(module);
++	const auto result = original(module);
++	if (result == CUDA_SUCCESS)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_forget_module(module);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuLibraryLoadData(
++	CUlibrary *library, const void *image, CUjit_option *jit, void **jit_values,
++	unsigned jit_count, CUlibraryOption *options, void **values, unsigned count)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<decltype(&cuLibraryLoadData)>(
++		state->orig_cu_library_load_data.load(std::memory_order_acquire));
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const auto result = original(library, image, jit, jit_values, jit_count, options, values, count);
++	if (result == CUDA_SUCCESS && library)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_module(*library, image);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuLibraryGetKernel(
++	CUkernel *kernel, CUlibrary library, const char *name)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<decltype(&cuLibraryGetKernel)>(
++		state->orig_cu_library_get_kernel.load(std::memory_order_acquire));
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const auto result = original(kernel, library, name);
++	if (result == CUDA_SUCCESS && kernel)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_kernel(library, name, *kernel);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuLibraryGetModule(
++	CUmodule *module, CUlibrary library)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<decltype(&cuLibraryGetModule)>(
++		state->orig_cu_library_get_module.load(std::memory_order_acquire));
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const auto result = original(module, library);
++	if (result == CUDA_SUCCESS && module)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_submodule(library, *module);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuKernelGetFunction(
++	CUfunction *function, CUkernel kernel)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<decltype(&cuKernelGetFunction)>(
++		state->orig_cu_kernel_get_function.load(std::memory_order_acquire));
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const auto result = original(function, kernel);
++	if (result == CUDA_SUCCESS && function)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_note_resolved(kernel, *function);
++	return result;
++}
++
++extern "C" CUresult cuda_driver_function__cuLibraryUnload(
++	CUlibrary library)
++{
++	auto *state = current_hook_state();
++	auto original = reinterpret_cast<decltype(&cuLibraryUnload)>(
++		state->orig_cu_library_unload.load(std::memory_order_acquire));
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	const auto result = original(library);
++	if (result == CUDA_SUCCESS && library)
++		if (auto *impl = state->active_impl.load(std::memory_order_acquire))
++			impl->sass_forget_module(library);
++	return result;
+ }
+ 
+ extern "C" CUresult cuda_driver_function__cuLaunchKernel(
+@@ -1507,6 +1588,27 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernel(
+ 				       extra);
+ }
+ 
++extern "C" CUresult cuda_driver_function__cuLaunchKernel_ptsz(
++	CUfunction func, unsigned int gridDimX, unsigned int gridDimY,
++	unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
++	unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
++	void **kernelParams, void **extra)
++{
++	auto gum_ctx = gum_interceptor_get_current_invocation();
++	auto *state = (nv_attach_hook_state *)
++		gum_invocation_context_get_replacement_data(gum_ctx);
++	if (state == nullptr) {
++		state = &nv_attach_get_hook_state();
++	}
++	auto *impl = state->active_impl.load(std::memory_order_acquire);
++	void *original =
++		state->orig_cu_launch_kernel_ptsz.load(std::memory_order_acquire);
++	return cu_launch_kernel_common(impl, original, func, gridDimX, gridDimY,
++				       gridDimZ, blockDimX, blockDimY, blockDimZ,
++				       sharedMemBytes, hStream, kernelParams,
++				       extra);
++}
++
+ // Strict runtime launches approved by the launch gate cannot assume that a
+ // particular cudart implementation will re-enter an interposed Driver API.
+ // This narrow ABI lets the gate dispatch the already-resolved original
+@@ -1551,6 +1653,26 @@ static CUresult cu_launch_kernel_ex_common(
+ 		SPDLOG_ERROR("Original cuLaunchKernelEx function is null");
+ 		return CUDA_ERROR_UNKNOWN;
+ 	}
++	CUfunction gate_function = func;
++	void **gate_params = kernel_params, **gate_extra = extra;
++	std::vector<unsigned char> packed;
++	std::vector<void *> params;
++	if (impl && config && impl->is_enabled() && impl->is_late_bootstrap_done()) {
++		func = impl->sass_resolve_launch(func, config->hStream);
++		const unsigned grid[] = { config->gridDimX, config->gridDimY, config->gridDimZ };
++		const unsigned block[] = { config->blockDimX, config->blockDimY, config->blockDimZ };
++		bool replaced = false;
++		if (!impl->sass_prepare_launch(func, grid, block, config->sharedMemBytes,
++					       gate_params, gate_extra, packed, params, replaced))
++			return CUDA_ERROR_NOT_SUPPORTED;
++		gate_function = func;
++		if (replaced) {
++			auto recovered = impl->find_patched_kernel_function_for_original(func);
++			if (!recovered)
++				return CUDA_ERROR_NOT_SUPPORTED;
++			gate_function = *recovered;
++		}
++	}
+ 	const bool strict = strict_launch_bridge_enabled();
+ 	if (strict) {
+ 		const CUfunction original_func = func;
+@@ -1564,7 +1686,7 @@ static CUresult cu_launch_kernel_ex_common(
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+ 		const int gate_decision =
+-			strict_gate_decision(func, kernel_params, extra);
++			strict_gate_decision(gate_function, gate_params, gate_extra);
+ 		const auto no_alias_action = strict_launch_policy(
+ 			true, gate_decision, false);
+ 		if (no_alias_action == strict_launch_action::reject &&
+@@ -1577,6 +1699,7 @@ static CUresult cu_launch_kernel_ex_common(
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+ 		if (no_alias_action == strict_launch_action::original) {
++			impl->sass_note_unmodeled_launch(func);
+ 			const CUresult result =
+ 				original(config, func, kernel_params, extra);
+ 			strict_runtime_note_driver(1, original_func, original_func,
+@@ -1597,6 +1720,8 @@ static CUresult cu_launch_kernel_ex_common(
+ 					  CUDA_ERROR_NOT_SUPPORTED);
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
++		kernel_params = gate_params;
++		extra = gate_extra;
+ 		func = *patched;
+ 		impl->record_patched_launch(reinterpret_cast<cudaStream_t>(
+ 			config == nullptr ? nullptr : config->hStream));
+@@ -1618,15 +1743,18 @@ static CUresult cu_launch_kernel_ex_common(
+ 				"hbfsim_approve_original_cuda_function"));
+ 			const auto gate_decision = gate_approve == nullptr
+ 							   ? 2
+-							   : gate_approve(func, kernel_params,
+-									  extra);
++							   : gate_approve(gate_function, gate_params, gate_extra);
+ 			if (gate_decision == 0)
+ 				return CUDA_ERROR_NOT_SUPPORTED;
+ 			if (gate_decision > 1) {
++				kernel_params = gate_params;
++				extra = gate_extra;
+ 				func = *patched;
+ 				impl->record_patched_launch(reinterpret_cast<cudaStream_t>(
+ 					config == nullptr ? nullptr : config->hStream));
+ 			}
++		} else if (impl->sass_tracked(func)) {
++			impl->sass_note_unmodeled_launch(func);
+ 		} else if (auto kernel_name =
+ 				   cuda_graph_maybe_get_kernel_name_from_cufunction(
+ 					   *impl, func);
+@@ -1645,6 +1773,52 @@ static CUresult cu_launch_kernel_ex_common(
+ 	return original(config, func, kernel_params, extra);
+ }
+ 
++// A launch already rewritten by the global interposer arrives here with
++// the patched CUfunction. Only original handles from a tracked image need
++// the recovered-kernel path; all other calls go straight to the driver.
++template <bool PerThread>
++static CUresult sass_driver_launch(CUfunction func, unsigned gx, unsigned gy,
++	unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned shared,
++	CUstream stream, void **params, void **extra)
++{
++	auto *state = current_hook_state();
++	auto *impl = state->active_impl.load(std::memory_order_acquire);
++	auto *original = state->direct_launch[PerThread].load(std::memory_order_acquire);
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	if (!impl || !impl->sass_tracked(func))
++		return reinterpret_cast<cu_launch_kernel_fn_t>(original)(
++			func, gx, gy, gz, bx, by, bz, shared, stream, params, extra);
++	return cu_launch_kernel_common(impl, original, func, gx, gy, gz, bx, by, bz,
++				       shared, stream, params, extra);
++}
++
++template <bool PerThread>
++static CUresult sass_driver_launch_ex(const CUlaunchConfig *config,
++	CUfunction func, void **params, void **extra)
++{
++	auto *state = current_hook_state();
++	auto *impl = state->active_impl.load(std::memory_order_acquire);
++	auto *original = state->direct_launch_ex[PerThread].load(std::memory_order_acquire);
++	if (!original)
++		return CUDA_ERROR_NOT_INITIALIZED;
++	if (!impl || !impl->sass_tracked(func))
++		return reinterpret_cast<cu_launch_kernel_ex_fn_t>(original)(
++			config, func, params, extra);
++	return cu_launch_kernel_ex_common(impl, original,
++		PerThread ? "cuLaunchKernelEx_ptsz" : "cuLaunchKernelEx", config,
++		func, params, extra);
++}
++
++extern "C" void *sass_driver_launch_hook(bool extended, bool per_thread)
++{
++	if (extended)
++		return reinterpret_cast<void *>(per_thread ? sass_driver_launch_ex<true>
++							    : sass_driver_launch_ex<false>);
++	return reinterpret_cast<void *>(per_thread ? sass_driver_launch<true>
++						    : sass_driver_launch<false>);
++}
++
+ extern "C" CUresult cuda_driver_function__cuLaunchKernelEx(
+ 	const CUlaunchConfig *config, CUfunction func, void **kernelParams,
+ 	void **extra)
+diff --git a/attach/nv_attach_impl/sass_recovered_binding.hpp b/attach/nv_attach_impl/sass_recovered_binding.hpp
+index 8263ce5..9058727 100644
+--- a/attach/nv_attach_impl/sass_recovered_binding.hpp
++++ b/attach/nv_attach_impl/sass_recovered_binding.hpp
+@@ -1,10 +1,10 @@
+ // SPDX-License-Identifier: MIT
+-// HBFSim: discovery of module images without PTX and binding of recovered
++// HBFSim: discovery of images containing SASS and binding of recovered
+ // (SASS -> PTX) kernels. Header-only so the logic can be tested on the CPU
+ // with a fake driver (tests/integration/test_sass_workflow.py).
+ //
+ // Discovery (HBFSIM_SASS_DISCOVERY_DIR=<dir>): a module image loaded through
+-// cuModuleLoadData/Ex/FatBinary that carries no PTX is saved once as
++// the Module or Library API that carries a cubin is saved once as
+ // <dir>/<sha256>.bin, and discovery.jsonl gets one line per image, per
+ // (kernel, image) looked up, and per (kernel, image) launched without a
+ // recovered binding.
+@@ -45,6 +45,7 @@ struct image_info {
+ 	const unsigned char *data = nullptr;
+ 	std::size_t bytes = 0;
+ 	bool has_ptx = false;
++	bool has_cubin = false;
+ };
+ 
+ inline const char *format_name(image_format format)
+@@ -103,6 +104,7 @@ inline image_info inspect_image(const void *image)
+ 				end = std::max<std::size_t>(end, off + size);
+ 		}
+ 		info.format = image_format::elf;
++		info.has_cubin = true;
+ 		info.data = p;
+ 		info.bytes = end;
+ 		return info;
+@@ -118,10 +120,13 @@ inline image_info inspect_image(const void *image)
+ 			const auto kind = read_le<std::uint16_t>(entry);
+ 			const auto entry_header = read_le<std::uint32_t>(entry + 4);
+ 			const auto entry_size = read_le<std::uint64_t>(entry + 8);
+-			if (entry_header == 0)
++			if (entry_header < 16 || entry_header > info.bytes - at ||
++			    entry_size > info.bytes - at - entry_header)
+ 				break;
+ 			if (kind == 1)
+ 				info.has_ptx = true;
++			if (kind == 2)
++				info.has_cubin = true;
+ 			at += entry_header + entry_size;
+ 		}
+ 		return info;
+@@ -191,11 +196,11 @@ class discovery {
+ 
+ 	const std::filesystem::path &dir() const { return dir_; }
+ 
+-	// SHA-256 of a PTX-less image, saved once; nullopt for PTX or unknown images.
++	// Mixed fatbins may carry PTX only for unrelated entries. Keep the whole image.
+ 	std::optional<std::string> record_module(const void *image)
+ 	{
+ 		const auto info = inspect_image(image);
+-		if (info.format == image_format::unknown || info.has_ptx || info.bytes == 0)
++		if (!info.has_cubin || info.bytes == 0)
+ 			return std::nullopt;
+ 		const auto sha = sha256_(info.data, info.bytes);
+ 		std::lock_guard<std::mutex> guard(mutex_);

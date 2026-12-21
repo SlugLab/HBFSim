@@ -98,7 +98,7 @@ std::optional<PtxMemoryOp> parse_memory_op(std::string_view input)
         };
     }
     static const std::regex instruction(
-        R"(^\s*((?:@!?%[A-Za-z0-9_$]+)?)\s*((?:ld|st)(?:\.volatile)?\.global(?:\.[^\s]+)*)\s+(.+);\s*$)");
+        R"(^\s*((?:@!?%[A-Za-z0-9_$]+)?)\s*((?:(?:ld|st)(?:\.volatile)?|(?:ld\.acquire|st\.release|(?:ld|st)\.relaxed)\.(?:cta|cluster|gpu|sys))\.global(?:\.[^\s]+)*)\s+(.+);\s*$)");
     std::smatch match;
     if (!std::regex_match(line, match, instruction)) {
         return std::nullopt;

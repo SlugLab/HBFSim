@@ -2,6 +2,7 @@
 // CUDA initialization so the test also runs on hosts with just one GPU.
 #include "settle_live_fixture.hpp"
 #include "../../src/cuda_runtime/shared_pool_service.hpp"
+#include <iostream>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -68,10 +69,74 @@ int run(int fd, bool first)
     ck(cuCtxDestroy(context), "destroy");
     return 0;
 }
+// Interactive worker for the opt-in two-host check. The controller waits
+// for both native outputs before releasing a pair of instrumented reads.
+int client(const char* ptx)
+{
+    ck(cuInit(0), "init");
+    CUdevice gpu{};
+    CUcontext context{};
+    CUuuid uuid{};
+    ck(cuDeviceGet(&gpu, 0), "device");
+    ck(cuDeviceGetUuid(&uuid, gpu), "uuid");
+    ck(cuCtxCreate(&context, nullptr, 0, gpu), "context");
+    {
+        Fixture f(read_file(ptx), true, true);
+        const Pool pool{2000, 1'000'000'000, 100, 1'048'576};
+        auto launch = [&](RunMode mode) {
+            return f.launch(mode, "settle_waves", 8, 256, {&f.data, &f.out});
+        };
+        const auto native = launch(RunMode::Native);
+        std::uint64_t sum = 0;
+        for (auto v : native.out) sum += v;
+        std::printf("{\"uuid\":\"");
+        for (const auto b : uuid.bytes) std::printf("%02x", static_cast<unsigned char>(b));
+        std::printf("\",\"native_sum\":%llu}\n", (unsigned long long)sum);
+        std::fflush(stdout);
+
+        std::string mode, path;
+        while (std::cin >> mode >> path) {
+            const bool zero = mode == "zero", apply = mode == "apply";
+            if (!zero && !apply && mode != "accumulate")
+                throw std::runtime_error("invalid pool test mode");
+            const auto d = f.configure(pool, zero, apply ? fs::Mode::Apply : fs::Mode::Accumulate,
+                                       {{0, 64}});
+            hbfsim::shared_pool::Service service(path.c_str(), {kPage, d.link_transfer_ps,
+                                                               d.link_rtt_ns});
+            if (!service.bind(f.area)) throw std::runtime_error("bind shared link");
+            const auto got = launch(zero ? RunMode::Zero :
+                                    (apply ? RunMode::Apply : RunMode::Accumulate));
+            const auto& r = got.record;
+            if (got.out != native.out || r.pages != 64 || service.launches != !zero ||
+                r.applied != apply || (apply ? r.realized_ns < r.delay_ns : r.realized_ns != 0))
+                throw std::runtime_error("incorrect output or transfer accounting");
+            std::cout << "{\"mode\":\"" << mode << "\",\"pages\":" << r.pages
+                      << ",\"read_bytes\":" << got.accounting.in_range_intersection_bytes
+                      << ",\"requests\":" << got.accounting.service_requests
+                      << ",\"launches\":" << service.launches.load()
+                      << ",\"queued_ns\":" << service.queued_ns.load()
+                      << ",\"delay_ns\":" << r.delay_ns << ",\"applied\":" << r.applied
+                      << ",\"realized_ns\":" << r.realized_ns
+                      << ",\"equal\":true}" << std::endl;
+        }
+    }
+    ck(cuCtxDestroy(context), "destroy");
+    return 0;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc != 1) {
+        if (argc != 3 || std::string(argv[1]) != "--client") return 2;
+        try {
+            return client(argv[2]);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
     char path[] = "/tmp/hbfsim-shared-XXXXXX";
     const int file = mkstemp(path);
     if (file < 0) return 1;

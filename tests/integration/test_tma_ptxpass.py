@@ -4,10 +4,7 @@
 1. transform_tma (through ptx_tma_transform_driver) rewrites every fixture,
    and ptxas assembles the result in relocatable mode against the helper
    prototypes in tests/fixtures/ptx/tma_helper_prototypes.ptx.
-2. ptxpass_hbf (transform_ptx) does not splice that output while the device
-   helpers are missing: every tensor copy stays native and is reported as
-   unsupported with the reason "tma_device_helpers_pending", so the launch
-   gate refuses the kernel.
+2. The live transform rejects these unsupported shapes and wait patterns.
 
 Usage: test_tma_ptxpass.py <driver> <ptxas> <sm_target> <ptxpass_hbf>
 """
@@ -24,7 +21,7 @@ TENSOR_PREFIXES = (
     "cp.reduce.async.bulk.tensor.",
     "cp.async.bulk.prefetch.tensor.",
 )
-PENDING = " [tma_device_helpers_pending]"
+
 
 
 def require(condition: bool, message: str) -> None:
@@ -166,8 +163,8 @@ def main() -> int:
             tensor = [op for op in opcodes if op.startswith(TENSOR_PREFIXES)]
             require(len(tensor) == tensor_statements(fixture) and tensor,
                     f"{kernel}: tensor entries {tensor}")
-            require(all(op.endswith(PENDING) for op in tensor),
-                    f"{kernel}: tensor entries without pending reason {tensor}")
+            require(all(" [tma_rejected:" in op for op in tensor),
+                    f"{kernel}: tensor entries without rejection reason {tensor}")
     return 0
 
 

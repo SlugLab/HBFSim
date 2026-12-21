@@ -38,7 +38,10 @@ std::atomic_int param_info_calls{0};
 int module_load_count = 0;
 int capture_argument_count = 0;
 constexpr std::uintptr_t fake_function_value = 0x5100;
-std::string fake_function_name;
+// cuModuleGetFunction can resolve several entry points before any launch.
+// Keep a distinct, stable handle for each symbol of the fake module.
+std::mutex fake_function_mutex;
+std::unordered_map<void*, std::string> fake_function_names;
 void* last_launch_function = nullptr;
 unsigned int last_launch_grid[3]{};
 unsigned int last_launch_block[3]{};
@@ -1045,8 +1048,15 @@ int cuModuleGetFunction(void** function, void* module, const char* name)
         name == nullptr) {
         return 1;
     }
-    fake_function_name = name;
-    *function = reinterpret_cast<void*>(fake_function_value);
+    std::lock_guard lock(fake_function_mutex);
+    for (const auto& [handle, symbol] : fake_function_names) {
+        if (symbol == name) {
+            *function = handle;
+            return 0;
+        }
+    }
+    *function = reinterpret_cast<void*>(fake_function_value + fake_function_names.size());
+    fake_function_names.emplace(*function, name);
     return 0;
 }
 
@@ -1078,9 +1088,9 @@ int fakeCudaLastLaunch(void** function, unsigned int* grid, unsigned int* block,
 
 const char* fakeCudaLastFunctionName()
 {
-    return last_launch_function == reinterpret_cast<void*>(fake_function_value)
-               ? fake_function_name.c_str()
-               : nullptr;
+    std::lock_guard lock(fake_function_mutex);
+    const auto found = fake_function_names.find(last_launch_function);
+    return found == fake_function_names.end() ? nullptr : found->second.c_str();
 }
 
 int cuLaunchKernelEx(const void*, void*, void**, void**)

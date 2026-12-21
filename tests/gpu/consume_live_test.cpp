@@ -230,6 +230,8 @@ int main(int argc, char** argv)
                     t1.push_back(f.launch(RunMode::Native, "consume_load", 64, 256, a1).gpu_ms);
                 }
                 const double work = median(t1) - median(t0);
+                expect(work >= 0.14 && work <= 0.16,
+                       "load: independent work must leave 40-60 us of service");
                 std::printf("load: independent work %.4f ms\n", work);
                 run_case(f, {"load", slow, "consume_load", 64, 256, ns, 0, 512},
                          std::max(0.0, L - work));

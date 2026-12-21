@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shared_pool.hpp"
+#include "shared_pool_transport.hpp"
 #include <chrono>
 #include <cuda_runtime_api.h>
 #include <thread>
@@ -9,10 +9,10 @@ namespace hbfsim::shared_pool {
 
 // Each context has its own GPU-visible mailboxes. Only host threads update
 // the shared tail, so devices need neither coherent peer atomics nor
-// synchronized GPU clocks. The collector does not call CUDA or wait for I/O.
+// synchronized GPU clocks. The optional Unix transport bounds each exchange.
 class Service {
     using Mailbox = fast_settle::LinkMailbox;
-    Queue queue_;
+    Client queue_;
     Mailbox* slots_{};
     void* address_{};
     std::jthread worker_;
@@ -28,13 +28,18 @@ class Service {
                 const auto pages = request.load(std::memory_order_acquire);
                 if (!pages) continue;
                 active = steady_clock::now();
-                const std::uint64_t now = duration_cast<nanoseconds>(active.time_since_epoch()).count();
-                const auto elapsed = std::min(now, m.elapsed_ns);
-                const auto duration = queue_.reserve(now - elapsed, pages);
+                const auto duration = queue_.reserve_launch(m.elapsed_ns, pages);
                 const auto busy = fast_settle::ps_to_ns(fast_settle::sat_mul64(pages, link.transfer_ps));
-                ++launches;
-                queued_ns += duration - busy;
-                m.duration_ns = duration;
+                if (duration == 0 || duration < busy) {
+                    // Zero is never valid for a nonempty positive-bandwidth transfer.
+                    // Wake the GPU with an explicit failure, never a free transfer.
+                    std::fputs("HBFSim: shared pool reservation failed\n", stderr);
+                    m.duration_ns = 0;
+                } else {
+                    ++launches;
+                    queued_ns += duration - busy;
+                    m.duration_ns = duration;
+                }
                 request.store(0, std::memory_order_release);
             }
             // Do not pin a core through model loading or long GPU waits.

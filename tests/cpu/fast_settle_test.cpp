@@ -352,6 +352,10 @@ void consume_cap_keeps_register_limited_occupancy()
     CHECK(fs::consume_register_cap(86, 128, 1536) == 96);   // 5 blocks
     CHECK(fs::consume_register_cap(94, 128, 1536) == 96);
     CHECK(fs::consume_register_cap(120, 128, 1536) == 128); // 4 blocks
+    // A 12 KiB tile permits seven 128-thread blocks on SM 120.
+    CHECK(fs::wait_register_cap_sm120(40, 128, 12288) == 72);
+    CHECK(fs::wait_register_cap_sm120(40, 128, 0) == 0);
+    CHECK(fs::wait_register_cap_sm120(0, 128, 12288) == 0);
     CHECK(fs::consume_register_cap(40, 128, 1536) == 0);    // thread-limited
     CHECK(fs::consume_register_cap(0, 128, 1536) == 0);     // unknown
     CHECK(fs::consume_register_cap(86, 0, 1536) == 0);      // unknown block
@@ -499,6 +503,11 @@ int main()
     CHECK(fs::store_warp_exit(slot, 16, 16, 3, 2, 7, 900));
     CHECK(slot.packed == (3ULL << 32) + 16 && slot.start == 42);
     CHECK(slot.chain == 2 && slot.busy_threads == 7 && slot.latency == 900);
+    // Two independent warps can report an identical longest chain.
+    CHECK(fs::auto_serial_match(7, 8, 32, 32, 20, 20, 640));
+    CHECK(!fs::auto_serial_match(7, 8, 64, 32, 20, 20, 640));
+    CHECK(!fs::auto_serial_match(7, 8, 32, 16, 20, 20, 320));
+    CHECK(!fs::auto_serial_match(7, 8, 32, 32, 20, 20, 672));
     CHECK(fs::serial_match(7, 8, 32, 20, 20));
     CHECK(!fs::serial_match(7, 9, 32, 20, 20));
     CHECK(!fs::serial_match(7, 8, 64, 20, 20));

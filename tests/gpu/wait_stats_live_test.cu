@@ -7,15 +7,14 @@
 // reports with an analytic value:
 //   chain shape: every warp does k serially dependent reads; all 32 lanes read
 //   one page per read, so one modeled access per warp and step;
-//   split shape (T5b): half the warps do k reads, the other half read, spin a
-//   fixed number of iterations, read;
+//   split shape (T5b): half the warps do k reads, the other half read,
+//   spin for 16 ms, then read;
 //   spin-read shape (T7): the first n warps of each block read once, then
 //   every warp spins.
-// The launch's "exposed" wait (the time the launch is longer because of
-// modeled waits) is read from critical_wait_ns until the v2 wait counters
-// exist; counters that do not exist yet are reported as unavailable and do
-// not decide a case. Native runs (no helper call) and zero-injected runs of
-// the same kernel give the wall-time bracket of each case.
+// The v1 JSON field "exposed_ns" reports critical_wait_ns for compatibility:
+// the largest cumulative charge of one warp per launch. Multiple waves and
+// other warps' independent work change wall time separately. Keep native
+// and zero-injected controls distinct from this counter.
 //
 // Usage:
 //   wait_stats_live_test [PTX] [--ptx PTX] [--cases all|ID,ID,...] [--json FILE]
@@ -49,9 +48,29 @@ struct SynthParams {
     std::uint32_t stride;
     std::uint64_t spin_iters;
 };
+// T1/T4 only: one helper call per warp per step, 64 warps x 16 steps.
+struct Observation {
+    std::uint64_t arrival, transfer, begin, end;
+};
+struct Trace {
+    std::uint32_t steps[64];
+    Observation events[64][16];
+};
 }  // namespace live
 
 #ifdef HBFSIM_LIVE_DEVICE_IMAGE
+extern "C" __device__ live::Trace* wait_trace = nullptr;
+__device__ void trace_wait(std::uint64_t arrival, std::uint64_t transfer,
+                           std::uint64_t begin, std::uint64_t end)
+{
+    if (!wait_trace) return;
+    const auto warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp >= 64) return;
+    const auto step = wait_trace->steps[warp]++;
+    if (step < 16)
+        wait_trace->events[warp][step] = {arrival, transfer, begin, end};
+}
+#define HBFSIM_TEST_TRACE_FAST_WAIT trace_wait
 #include "../../src/cuda_runtime/device/hbf_device.cu"
 
 namespace {
@@ -107,7 +126,13 @@ __device__ void synth_body(const std::uint32_t* data, live::SynthParams p,
         } else {
             value = synth_read(data, first_page % p.pages, lane, value,
                                instrumented);
-            const auto x = synth_spin(p.spin_iters, value);
+            // Fixed iteration counts drift when the SM clock changes.
+            // Hold the work duration constant on the GPU clock instead.
+            auto x = value;
+            const auto start = gpu_time_ns();
+            do {
+                x = x * 1664525U + 1013904223U;
+            } while (gpu_time_ns() - start < 16'000'000);
             // Make the second read depend on the spin, so it cannot be issued
             // before the spin ends (x is never all ones in practice; if it
             // were, the read would move one word inside the same page).
@@ -165,6 +190,8 @@ extern "C" __global__ void wait_stats_live(const std::uint32_t* data,
 }
 #else
 #include <cuda.h>
+#include "../../src/cuda_runtime/device/control_snapshot.cuh"
+#include <memory>
 
 #include <algorithm>
 #include <chrono>
@@ -238,7 +265,7 @@ struct Counters {
     u64 wait_events{};
     u64 charged_wait_ns{};
     u64 realized_wait_ns{};
-    u64 exposed_wait_ns{};  // today: critical_wait_ns
+    u64 exposed_wait_ns{};  // v1 JSON alias for critical_wait_ns
     u64 fast_requests{};
     u64 fast_modeled_ns{};
     std::vector<u64> launch_exposed_ns;  // per launch, from the wait track
@@ -252,7 +279,7 @@ constexpr const char* kExposedSource = "critical_wait_ns";
 struct Fixture {
     CUmodule module{};
     CUfunction synth{}, synth_wide{}, legacy{};
-    CUdeviceptr control{}, state{}, data{}, sink{}, pool{};
+    CUdeviceptr control{}, state{}, data{}, sink{}, pool{}, trace{};
     u64 pool_bytes{};
     hbfsim::arch::ArchPoolLayout pool_layout{};
     CUevent begin{}, end{};
@@ -269,6 +296,7 @@ struct Fixture {
            "wait_synth_wide");
         ck(cuModuleGetFunction(&legacy, module, "wait_stats_live"), "wait_stats_live");
         ck(cuMemAlloc(&control, control_bytes()), "alloc control");
+        ck(cuMemAlloc(&trace, sizeof(live::Trace)), "alloc trace");
         ck(cuMemAlloc(&state, hbfsim::device::kDeviceStateBytes), "alloc state");
         ck(cuMemAlloc(&data, std::size_t{kDataPages} * live::kPageBytes), "alloc data");
         ck(cuMemsetD8(data, 0, std::size_t{kDataPages} * live::kPageBytes), "clear data");
@@ -297,6 +325,7 @@ struct Fixture {
         if (pool) cuMemFree(pool);
         if (sink) cuMemFree(sink);
         if (data) cuMemFree(data);
+        if (trace) cuMemFree(trace);
         if (state) cuMemFree(state);
         if (control) cuMemFree(control);
         if (module) cuModuleUnload(module);
@@ -355,6 +384,13 @@ struct Fixture {
         initial->magic = hbfsim::device::kDeviceTimingStateMagic;
         initial->generation = live::kGeneration;
         ck(cuMemcpyHtoD(state, zero.data(), zero.size()), "write state");
+        // Publish the same range snapshot as the GPU-exclusive runtime.
+        auto image = std::make_unique<hbfsim::device::ControlSnapshot>();
+        hbfsim::device::control_snapshot::build(*image, range, 1, control,
+                                                live::kGeneration, 2, h);
+        ck(cuMemcpyHtoD(state + sizeof(DeviceTimingState) + sizeof(DeviceWaitTrack),
+                        image.get(), offsetof(hbfsim::device::ControlSnapshot, ranges) +
+                            sizeof(SharedRangeRecord)), "write snapshot");
         const unsigned long long address = control;
         const unsigned long long generation = live::kGeneration;
         put("__hbfsim_control", address);
@@ -624,15 +660,34 @@ struct Runner {
         r.native_ms = native_wall(s);
         model.zero_injected = false;
         f.reset(model, s.p.pages);
+        const bool trace = r.id == "T1" || r.id == "T4";
+        if (trace) {
+            ck(cuMemsetD8(f.trace, 0, sizeof(live::Trace)), "clear trace");
+            f.put("wait_trace", f.trace);
+        }
         std::vector<double> ms{f.launch(s.blocks, s.threads, s.shared, s.p)};
         const auto counters = f.read_counters();
+        if (trace) {
+            f.put("wait_trace", CUdeviceptr{});
+            check_trace(r, counters, model.latency_ns, r.id == "T4" ? 4096 : 4);
+        }
         for (int i = 1; i < nominal_repeats; ++i) {
             ms.push_back(f.launch(s.blocks, s.threads, s.shared, s.p));
         }
         r.nominal_ms = median(ms);
+        if (nominal_repeats > 1) {
+            r.note("nominal_repeats", nominal_repeats);
+            r.note("nominal_min_ms", *std::min_element(ms.begin(), ms.end()));
+            r.note("nominal_max_ms", *std::max_element(ms.begin(), ms.end()));
+        }
         model.zero_injected = true;
         f.reset(model, s.p.pages);
         r.zero_ms = f.launch(s.blocks, s.threads, s.shared, s.p);
+        if (trace) {
+            const auto zero = f.read_counters();
+            r.exact("zero.wait_events", double(zero.wait_events), 1024);
+            r.exact("zero.realized_wait_ns", double(zero.realized_wait_ns), 0);
+        }
         r.exposed_ns = double(counters.exposed_wait_ns);
         record_counters(r, counters);
         return counters;
@@ -686,6 +741,47 @@ struct Runner {
         throw std::runtime_error(id + ": device cannot host 4,096 resident warps");
     }
 
+    // Reconstruct the charges from reservation timestamps independently of
+    // fast_ready and the hardware warp-slot reduction. The helper enters
+    // the wait loop after it reserves the channel, not on arrival.
+    void check_trace(CaseResult& r, const Counters& c, u64 latency, u64 transfer)
+    {
+        live::Trace trace{};
+        ck(cuMemcpyDtoH(&trace, f.trace, sizeof(trace)), "read trace");
+        u64 charged = 0, spin = 0, longest = 0;
+        std::vector<u64> transfers;
+        for (unsigned warp = 0; warp < 64; ++warp) {
+            require(trace.steps[warp] == 16, "missing or duplicate warp step");
+            u64 sum = 0, previous = 0;
+            for (const auto& e : trace.events[warp]) {
+                const auto ready = std::max(e.arrival + latency, e.transfer);
+                require(e.arrival >= previous && e.transfer >= e.arrival + transfer &&
+                        e.begin >= e.arrival && e.end >= e.begin && e.end >= ready,
+                        "invalid reservation or early completion");
+                previous = e.end;
+                transfers.push_back(e.transfer);
+                sum += ready - e.arrival;
+                spin += e.end - e.begin;
+            }
+            charged += sum;
+            longest = std::max(longest, sum);
+        }
+        r.note("traced_spin_ns", double(spin));
+        r.exact("realized_wait_ns", double(c.realized_wait_ns), double(spin));
+        r.exact("charged_wait_ns(trace)", double(c.charged_wait_ns), double(charged));
+        r.exact("critical_wait_ns(trace)", double(c.exposed_wait_ns), double(longest));
+        if (r.id == "T4") {
+            // Once the 64 readers saturate the channel, successive transfers
+            // must be contiguous even though each warp spends time reissuing.
+            std::sort(transfers.begin(), transfers.end());
+            for (std::size_t i = 1; i < transfers.size(); ++i)
+                require(transfers[i] - transfers[i - 1] == transfer, "channel gap or collision");
+            r.truth_ns = double(longest);
+            r.exact("channel_span_ns", double(transfers.back() - transfers.front() + transfer),
+                    double(transfers.size() * transfer));
+        }
+    }
+
     // Chain cases T1, T2, T2b, T3, T3b, T3c, T4, T5a and the pool variants.
     // groups = number of successive groups of resident blocks.
     CaseResult chain_case(const std::string& id, std::uint32_t blocks,
@@ -708,7 +804,7 @@ struct Runner {
         r.note("warps", warps);
         r.note("resident_blocks", double(resident));
         r.note("groups", double(groups));
-        const auto counters = run_three(r, s, model);
+        const auto counters = run_three(r, s, model, id == "T2" ? 5 : 1);
         nominal_of[id] = counters;
         const double kmax = std::max(k_even, k_odd);
         const double steps = warps / 2 * k_even + warps / 2 * k_odd;
@@ -719,25 +815,19 @@ struct Runner {
         // Latency-bound cases: every charge is the latency exactly.
         const double latency_bound_charge = steps * d;
         if (id == "T4") {
-            // Channel binds: 1,024 requests x 4,096 ns back to back.
-            const double x = double(hbfsim::device::fast_transfer_ns(
-                live::kPageBytes, model.bandwidth_bytes_per_s));
-            r.truth_ns = steps * x;
-            r.tolerance = "exposed in [0.98, 1.00] x truth";
-            r.range("exposed_wait_ns", r.exposed_ns, 0.98 * r.truth_ns, r.truth_ns,
-                    "[0.98, 1.00] x truth");
-            r.range("charged_wait_ns", double(counters.charged_wait_ns),
-                    0.97 * 260'177'920.0, 260'177'920.0, "[0.97, 1.00] x 260,177,920");
+            r.tolerance = "exact per-warp charges and serialized transfer span";
+            r.range("nominal_kernel_ms", r.nominal_ms, steps * 4096.0 / 1e6, 1e9,
+                    "at least the full channel span");
             r.counter("floor_wait_ns", counters.floor_wait_ns, latency_bound_charge,
                       latency_bound_charge, "exact");
             r.counter("queue_bound_events", counters.queue_bound_events, 1000 - 24,
                       1000 + 24, "1,000 +-24");
-            r.counter("real_span_ns", counters.real_span_ns, r.truth_ns,
-                      1.01 * r.truth_ns, "[1.00, 1.01] x truth");
+            r.counter("real_span_ns", counters.real_span_ns, steps * 4096,
+                      1.01 * steps * 4096, "[1.00, 1.01] x truth");
             r.counter("absorbed_ns", counters.absorbed_ns, 0, 1000.0 * 3000,
                       "<= 1,000 x 3,000");
         } else {
-            r.truth_ns = double(groups) * kmax * d;
+            r.truth_ns = kmax * d;
             r.exact("charged_wait_ns", double(counters.charged_wait_ns),
                     latency_bound_charge);
             r.counter("floor_wait_ns", counters.floor_wait_ns, latency_bound_charge,
@@ -768,9 +858,13 @@ struct Runner {
                 r.counter("max_wait_ns", counters.max_wait_ns, r.truth_ns, r.truth_ns,
                           "exact");
             } else {
-                const double tol = id == "T3" ? 0.01 : 0.05;
-                r.tolerance = tol == 0.01 ? "+-1%" : "+-5%";
-                r.within("exposed_wait_ns", r.exposed_ns, r.truth_ns, tol);
+                // More blocks than resident slots force successive waves.
+                // Only wall time has this lower bound. Slots must reset their
+                // cumulative charge when a new logical warp reuses them.
+                r.tolerance = "exact warp maximum and occupancy lower bound";
+                r.exact("critical_wait_ns", r.exposed_ns, r.truth_ns);
+                r.range("nominal_kernel_ms", r.nominal_ms,
+                        groups * r.truth_ns / 1e6, 1e9, "at least groups x k x latency");
                 r.counter("single_wave_launches", counters.single_wave_launches, 0, 0,
                           "exact");
                 if (id == "T3") {
@@ -787,13 +881,11 @@ struct Runner {
                           "exact");
             }
             if (id == "T1") {
-                r.range("realized_wait_ns", double(counters.realized_wait_ns),
-                        double(counters.charged_wait_ns),
-                        1.01 * double(counters.charged_wait_ns),
-                        "[charged, 1.01 x charged]");
+                r.range("nominal_kernel_ms", r.nominal_ms, kmax * d / 1e6, 1e9,
+                        "at least k x latency");
             }
             if (id == "T2") {
-                // Cost acceptance of WAITACC 8.1.
+                // WAITACC 8.1 cost bound on the median of five CUDA event timings.
                 r.range("nominal_kernel_ms", r.nominal_ms, 0, 0.5, "<= 0.5 ms");
                 r.counter("real_span_ns", counters.real_span_ns, 0, 400'000,
                           "<= 400,000");
@@ -842,13 +934,14 @@ struct Runner {
         p.pages = kDataPages;
         p.stride = 4;
         Shape s{64, 32, 0, p};
-        s.p.spin_iters = calibrate(s, 16.0);
         r.kernel = "64 one-warp blocks; blocks 0-31: 4 reads; blocks 32-63: read, "
-                   "spin " + std::to_string(s.p.spin_iters) + " iterations, read";
+                   "spin for 16 ms, read";
         const auto c = run_three(r, s, m, 3);
-        r.truth_ns = 1'000'000;
-        r.tolerance = "exposed +-0.5%; wall(nominal) - wall(native) +-3%";
-        r.within("exposed_wait_ns", r.exposed_ns, r.truth_ns, 0.005);
+        // Four reads have the largest cumulative charge. The slower
+        // read-spin-read warps determine wall time and add only two waits.
+        r.truth_ns = 2'000'000;
+        r.tolerance = "exact critical wait, wall(nominal) - wall(native) +-3%";
+        r.exact("critical_wait_ns", r.exposed_ns, r.truth_ns);
         r.exact("charged_wait_ns", double(c.charged_wait_ns), 96'000'000.0);
         r.exact("wait_events", double(c.wait_events), 192);
         r.range("native_kernel_ms", r.native_ms, 15.0, 1e9, ">= 15 ms");
@@ -1013,6 +1106,16 @@ struct Runner {
             r.note("charged_over_T2_nominal",
                    double(c.charged_wait_ns) / double(it->second.charged_wait_ns));
         }
+
+        // Two warps, two five-second charges each. A single step exceeds
+        // 32 bits. Zero injection checks the reduction without a long spin.
+        m.latency_ns = 5'000'000'000ULL;
+        f.reset(m, s.p.pages);
+        (void)f.launch(1, 64, 0, chain(2, 2));
+        const auto wide = f.read_counters();
+        r.exact("wide.charged_wait_ns", double(wide.charged_wait_ns), 4 * m.latency_ns);
+        r.exact("wide.critical_wait_ns", double(wide.exposed_wait_ns), 2 * m.latency_ns);
+        r.exact("wide.realized_wait_ns", double(wide.realized_wait_ns), 0);
         return r;
     }
 

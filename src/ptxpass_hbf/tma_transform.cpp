@@ -666,7 +666,7 @@ std::string emit_group_wait(const Instruction& wait,
 
 TmaTransformResult transform_tma(std::string_view ptx,
                                  std::string_view kernel,
-                                 AsyncObjectLimits limits)
+                                 AsyncObjectLimits limits, bool live)
 {
     TmaTransformResult result;
     const auto module = parse_module(ptx);
@@ -679,6 +679,52 @@ TmaTransformResult transform_tma(std::string_view ptx,
     if (result.plan.tma_instruction_ids.empty()) {
         result.output_ptx = std::string{ptx};
         return result;
+    }
+    // The live helper models immutable tiled reads with a CTA-local barrier.
+    // Leave other operations to the existing refusal path.
+    if (live) {
+        unsigned issues = 0, waits = 0, expectations = 0;
+        std::string barrier, expected;
+        for (std::size_t n = 0; n < function.instructions.size(); ++n) {
+            const auto& i = function.instructions[n];
+            if (!i.async) continue;
+            if (const auto* t = std::get_if<TmaInstruction>(&*i.async)) {
+                if (t->direction != TmaDirection::GlobalToShared ||
+                    t->mode != TensorMode::Tile || t->multicast ||
+                    t->completion != CompletionKind::Mbarrier ||
+                    t->cta_group != 1 || t->shared_state_space != "shared::cta")
+                    return {.rejection_reason = "unsupported_tma_transfer"};
+                barrier = t->barrier;
+                ++issues;
+            } else if (const auto* b = std::get_if<BarrierInstruction>(&*i.async)) {
+                if (b->op == BarrierOp::ArriveExpectTx) {
+                    expected = b->address;
+                    ++expectations;
+                }
+                if (b->op == BarrierOp::TryWait || b->op == BarrierOp::TestWait) {
+                    if (!i.predicate.empty()) return {.rejection_reason = "predicated_tma_poll"};
+                    // A false native or modeled result must repeat the same
+                    // poll before any instruction can consume the tile.
+                    if (n + 1 >= function.instructions.size() || i.operands.empty())
+                        return {.rejection_reason = "unchecked_tma_poll"};
+                    const auto& next = function.instructions[n + 1];
+                    if (next.predicate != "@!" + i.operands.front() ||
+                        next.branch_targets.size() != 1 ||
+                        !std::any_of(function.blocks.begin(), function.blocks.end(),
+                            [&](const auto& block) {
+                                return block.label == next.branch_targets.front() &&
+                                       !block.instructions.empty() && block.instructions.front() == n;
+                            }))
+                        return {.rejection_reason = "unchecked_tma_poll"};
+                    ++waits;
+                }
+            } else if (const auto* t = std::get_if<TensorMapInstruction>(&*i.async);
+                       t && (t->op == TensorMapOp::Replace || t->op == TensorMapOp::CopyFence)) {
+                return {.rejection_reason = "mutable_tensormap"};
+            }
+        }
+        if (issues != 1 || waits != 1 || expectations != 1 || expected != barrier)
+            return {.rejection_reason = "unproven_tma_phase"};
     }
     const auto source = lines(ptx);
     const auto widths = register_widths(ptx);
@@ -696,6 +742,7 @@ TmaTransformResult transform_tma(std::string_view ptx,
         if (!instruction.async) continue;
         if (const auto* tensor_map =
                 std::get_if<TensorMapInstruction>(&*instruction.async)) {
+            if (live) continue;  // The native fence remains, the issue checks the exact map.
             if (tensor_map->op == TensorMapOp::Replace) {
                 declarations << "    .reg .b64 %hbfsim_tmap_"
                              << instruction.instruction_id << "_token;\n"
@@ -752,8 +799,17 @@ TmaTransformResult transform_tma(std::string_view ptx,
                          << instruction.instruction_id << "_software;\n";
             initializations << "    mov.u64 "
                             << token(instruction.instruction_id) << ", 1;\n";
-            before[instruction.location.line] +=
-                emit_issue(instruction, *tma, widths);
+            auto issue_code = emit_issue(instruction, *tma, widths);
+            if (live) issue_code = std::regex_replace(issue_code, std::regex{"(call|bra)\\.uni "}, "$1 ");
+            before[instruction.location.line] += issue_code;
+            if (live) {
+                // The waiter may run on a different lane. Publish before the
+                // hardware copy so the successful native wait orders this load.
+                declarations << "    .shared .align 8 .b64 __hbfsim_tma_deadline;\n";
+                before[instruction.location.line] +=
+                    "    " + instruction.predicate + " st.release.cta.shared::cta.u64 [__hbfsim_tma_deadline], " +
+                    token(instruction.instruction_id) + ";\n";
+            }
             const auto end = instruction_end(source,
                                              instruction.location.line);
             after[end] +=
@@ -794,9 +850,16 @@ TmaTransformResult transform_tma(std::string_view ptx,
                          << instruction.instruction_id << "_software;\n"
                          << "    .reg .pred %hbfsim_tma_poll_"
                          << instruction.instruction_id << "_combined;\n";
-            after[instruction_end(source, instruction.location.line)] +=
-                emit_barrier_poll(instruction, issue->second,
-                                  barrier->address);
+            auto& code = after[instruction_end(source, instruction.location.line)];
+            if (live) {
+                code += "    @!" + instruction.operands.front() +
+                        " bra $hbfsim_tma_pending;\n    ld.acquire.cta.shared::cta.u64 " + token(issue->second) +
+                        ", [__hbfsim_tma_deadline];\n";
+            }
+            auto poll = emit_barrier_poll(instruction, issue->second, barrier->address);
+            if (live) poll.replace(poll.find("call.uni"), 8, "call");
+            code += poll;
+            if (live) code += "$hbfsim_tma_pending:\n";
             ++result.rewritten_instructions;
         } else if (const auto* group =
                        std::get_if<BulkGroupInstruction>(&*instruction.async)) {

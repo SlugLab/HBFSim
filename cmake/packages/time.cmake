@@ -27,7 +27,7 @@ if(TARGET fake_cuda_lookup AND TARGET hbfsim_launch_gate)
         target_compile_definitions(wait_stats_layout_test
             PRIVATE HBFSIM_TEST_CUDA_DISABLED=1)
     endif()
-    add_dependencies(wait_stats_layout_test hbfsimd)
+    add_dependencies(wait_stats_layout_test hbfsimd hbfsim_launch_gate)
     add_test(
         NAME wait_stats_layout
         COMMAND
@@ -40,7 +40,7 @@ if(TARGET fake_cuda_lookup AND TARGET hbfsim_launch_gate)
     )
 endif()
 
-# GPU check of the wait counters (not a ctest: needs a GPU). Run as
+# GPU check of the wait counters (wait_stats_synthetic). To run directly:
 #   flock <lock> <build>/tests/gpu/wait_stats_live_test
 if(HBFSIM_ENABLE_CUDA AND BUILD_TESTING)
     if(DEFINED HBFSIM_NVCC_HOST_COMPILER AND HBFSIM_NVCC_HOST_COMPILER)

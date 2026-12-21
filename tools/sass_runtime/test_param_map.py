@@ -34,6 +34,23 @@ NATIVE = '''.visible .entry k(
 '''
 
 
+class LaunchABI(unittest.TestCase):
+    def test_aggregate_keeps_mapped_fields_but_never_reads_padding(self):
+        ptx = '.entry k(.param .u64 out, .param .u64 in, .param .u64 param2) {}'
+        self.assertEqual(param_map.restore_layout(ptx, 'k', [(0, 32)]), ptx)
+        self.assertEqual(param_map.restore_layout(ptx, 'k', [(0, 16), (16, 4), (20, 4)]), ptx)
+        with self.assertRaises(ValueError):
+            param_map.restore_layout(ptx, 'k', [(0, 16), (20, 4)])
+
+    def test_omitted_scalar_between_two_used_slots(self):
+        ptx = '.entry k(.param .u64 out, .param .u32 param1, .param .u32 param2) {}'
+        layout = [(0, 8), (8, 4), (12, 4), (16, 4)]
+        fixed = param_map.restore_layout(ptx, 'k', layout)
+        self.assertEqual([(v['source_offset'], v['bytes']) for v in param_map.byte_map(fixed, 'k')], layout)
+        with self.assertRaises(ValueError):
+            param_map.restore_layout(ptx, 'k', [(0, 8), (8, 8)])
+
+
 class ByteMap(unittest.TestCase):
     def test_lifted_slots_take_the_bytes_of_their_constant_bank_slot(self):
         # The lifter names a parameter after the 8-byte constant-bank slot it

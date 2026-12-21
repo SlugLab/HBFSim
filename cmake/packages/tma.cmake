@@ -24,10 +24,7 @@ target_sources(hbfsim_core PRIVATE
     src/cuda_runtime/device_tensormap.cpp
 )
 
-# The driver-API interposer for cuTensorMapEncode* / cuTensorMapReplaceAddress
-# is compiled here so it keeps building against main's headers, but it is not
-# linked into the launch gate yet: the gate's driver-entry-point table and the
-# fake driver used by the CPU suite gain the TensorMap entries in a later stage.
+# CUDA driver wrappers publish descriptors to the launch gate.
 if(TARGET CUDA::cuda_driver)
     add_library(hbfsim_tensormap_interpose OBJECT
         src/cuda_runtime/tensormap_interpose.cpp)
@@ -50,11 +47,7 @@ target_link_libraries(hbfsim_tma_pass PUBLIC hbfsim_eval_ptx)
 set_target_properties(hbfsim_tma_pass PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(hbfsim_core PUBLIC hbfsim_tma_pass)
 
-# Stage B: the PTX pass side. transform_tma rewrites bulk tensor copies,
-# their mbarrier/bulk-group completion and TensorMap updates into calls to
-# __hbfsim_tma_* / __hbfsim_tensormap_* helpers. transform_ptx does not splice
-# that output yet (the helpers arrive with the device stage); it reports each
-# tensor copy as unsupported with a TMA reason instead.
+# Test the offline transformer independently of the live subset.
 foreach(hbfsim_tma_pass_test IN ITEMS async_object_analysis ptx_tma_transform)
     add_executable(${hbfsim_tma_pass_test}_test
         tests/cpu/${hbfsim_tma_pass_test}_test.cpp)
@@ -106,4 +99,53 @@ if(TARGET ptxpass_hbf_plugin)
             "$<TARGET_FILE:ptxpass_hbf_plugin>"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ptx/tma_sm120.ptx"
     )
+endif()
+
+# Keep the normal helper byte-for-byte unchanged for non-TMA programs.
+if(TARGET hbfsim_device_ptx)
+    set(tma_ptx "${CMAKE_BINARY_DIR}/generated/hbf_tma.ptx")
+    set(tma_header "${CMAKE_BINARY_DIR}/generated/hbf_tma_ptx.hpp")
+    add_custom_command(OUTPUT "${tma_ptx}" "${tma_header}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
+        COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" ${HBFSIM_DEVICE_NVCC_FLAGS}
+            --ptx --std=c++20 "--gpu-architecture=compute_${HBFSIM_CUDA_ARCHITECTURE}"
+            --relocatable-device-code=true --keep-device-functions
+            "--compiler-bindir=${HBFSIM_NVCC_HOST_COMPILER}"
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "-DHBFSIM_ENABLE_TIMING_FUTURES=$<BOOL:${HBFSIM_ENABLE_TIMING_FUTURES}>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda_runtime/device/hbf_tma.cu"
+            -o "${tma_ptx}" -MD -MF "${tma_ptx}.d"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${tma_ptx}" "-DOUTPUT=${tma_header}" -DTMA=ON
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedDevicePtx.cmake"
+        DEPENDS src/cuda_runtime/device/hbf_tma.cu cmake/EmbedDevicePtx.cmake
+        DEPFILE "${tma_ptx}.d" VERBATIM)
+    add_custom_target(hbfsim_tma_device_ptx DEPENDS "${tma_header}")
+    add_dependencies(hbfsim_core hbfsim_tma_device_ptx)
+    if(TARGET hbfsim_launch_gate)
+        target_compile_definitions(hbfsim_launch_gate PRIVATE HBFSIM_TMA_INTERPOSE=1)
+        target_sources(hbfsim_launch_gate PRIVATE $<TARGET_OBJECTS:hbfsim_tensormap_interpose>)
+    endif()
+endif()
+
+if(TARGET hbfsim_tma_device_ptx AND TARGET hbfsim_launch_gate
+        AND TARGET ptxpass_hbf_plugin AND HBFSIM_PYTHON3_EXECUTABLE)
+    set(tma_check "${HBFSIM_PYTHON3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_tma_live.py"
+        "$<TARGET_FILE:ptxpass_hbf_plugin>")
+    add_test(NAME tma_live_transform COMMAND ${tma_check})
+    if(HBFSIM_CUDA_ARCHITECTURE STREQUAL "120" AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13")
+        add_executable(tma_live_test tests/gpu/tma_live_test.cpp)
+        target_link_libraries(tma_live_test PRIVATE hbfsim_launch_gate CUDA::cuda_driver)
+        target_include_directories(tma_live_test PRIVATE src/ptxpass_hbf include)
+        target_compile_features(tma_live_test PRIVATE cxx_std_20)
+        # The build root can also contain the test double libcuda.so.1.
+        set_target_properties(tma_live_test PROPERTIES SKIP_BUILD_RPATH TRUE)
+        if(HBFSIM_GPU_LOCK)
+            list(PREPEND tma_check flock "${HBFSIM_GPU_LOCK}")
+        endif()
+        add_test(NAME tma_live COMMAND ${tma_check} "$<TARGET_FILE:tma_live_test>"
+            "$<TARGET_FILE:hbfsim_launch_gate>")
+        set_tests_properties(tma_live PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77
+            RESOURCE_LOCK gpu TIMEOUT 300)
+    endif()
 endif()

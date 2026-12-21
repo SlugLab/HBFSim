@@ -1,0 +1,65 @@
+.version 9.0
+.target sm_120
+.address_size 64
+
+.visible .entry tma_tiled_live(
+    .param .u64 tmap,
+    .param .u64 result,
+    .param .u32 x,
+    .param .u32 work,
+    .param .u32 length
+)
+{
+    .shared .align 128 .b8 tile[8192];
+    .shared .align 8 .b64 barrier;
+    .reg .b64 %rd<12>;
+    .reg .b32 %r<14>;
+    .reg .pred %p<4>;
+    ld.param.u64 %rd1, [tmap];
+    ld.param.u64 %rd2, [result];
+    ld.param.u32 %r1, [x];
+    ld.param.u32 %r2, [work];
+    ld.param.u32 %r3, [length];
+    mov.u32 %r4, tile;
+    mov.u32 %r5, barrier;
+    mov.u32 %r6, 0;
+    mov.u32 %r7, 7;
+    fence.proxy.tensormap::generic.acquire.gpu [%rd1], 128;
+    mbarrier.init.shared::cta.b64 [%r5], 1;
+    fence.proxy.async.shared::cta;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %rd3, [%r5], %r3;
+    mov.u64 %rd4, %globaltimer;
+    cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes
+        [%r4], [%rd1, {%r1, %r6}], [%r5];
+    mov.u64 %rd5, %globaltimer;
+    setp.eq.u32 %p2, %r2, 0;
+    @%p2 bra work_done;
+loop:
+    mad.lo.u32 %r7, %r7, 1664525, 1013904223;
+    sub.u32 %r2, %r2, 1;
+    setp.ne.u32 %p2, %r2, 0;
+    @%p2 bra loop;
+work_done:
+    mov.u64 %rd6, %globaltimer;
+poll:
+    mbarrier.try_wait.shared::cta.b64 %p1, [%r5], %rd3;
+    @!%p1 bra poll;
+    ld.shared.u32 %r8, [%r4];
+    mov.u64 %rd7, %globaltimer;
+    st.global.u64 [%rd2], %rd4;
+    st.global.u64 [%rd2+8], %rd5;
+    st.global.u64 [%rd2+16], %rd6;
+    st.global.u64 [%rd2+24], %rd7;
+    st.global.u32 [%rd2+32], %r7;
+    st.global.u32 [%rd2+36], %r8;
+    add.u64 %rd2, %rd2, 40;
+copy:
+    ld.shared.u32 %r8, [%r4];
+    st.global.u32 [%rd2], %r8;
+    add.u32 %r4, %r4, 4;
+    add.u64 %rd2, %rd2, 4;
+    sub.u32 %r3, %r3, 4;
+    setp.ne.u32 %p3, %r3, 0;
+    @%p3 bra copy;
+    ret;
+}

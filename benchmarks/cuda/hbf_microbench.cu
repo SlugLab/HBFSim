@@ -41,6 +41,15 @@ struct Options {
     // [data + prefetch_offset, + prefetch_bytes) before the read kernel.
     std::uint64_t prefetch_offset{0};
     std::uint64_t prefetch_bytes{0};
+    // capacity_fast only: before the timed kernel, read the first word of
+    // pages [0, fill_pages) of fill_page_bytes each with the access kernel (one
+    // thread, one page after the other), at most fill_chunk pages per launch,
+    // so that the timed accesses miss into a full frame pool. Each fill launch
+    // also measures the time of one miss (wall time minus the modeled time,
+    // divided by its pages).
+    std::uint64_t fill_pages{0};
+    std::uint64_t fill_page_bytes{4096};
+    std::uint64_t fill_chunk{8192};
 };
 
 [[noreturn]] void fail(const std::string& message)
@@ -145,12 +154,21 @@ Options parse_options(int argc, char** argv)
             result.prefetch_offset = parse_unsigned(value, "prefetch offset");
         else if (argument == "--prefetch-bytes")
             result.prefetch_bytes = parse_unsigned(value, "prefetch bytes");
+        else if (argument == "--fill-pages")
+            result.fill_pages = parse_unsigned(value, "fill pages");
+        else if (argument == "--fill-page-bytes")
+            result.fill_page_bytes = parse_unsigned(value, "fill page bytes");
+        else if (argument == "--fill-chunk")
+            result.fill_chunk = parse_unsigned(value, "fill chunk");
         else fail("unknown option " + argument);
     }
     const std::unordered_set<std::string> patterns{
         "sequential", "random", "strided", "pointer_chase", "mixed_rw"};
     const std::unordered_set<std::string> modes{
-        "baseline", "timing", "reference", "fast", "hybrid", "capacity"};
+        "baseline", "timing", "reference", "fast", "hybrid", "capacity",
+        // capacity on the FAST path (include/hbfsim/fast_capacity.hpp):
+        // run with HBFSIM_CAPACITY=1 and a settle profile; read-only
+        "capacity_fast"};
     if (!patterns.contains(result.pattern) || !modes.contains(result.mode) ||
         result.bytes < sizeof(std::uint64_t) ||
         result.bytes % sizeof(std::uint64_t) != 0 ||
@@ -158,8 +176,16 @@ Options parse_options(int argc, char** argv)
         result.report_dir.empty() || result.output.empty()) {
         fail("invalid benchmark configuration");
     }
+    if (result.fill_pages != 0 &&
+        (result.mode != "capacity_fast" || result.fill_chunk == 0 ||
+         result.fill_page_bytes < sizeof(std::uint64_t) ||
+         result.fill_page_bytes % sizeof(std::uint64_t) != 0 ||
+         result.fill_pages > result.bytes / result.fill_page_bytes)) {
+        fail("a fill needs capacity_fast and pages inside the range");
+    }
     if (result.prefetch_bytes != 0 &&
         (result.mode == "baseline" || result.mode == "capacity" ||
+         result.mode == "capacity_fast" ||
          result.prefetch_offset > result.bytes ||
          result.prefetch_bytes > result.bytes - result.prefetch_offset)) {
         fail("a prefetch needs a timing mode and a span inside the buffer");
@@ -248,7 +274,9 @@ std::string prepare_backing(
 
 void write_report(const Options& options, std::uint64_t checksum,
                   std::uint64_t baseline, std::uint64_t elapsed_ns,
-                  std::uint64_t span, const hbfsim_stats& stats)
+                  std::uint64_t span, const hbfsim_stats& stats,
+                  const std::vector<std::uint64_t>& fill_ns,
+                  const std::vector<std::uint64_t>& fill_modeled_ns)
 {
     std::ofstream output(options.output);
     if (!output) fail("cannot open benchmark output");
@@ -261,7 +289,21 @@ void write_report(const Options& options, std::uint64_t checksum,
            << "  \"seed\": " << options.seed << ",\n"
            << "  \"prefetch\": {\"offset\": " << options.prefetch_offset
            << ", \"bytes\": " << options.prefetch_bytes << "},\n"
-           << "  \"access_span_bytes\": " << span << ",\n"
+           << "  \"access_span_bytes\": " << span << ",\n";
+    if (options.fill_pages != 0) {
+        output << "  \"fill\": {\"pages\": " << options.fill_pages
+               << ", \"page_bytes\": " << options.fill_page_bytes
+               << ", \"chunk\": " << options.fill_chunk << ", \"launch_ns\": [";
+        for (std::size_t i = 0; i < fill_ns.size(); ++i) {
+            output << (i == 0 ? "" : ", ") << fill_ns[i];
+        }
+        output << "], \"modeled_ns\": [";
+        for (std::size_t i = 0; i < fill_modeled_ns.size(); ++i) {
+            output << (i == 0 ? "" : ", ") << fill_modeled_ns[i];
+        }
+        output << "]},\n";
+    }
+    output
            << "  \"checksum\": " << checksum << ",\n"
            << "  \"baseline_checksum\": " << baseline << ",\n"
            << "  \"wall_ns\": " << elapsed_ns << ",\n"
@@ -297,7 +339,8 @@ int main(int argc, char** argv)
         hbfsim_options context_options{
             .profile_path = options.profile.c_str(),
             .report_dir = options.report_dir.c_str(),
-            .mode = options.mode == "fast" ? HBFSIM_MODEL_FAST
+            .mode = options.mode == "fast" || options.mode == "capacity_fast"
+                        ? HBFSIM_MODEL_FAST
                   : options.mode == "hybrid" ? HBFSIM_MODEL_HYBRID
                                                : HBFSIM_MODEL_REFERENCE,
             .ring_capacity = 256,
@@ -308,7 +351,8 @@ int main(int argc, char** argv)
             fail("hbfsim_context_create failed");
         }
 
-        if (options.mode == "capacity") {
+        const bool capacity = options.mode == "capacity" || options.mode == "capacity_fast";
+        if (capacity) {
             backing = prepare_backing(options, values);
             const hbfsim_range_options range{
                 .mode = HBFSIM_RANGE_MODE_CAPACITY,
@@ -381,6 +425,52 @@ int main(int argc, char** argv)
             }
             cuda_check(cudaDeviceSynchronize(), "synchronize prefetch");
         }
+        // Optional fill of the frame pool (capacity_fast): the access kernel
+        // reads the first word of each page, at most fill_chunk distinct
+        // pages per launch (a launch may not need more pages than there are
+        // frames). Its checksum is not checked.
+        std::vector<std::uint64_t> fill_ns, fill_modeled_ns;
+        if (options.fill_pages != 0) {
+            const auto chunk = std::min(options.fill_chunk, options.fill_pages);
+            std::uint64_t* device_fill = nullptr;
+            cuda_check(cudaMalloc(&device_fill, chunk * sizeof(std::uint64_t)),
+                       "cudaMalloc fill offsets");
+            std::vector<std::uint64_t> fill_offsets(chunk);
+            for (std::uint64_t first = 0; first < options.fill_pages; first += chunk) {
+                auto pages = std::min(chunk, options.fill_pages - first);
+                for (std::uint64_t i = 0; i < pages; ++i) {
+                    fill_offsets[i] = (first + i) * options.fill_page_bytes;
+                }
+                cuda_check(cudaMemcpy(device_fill, fill_offsets.data(),
+                                      pages * sizeof(std::uint64_t), cudaMemcpyHostToDevice),
+                           "copy fill offsets");
+                hbfsim_stats fill_before{}, fill_after{};
+                if (hbfsim_get_stats(context, &fill_before) != HBFSIM_OK) {
+                    fail("hbfsim_get_stats failed");
+                }
+                auto fill_seed = options.seed;
+                bool fill_write = false;
+                void* fill_arguments[]{&data, &device_fill, &pages, &fill_seed,
+                                       &fill_write, &device_output};
+                const auto fill_begin = std::chrono::steady_clock::now();
+                driver_check(cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, nullptr,
+                                            fill_arguments, nullptr),
+                             "cuLaunchKernel hbf_access_kernel (fill)");
+                cuda_check(cudaDeviceSynchronize(), "synchronize fill");
+                fill_ns.push_back(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - fill_begin).count()));
+                if (hbfsim_get_stats(context, &fill_after) != HBFSIM_OK) {
+                    fail("hbfsim_get_stats failed");
+                }
+                fill_modeled_ns.push_back(fill_after.fast_modeled_ns - fill_before.fast_modeled_ns);
+                std::fprintf(stderr, "hbf_microbench: fill launch %zu: %llu pages, %llu ns, modeled %llu ns\n",
+                             fill_ns.size(), static_cast<unsigned long long>(pages),
+                             static_cast<unsigned long long>(fill_ns.back()),
+                             static_cast<unsigned long long>(fill_modeled_ns.back()));
+            }
+            cuda_check(cudaFree(device_fill), "cudaFree fill offsets");
+        }
         auto iterations = options.iterations;
         auto seed = options.seed;
         bool mixed_write = options.pattern == "mixed_rw";
@@ -399,7 +489,7 @@ int main(int argc, char** argv)
         if (context != nullptr && hbfsim_get_stats(context, &stats) != HBFSIM_OK) {
             fail("hbfsim_get_stats failed");
         }
-        if (options.mode == "capacity" && hbfsim_flush(context) != HBFSIM_OK) {
+        if (capacity && hbfsim_flush(context) != HBFSIM_OK) {
             fail("hbfsim_flush failed");
         }
         if (checksum != expected) fail("GPU checksum differs from CPU reference");
@@ -407,7 +497,7 @@ int main(int argc, char** argv)
                           *std::min_element(offsets.begin(), offsets.end()) + 8;
         write_report(options, checksum, expected,
                      std::chrono::duration_cast<std::chrono::nanoseconds>(
-                     end - begin).count(), span, stats);
+                     end - begin).count(), span, stats, fill_ns, fill_modeled_ns);
 
         driver_check(cuModuleUnload(module), "cuModuleUnload");
         module = nullptr;
@@ -416,7 +506,7 @@ int main(int argc, char** argv)
         device_output = nullptr;
         cuda_check(cudaFree(device_offsets), "cudaFree offsets");
         device_offsets = nullptr;
-        if (options.mode == "capacity") {
+        if (capacity) {
             if (hbfsim_unregister(context, data) != HBFSIM_OK) {
                 fail("hbfsim_unregister failed");
             }

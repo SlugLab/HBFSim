@@ -16,3 +16,8 @@ file(WRITE "${OUTPUT}"
     "inline constexpr std::string_view kEmbeddedDevicePtx{\n"
     "    kEmbeddedDevicePtxText, sizeof(kEmbeddedDevicePtxText) - 1};\n"
     "}  // namespace hbfsim::ptx\n")
+if(TMA)
+    file(READ "${OUTPUT}" contents)
+    string(REPLACE "kEmbeddedDevicePtx" "kEmbeddedTmaDevicePtx" contents "${contents}")
+    file(WRITE "${OUTPUT}" "${contents}")
+endif()

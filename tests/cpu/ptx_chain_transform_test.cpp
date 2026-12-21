@@ -113,7 +113,9 @@ hbfsim::ptx::TransformResult transformed(const std::string& ptx, const std::stri
     request.full_ptx = ptx;
     request.fast_settle = true;
     request.fast_consume = mode != "settle";
-    request.fast_consume_slack = mode == "slack";
+    request.fast_consume_slack = mode == "slack" || mode == "auto";
+    request.fast_auto_serial = mode == "auto";
+    request.request_bytes = mode == "auto";
     return hbfsim::ptx::transform_ptx(request);
 }
 
@@ -175,6 +177,62 @@ int main()
     CHECK(entry_body(transformed(kChain, "wait").output_ptx, "chain_kernel").find("call __hbfsim_settle_exit,") != std::string::npos);
     unsetenv("HBFSIM_FAST_SERIAL_KERNEL");
     assemble(serial.output_ptx, "serial");
+    const std::string loop = R"(.version 9.0
+.target sm_120
+.address_size 64
+.visible .entry arbitrary_name(.param .u64 base)
+{
+    .reg .b64 %rd<5>;
+    .reg .b32 %r<5>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [base];
+    mov.u32 %r2, 0;
+    mov.u32 %r4, 8;
+head:
+    mul.wide.u32 %rd2, %r2, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    ld.global.u32 %r1, [%rd3];
+    mul.wide.u32 %rd2, %r1, 4;
+    add.s64 %rd4, %rd1, %rd2;
+    ld.global.u32 %r2, [%rd4];
+    add.s32 %r4, %r4, -1;
+    setp.ne.s32 %p1, %r4, 0;
+    @%p1 bra head;
+    st.global.u32 [%rd1], %r2;
+    ret;
+}
+)";
+    const auto automatic = transformed(loop, "auto").output_ptx;
+    CHECK(entry_body(automatic, "arbitrary_name").find("call __hbfsim_auto_exit,") != std::string::npos);
+    CHECK(automatic.find("__hbfsim_auto_serial_arbitrary_name") != std::string::npos);
+    const auto loop_body = entry_body(automatic, "arbitrary_name");
+    CHECK(loop_body.find("ld.global.u32 %r1, [%rd3];") < loop_body.find("match.all.sync.b64"));
+    CHECK(loop_body.find("%hbfsim_auto_steps, %hbfsim_sl_hits") != std::string::npos);
+    assemble(automatic, "auto");
+    auto multiline = loop;
+    multiline.replace(multiline.find(".visible .entry"), 15, ".visible\n.entry");
+    const auto spaced = transformed(multiline, "auto").output_ptx;
+    CHECK(spaced.find(".visible\n.entry arbitrary_name(") != std::string::npos);
+    assemble(spaced, "split_visibility");
+    const auto no_auto = [](const std::string& ptx, const char* mode) {
+        return entry_body(transformed(ptx, mode).output_ptx, "arbitrary_name")
+                   .find("call __hbfsim_auto_exit,") == std::string::npos;
+    };
+    CHECK(no_auto(loop, "slack"));
+    CHECK(no_auto(loop, "wait"));
+    auto overwritten = loop;
+    overwritten.insert(overwritten.find("    mul.wide.u32 %rd2, %r1"), "    mov.u32 %r1, 8;\n");
+    CHECK(no_auto(overwritten, "auto"));
+    auto mixed = loop;
+    mixed.insert(mixed.find("head:"), "    ld.global.u32 %r1, [%rd1];\n");
+    const auto mixed_body = entry_body(transformed(mixed, "auto").output_ptx, "arbitrary_name");
+    CHECK(mixed_body.find("mov.pred %hbfsim_auto_valid, 0;") != std::string::npos);
+    for (const auto& source : {"%r1, 4;", "%r2, 4;"}) {
+        auto independent = loop;
+        independent.replace(independent.find(source), 7, "%r4, 4;");
+        CHECK(no_auto(independent, "auto"));
+    }
+
     const std::vector<std::string> loads = {"ld.global.u32 \t%r1, [%rd3];", "ld.global.u32 \t%r3, [%rd5+4096];",
                                             "ld.global.u64 \t%rd6, [%rd5+8192];", "ld.global.f32 \t%f1, [%rd5+12288];",
                                             "ld.global.u16 \t%rs1, [%rd5+16384];"};

@@ -2,9 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hbfsim::runtime {
@@ -35,6 +37,11 @@ class HbmCache {
         bool dirty_only);
     bool cancel_eviction(const CacheEviction& eviction);
     bool complete_eviction(const CacheEviction& eviction);
+    // Optional veto of a victim (FAST capacity, src/cuda_runtime/capacity_fast.cpp):
+    // called with the page and its frame before the frame is chosen; false
+    // keeps the page resident and the clock moves on. Unset: every
+    // unreferenced frame may be chosen. Called with the cache lock held.
+    void set_evictable(std::function<bool(std::uint64_t, std::uint64_t)> evictable);
 
   private:
     struct Frame {
@@ -57,6 +64,56 @@ class HbmCache {
     std::unordered_map<std::uint64_t, std::size_t> address_to_frame_;
     std::size_t clock_hand_{0};
     std::size_t dirty_pages_{0};
+    // Every frame below this index is in use (free_frame starts there), and
+    // the number of free frames (neither holding a page nor evicting).
+    mutable std::size_t free_hint_{0};
+    std::size_t free_frames_{0};
+    std::function<bool(std::uint64_t, std::uint64_t)> evictable_;
+};
+
+// A veto registered for the lifetime of this object: the destructor (or
+// reset()) clears it, so the veto never calls into an owner that died first.
+// The FAST capacity engine's veto lives in one of these, destroyed (and reset
+// in release_context) before the engine (src/cuda_runtime/context.cpp).
+// After the clear returns no veto call is running (set_evictable takes the
+// cache lock, under which the veto is called).
+class ScopedEvictionVeto {
+  public:
+    ScopedEvictionVeto() = default;
+    ScopedEvictionVeto(HbmCache& cache,
+                       std::function<bool(std::uint64_t, std::uint64_t)> veto)
+        : cache_(&cache)
+    {
+        cache.set_evictable(std::move(veto));
+    }
+    ScopedEvictionVeto(const ScopedEvictionVeto&) = delete;
+    ScopedEvictionVeto& operator=(const ScopedEvictionVeto&) = delete;
+    ScopedEvictionVeto(ScopedEvictionVeto&& other) noexcept
+        : cache_(std::exchange(other.cache_, nullptr))
+    {
+    }
+    ScopedEvictionVeto& operator=(ScopedEvictionVeto&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            cache_ = std::exchange(other.cache_, nullptr);
+        }
+        return *this;
+    }
+    ~ScopedEvictionVeto() { reset(); }
+    void reset() noexcept
+    {
+        if (cache_ == nullptr) return;
+        try {
+            cache_->set_evictable({});
+        } catch (...) {
+        }
+        cache_ = nullptr;
+    }
+    [[nodiscard]] bool active() const noexcept { return cache_ != nullptr; }
+
+  private:
+    HbmCache* cache_{nullptr};
 };
 
 }  // namespace hbfsim::runtime

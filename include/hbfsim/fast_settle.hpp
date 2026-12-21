@@ -156,7 +156,12 @@ struct alignas(64) Totals {
     std::uint64_t serial_start_ns;
     std::uint64_t serial_grid;
     std::uint64_t serial_launches;
-    std::uint64_t reserved[2];
+    // FAST capacity (include/hbfsim/fast_capacity.hpp): device address of
+    // the capacity area, 0 when the context maps no capacity range here.
+    // Host-written; read by the prologue of modules built with the capacity
+    // sequence.
+    std::uint64_t capacity_area;
+    std::uint64_t reserved1;
 };
 static_assert(sizeof(Totals) == 128);
 
@@ -615,13 +620,24 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t settle_delay_overlap_ns(
     return arch::max_u64(latency, transfer > elapsed_ns ? transfer - elapsed_ns : 0);
 }
 
-// Only the explicitly selected serial entry can consume the marker.
+// A serial exit can only consume a marker immediately preceding its grid.
 HBFSIM_SETTLE_HD constexpr bool serial_match(std::uint64_t preceding,
     std::uint64_t grid, std::uint64_t threads, std::uint64_t pages,
     std::uint64_t chain) noexcept
 {
     return preceding && grid > preceding && grid - preceding == 1 &&
            threads <= 32 && pages && pages == chain;
+}
+
+// Automatic recognition additionally requires one converged warp, a fresh
+// page on every step, and one read per participating lane and step.
+HBFSIM_SETTLE_HD constexpr bool auto_serial_match(std::uint64_t preceding,
+    std::uint64_t grid, std::uint64_t threads, std::uint64_t arrivals,
+    std::uint64_t pages, std::uint64_t chain, std::uint64_t accesses) noexcept
+{
+    return threads && arrivals == threads &&
+           serial_match(preceding, grid, threads, pages, chain) &&
+           accesses == pages * threads;
 }
 
 // A serial memory stream has one service interval. Dispatch, page tracking
@@ -683,6 +699,21 @@ HBFSIM_SETTLE_HD constexpr std::uint32_t consume_register_cap(
     return cap;
 }
 
+// A wait instruction pins its block until the data arrives. A native kernel
+// limited by shared memory can become register limited after instrumentation,
+// adding a whole wave of waits. Preserve its resident block count on SM 120.
+inline constexpr std::uint32_t wait_register_cap_sm120(
+    std::uint32_t native_regs, std::uint32_t threads, std::uint32_t shared) noexcept
+{
+    constexpr DeviceLimits sm{1, 1536, 24, 102400, 1024, 65536};
+    if (!native_regs || !threads || threads > 1024 || !shared ||
+        shared > sm.max_smem_per_sm - sm.reserved_smem_per_block) return 0;
+    const auto blocks = resident_blocks(threads, shared, native_regs, sm);
+    const auto warps = (threads + 31) / 32;
+    const auto cap = sm.max_regs_per_sm / (blocks * warps * 32) / 8 * 8;
+    return cap >= native_regs && cap <= 255 ? static_cast<std::uint32_t>(cap) : 0;
+}
+
 // Computed-stall (slack) delay of one launch: the longest per-thread stall
 // times the waves (stall_chain_ns, already scaled), or the pool transfer of
 // the launch's pages that the kernel's own run time (elapsed_ns) did not
@@ -700,7 +731,7 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t slack_delay_ns(
 struct RangeSpan {
     std::uint64_t base;
     std::uint64_t length;
-    std::uint32_t mode;           // 1 = FAST timing range
+    std::uint32_t mode;           // 1 = FAST timing range, 2 = capacity range
     std::uint64_t page_bytes;
     std::uint64_t pool_selector;  // SharedRangeRecord::reserved1
 };
@@ -720,9 +751,14 @@ struct Plan {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> registered;
 };
 
+// accept_capacity: the context serves capacity ranges on the FAST path
+// (include/hbfsim/fast_capacity.hpp); their pages are planned like timing
+// pages (claims use the logical address). Without it a capacity range is
+// refused, as is a capacity range on a pool behind the HBM cache or an
+// interleaved pool (their claims key on the timing range's logical page).
 inline Plan plan_page_states(const RangeSpan* ranges, std::size_t count,
                              const arch::ArchPoolTable& table,
-                             std::uint64_t max_pages)
+                             std::uint64_t max_pages, bool accept_capacity = false)
 {
     Plan plan{};
     const auto refuse = [&](const char* reason) {
@@ -741,12 +777,22 @@ inline Plan plan_page_states(const RangeSpan* ranges, std::size_t count,
     std::uint64_t high = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& r = ranges[i];
-        if (r.mode != 1) {
+        if (r.mode != 1 && !(r.mode == 2 && accept_capacity)) {
             return refuse("range_mode_not_fast");
         }
         const auto pool = arch::select_pool(table, r.pool_selector);
         if (!pool.valid) {
             return refuse("range_pool_invalid");
+        }
+        if (r.mode == 2) {
+            const auto flags = table.pools[pool.index].flags;
+            if ((table.flags & arch::kTableCacheEnabled) != 0 &&
+                (flags & arch::kPoolHbmCached) != 0) {
+                return refuse("capacity_on_cached_pool");
+            }
+            if ((flags & arch::kPoolInterleaved) != 0) {
+                return refuse("capacity_on_interleaved_pool");
+            }
         }
         if (have_pool && pool.index != plan.pool) {
             return refuse("ranges_on_several_pools");

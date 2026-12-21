@@ -144,6 +144,16 @@ bool TensorMapRegistry::fence(
     return true;
 }
 
+std::vector<TensorMapRecord> TensorMapRegistry::records_after(
+    std::uintptr_t context, int device, std::size_t published) const
+{
+    std::shared_lock lock(mutex_);
+    const auto it = domains_.find({context, device});
+    if (it == domains_.end() || published >= it->second.records.size()) return {};
+    const auto& records = it->second.records;
+    return {records.begin() + published, records.end()};
+}
+
 void TensorMapRegistry::erase_context(std::uintptr_t context)
 {
     std::unique_lock lock(mutex_);

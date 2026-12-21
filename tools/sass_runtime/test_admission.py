@@ -69,6 +69,49 @@ class Decision(unittest.TestCase):
         self.assertFalse(admission.decide(0, [], 'failed')[0])
 
 
+class NumericalAdmission(unittest.TestCase):
+    def test_diagnostic_failure_is_not_lost_when_lifter_returns_zero(self):
+        self.assertFalse(admission.decide(0, ['UPSTREAM_UNSUPPORTED'], 'passed')[0])
+        self.assertFalse(admission.decide(1, [], 'passed')[0])
+
+    def test_only_declared_outputs_can_tolerate_one_bf16_ulp(self):
+        raw = b'\x80\x3f'
+        close = b'\x81\x3f'
+        self.assertTrue(admission.bf16_close(raw, close, 1))
+        self.assertFalse(admission.bf16_close(raw, b'\x82\x3f', 1))
+        self.assertFalse(admission.bf16_close(b'\x7f\x7f', b'\x80\x7f', 1))
+        self.assertFalse(admission.bf16_close(raw, close, 0))
+
+    def test_tolerance_excludes_guards_and_other_buffers(self):
+        guard = bytes([admission.GUARD_FILL]) * admission.GUARD_BYTES
+        initial = {'out': bytes(2), 'input': b'\x80\x3f'}
+        expected = dict.fromkeys(initial, guard + initial['input'] + guard)
+        changed = guard + b'\x81\x3f' + guard
+        policy = {'bf16_output_ulps': {'out': 1}}
+        errors, names = admission.compare_buffers(policy, initial, expected, dict.fromkeys(initial, changed))
+        self.assertEqual(([e['buffer'] for e in errors], names), (['input'], ['out']))
+        with self.assertRaisesRegex(ValueError, 'guard'):
+            admission.compare_buffers(policy, initial, expected, dict(expected, out=changed[:-1] + b'X'))
+
+    def test_one_ulp_does_not_cover_a_skipped_write(self):
+        guard = bytes([admission.GUARD_FILL]) * admission.GUARD_BYTES
+        initial = {'x': struct.pack('<HH', 0, 0x3f80)}
+        data = lambda y: {'x': guard + struct.pack('<HH', 2, y) + guard}
+        with self.assertRaisesRegex(ValueError, 'write'):
+            admission.compare_buffers({'bf16_output_ulps': {'x': 1}}, initial,
+                                      data(0x3f81), data(0x3f80))
+
+    def test_partial_rewrite_is_not_an_admission_candidate(self):
+        import recorded_recovery
+        entry = {'kernel': 'rms', 'recovered_ptx_sha256': 'abcd'}
+        manifest = {'module_id': 'ptx:sha256:abcd', 'kernel': 'rms', 'instrumented': True,
+                    'rewritten_instructions': 3, 'unsupported_instructions': 0,
+                    'unsupported_parameters': []}
+        self.assertTrue(recorded_recovery.complete_rewrite(entry, manifest))
+        self.assertFalse(recorded_recovery.complete_rewrite(entry, dict(manifest, unsupported_instructions=1)))
+        self.assertFalse(recorded_recovery.complete_rewrite(entry, dict(manifest, module_id='ptx:sha256:bad')))
+
+
 class Arguments(unittest.TestCase):
     def test_split_aggregate_receives_the_same_bytes(self):
         packed = bytes(range(16))

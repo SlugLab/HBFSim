@@ -20,7 +20,7 @@ def _dump(cuobjdump, option, cubin):
             raise ValueError(f"cuobjdump {option} failed for {cubin}: {last}")
 
 
-def cubin_entries(cuobjdump: str, cubin: Path) -> set[str]:
+def cubin_entries(cuobjdump: str, cubin: Path, *, allow_empty=False) -> set[str]:
     names = set()
     for line in _dump(cuobjdump, "--dump-elf-symbols", cubin):
         fields = line.split()
@@ -29,7 +29,7 @@ def cubin_entries(cuobjdump: str, cubin: Path) -> set[str]:
             if name in names:
                 raise ValueError(f"duplicate cubin entry {name} in {cubin}")
             names.add(name)
-    if not names:
+    if not names and not allow_empty:
         raise ValueError(f"no CUDA launch entry symbols found in {cubin}")
     return names
 

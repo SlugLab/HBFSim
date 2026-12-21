@@ -1,4 +1,4 @@
-// Only module wiring for four byte-identical upstream source files.
+// Module wiring for the Concordia-derived front end and HBFSim lowerings.
 pub mod instruction;
 pub mod disassembler;
 pub mod cubin_parser;

@@ -87,40 +87,12 @@ if(HBFSIM_ENABLE_CUDA AND BUILD_TESTING)
     else()
         set(HBFSIM_WAIT_SYNTH_PREFIX)
     endif()
-    # The cases are split in two tests.  wait_stats_synthetic runs the cases
-    # that pass.  wait_stats_synthetic_open runs the cases that are still red
-    # and is marked WILL_FAIL, so the default ctest run stays green while the
-    # open cases keep being executed:
-    #   T1, T3, T3b, T3c, T4, T5b  helper-path counter definitions (realized
-    #                              and exposed wait counters do not yet match
-    #                              the truth the cases define); open item in
-    #                              TODO.md, "Known limits" in the README.
-    #   T2                         nominal kernel time sits at the 0.5 ms
-    #                              wall-time bound (0.498-0.511 ms across runs
-    #                              on an RTX PRO 6000 Blackwell) and fails
-    #                              intermittently; the other open cases keep
-    #                              the exit status non-zero either way.
-    # When a change makes an open case pass, move it to the first list; when
-    # all open cases pass, wait_stats_synthetic_open fails and is removed.
-    set(HBFSIM_WAIT_SYNTH_GREEN_CASES
-        "legacy,T1r,T2b,T2-a3,T2b-a3,T5a,T6,T7n1,T7n8,T7n32,T8,T9")
-    set(HBFSIM_WAIT_SYNTH_OPEN_CASES "T1,T2,T3,T3b,T3c,T4,T5b")
     add_test(NAME wait_stats_synthetic
              COMMAND ${HBFSIM_WAIT_SYNTH_PREFIX} $<TARGET_FILE:wait_stats_live_test>
-                     --cases "${HBFSIM_WAIT_SYNTH_GREEN_CASES}"
+                     --cases all
                      --json "${CMAKE_BINARY_DIR}/tests/gpu/wait_stats_synthetic.json")
     set_tests_properties(wait_stats_synthetic PROPERTIES
         LABELS "tier-fast;gpu"
-        SKIP_RETURN_CODE 77
-        RESOURCE_LOCK gpu
-        TIMEOUT 300)
-    add_test(NAME wait_stats_synthetic_open
-             COMMAND ${HBFSIM_WAIT_SYNTH_PREFIX} $<TARGET_FILE:wait_stats_live_test>
-                     --cases "${HBFSIM_WAIT_SYNTH_OPEN_CASES}"
-                     --json "${CMAKE_BINARY_DIR}/tests/gpu/wait_stats_synthetic_open.json")
-    set_tests_properties(wait_stats_synthetic_open PROPERTIES
-        LABELS "tier-fast;gpu;open"
-        WILL_FAIL TRUE
         SKIP_RETURN_CODE 77
         RESOURCE_LOCK gpu
         TIMEOUT 300)

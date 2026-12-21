@@ -104,12 +104,15 @@ extern "C" __global__ void consume_load(const uint4* __restrict__ data, unsigned
     const unsigned* p = reinterpret_cast<const unsigned*>(data + std::uint64_t{warp} * 256 + lane * 8);
     unsigned v;
     asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    // Straight-line independent work (no branch, label or call between the
-    // load and its use): four sleeps of ns/4.
-    __nanosleep(ns / 4);
-    __nanosleep(ns / 4);
-    __nanosleep(ns / 4);
-    __nanosleep(ns / 4);
+    // A PTX nanosleep can last anywhere from zero to twice its operand.
+    // Recheck the independent work budget and request at most half the
+    // remainder. Keep this straight-line so the pass waits only at v's use.
+    const auto start = now();
+#pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto elapsed = static_cast<unsigned>(now() - start);
+        __nanosleep((ns - min(ns, elapsed)) / 2);
+    }
     out[thread] = v * 2654435761u;
 }
 

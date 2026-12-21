@@ -1,12 +1,13 @@
 // Host half of tests/gpu/sass_cubin_only_live_test.py.
 //
-// Loads a cubin (no PTX) with cuModuleLoadData, registers the input buffer as
-// an HBF timing range and launches hbfsim_cubin_copy(out, in, n) once with
+// Loads a cubin (no PTX) with the Module or Library API, registers the input buffer as
+// an HBF timing range and launches hbfsim_cubin_copy(out, in, n) with
 // cuLaunchKernel. Writes a JSON report: the SHA-256 of the output bytes, the
 // HBF statistics and wait counters, and the launch result.
 //   sass_cubin_only_live_test --cubin K --output R.json [--profile P --report-dir D | --baseline]
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <openssl/sha.h>
 
 #include <hbfsim/api.h>
@@ -50,7 +51,7 @@ void cuda_check(cudaError_t status, const char* what)
 int main(int argc, char** argv)
 {
     std::string cubin_path, output_path, profile, report_dir;
-    bool baseline = false;
+    bool baseline = false, library = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto value = [&]() -> std::string {
@@ -61,6 +62,7 @@ int main(int argc, char** argv)
         else if (arg == "--output") output_path = value();
         else if (arg == "--profile") profile = value();
         else if (arg == "--report-dir") report_dir = value();
+        else if (arg == "--library") library = true;
         else if (arg == "--baseline") baseline = true;
         else { std::fprintf(stderr, "unknown argument %s\n", arg.c_str()); return 64; }
     }
@@ -104,16 +106,66 @@ int main(int argc, char** argv)
         }
         hbfsim_wait_stats wait_before{};
         if (context != nullptr) (void)hbfsim_get_wait_stats(context, &wait_before);
-        CUmodule module = nullptr;
-        CUfunction function = nullptr;
-        if (cuModuleLoadData(&module, image.data()) != CUDA_SUCCESS)
-            throw std::runtime_error("cuModuleLoadData failed");
-        if (cuModuleGetFunction(&function, module, "hbfsim_cubin_copy") != CUDA_SUCCESS)
-            throw std::runtime_error("cuModuleGetFunction failed");
+        const char* name = "hbfsim_cubin_copy";
         unsigned n = kElements;
         void* arguments[]{&out, &in, &n};
-        const CUresult launch = cuLaunchKernel(function, kBlocks, 1, 1, kThreads, 1, 1, 0,
-                                               nullptr, arguments, nullptr);
+        auto launch_copy = [&](CUfunction function) {
+            return cuLaunchKernel(function, kBlocks, 1, 1, kThreads, 1, 1, 0,
+                                  nullptr, arguments, nullptr);
+        };
+        CUresult launch = CUDA_SUCCESS;
+        std::uint64_t first_requests = 0;
+        CUmodule module = nullptr;
+        CUfunction function = nullptr;
+        if (library) {
+            // A CUkernel can be launched directly or resolved in the current context.
+            // Reload between calls so a stale binding cannot satisfy both launches.
+            for (int pass = 0; pass < 2 && launch == CUDA_SUCCESS; ++pass) {
+                CUlibrary lib = nullptr;
+                CUkernel kernel = nullptr;
+                if (cuLibraryLoadData(&lib, image.data(), nullptr, nullptr, 0,
+                                      nullptr, nullptr, 0) != CUDA_SUCCESS ||
+                    cuLibraryGetKernel(&kernel, lib, name) != CUDA_SUCCESS)
+                    throw std::runtime_error("library load or kernel lookup failed");
+                if (pass == 0) {
+                    // Libraries can use the driver handle instead of the process-global symbol.
+                    void* driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+                    auto direct = driver ? reinterpret_cast<decltype(&cuLaunchKernel)>(
+                        dlsym(driver, "cuLaunchKernel")) : nullptr;
+                    if (!direct) throw std::runtime_error("cuLaunchKernel unavailable");
+                    launch = direct(reinterpret_cast<CUfunction>(kernel), kBlocks, 1, 1,
+                                    kThreads, 1, 1, 0, nullptr, arguments, nullptr);
+                    dlclose(driver);
+                } else {
+                    if (cuKernelGetFunction(&function, kernel) != CUDA_SUCCESS)
+                        throw std::runtime_error("cuKernelGetFunction failed");
+                    CUlaunchConfig cfg{};
+                    cfg.gridDimX = kBlocks;
+                    cfg.blockDimX = kThreads;
+                    cfg.gridDimY = cfg.gridDimZ = cfg.blockDimY = cfg.blockDimZ = 1;
+                    launch = cuLaunchKernelEx(&cfg, function, arguments, nullptr);
+                }
+                cuda_check(cudaDeviceSynchronize(), "library kernel");
+                if (cuLibraryUnload(lib) != CUDA_SUCCESS)
+                    throw std::runtime_error("cuLibraryUnload failed");
+                if (pass == 0 && launch == CUDA_SUCCESS) {
+                    hbfsim_stats partial{};
+                    if (context) (void)hbfsim_get_stats(context, &partial);
+                    first_requests = partial.fast_requests;
+                    std::vector<std::uint32_t> first(kElements);
+                    cuda_check(cudaMemcpy(first.data(), out, kElements * 4, cudaMemcpyDeviceToHost), "first copy");
+                    for (unsigned i = 0; i < kElements; ++i)
+                        if (first[i] != host_in[i] + 0x9e3779b9u)
+                            throw std::runtime_error("direct CUkernel output differs");
+                    cuda_check(cudaMemset(out, 0, kElements * 4), "clear before reload");
+                }
+            }
+        } else {
+            if (cuModuleLoadData(&module, image.data()) != CUDA_SUCCESS ||
+                cuModuleGetFunction(&function, module, name) != CUDA_SUCCESS)
+                throw std::runtime_error("module load or function lookup failed");
+            launch = launch_copy(function);
+        }
         const cudaError_t sync = cudaDeviceSynchronize();
         std::vector<std::uint32_t> host_out(kElements);
         cuda_check(cudaMemcpy(host_out.data(), out, kElements * 4, cudaMemcpyDeviceToHost), "copy out");
@@ -131,6 +183,7 @@ int main(int argc, char** argv)
                << ", \"sync_result\": " << static_cast<int>(sync)
                << ", \"out_sha256\": \"" << hex_sha256(host_out.data(), kElements * 4) << "\""
                << ", \"mismatches_vs_cpu\": " << mismatches
+               << ", \"first_requests\": " << first_requests
                << ", \"fast_requests\": " << stats.fast_requests
                << ", \"fast_modeled_ns\": " << stats.fast_modeled_ns
                << ", \"requests_completed\": " << stats.requests_completed
@@ -138,7 +191,7 @@ int main(int argc, char** argv)
                << ", \"charged_wait_ns\": " << (wait_after.charged_wait_ns - wait_before.charged_wait_ns)
                << ", \"realized_wait_ns\": " << (wait_after.realized_wait_ns - wait_before.realized_wait_ns)
                << "}\n";
-        (void)cuModuleUnload(module);
+        if (module) (void)cuModuleUnload(module);
         if (context != nullptr) {
             hbfsim_context_destroy(context);
             context = nullptr;

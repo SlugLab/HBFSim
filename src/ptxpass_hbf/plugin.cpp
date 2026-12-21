@@ -1,5 +1,6 @@
 #include "hbfsim/durable_append.hpp"
 #include "transform.hpp"
+#include <hbfsim/fast_capacity.hpp>
 #include <hbfsim/fast_impl.hpp>
 #include <hbfsim/fast_refetch.hpp>
 #include <hbfsim/timing_future_abi.hpp>
@@ -9,7 +10,7 @@
 #endif
 
 #include <json.hpp>
-#include <openssl/sha.h>
+#include "ptx_hash.hpp"
 
 #include <array>
 #include <algorithm>
@@ -275,13 +276,7 @@ std::vector<PassParameter> future_parameter_metadata(const std::string& ptx,
 
 constexpr std::string_view module_identity_symbol = "__hbfsim_module_identity";
 
-std::array<unsigned char, SHA256_DIGEST_LENGTH> sha256(const std::string& text)
-{
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
-    SHA256(reinterpret_cast<const unsigned char*>(text.data()), text.size(),
-           digest.data());
-    return digest;
-}
+using hbfsim::ptx::sha256;
 
 std::string
 hex_identity(const std::array<unsigned char, SHA256_DIGEST_LENGTH>& identity)
@@ -457,10 +452,21 @@ extern "C" int process_input(const char* input, int length, char* output)
             const auto consume=hbfsim::fast_impl::consume_from_environment();
             request.fast_consume=choice.settle && consume.consume;
             request.fast_consume_slack=request.fast_consume && consume.slack;
+            if (request.fast_consume && !request.fast_consume_slack) {
+                request.triton_shared_bytes = request_json.value("triton_shared_bytes", 0U);
+            }
+            request.fast_auto_serial=request.fast_consume_slack &&
+                !std::getenv("HBFSIM_FAST_CONSUME") && !std::getenv("HBFSIM_FAST_SERIAL_KERNEL");
             // A pool behind the HBM cache: the cache claim (fast_settle_cache.hpp).
             request.fast_cache=choice.settle && choice.cache;
             request.fast_interleaved=choice.interleaved;
             fast_impl_reason=choice.reason;
+            // FAST capacity (include/hbfsim/fast_capacity.hpp): HBFSIM_CAPACITY=1
+            // declares capacity ranges; not with the cached or interleaved claim
+            // (the runtime refuses capacity ranges on such pools).
+            request.fast_capacity=request.fast_settle && !request.fast_cache &&
+                !request.fast_interleaved &&
+                hbfsim::fast_capacity::capacity_declared(std::getenv("HBFSIM_CAPACITY"));
             if (request.fast_settle) {
                 // L2 eviction priority of HBF reads (HBFSIM_HBF_L2_PRIORITY or
                 // the profile key hbf_l2_priority; default unchanged).
@@ -611,6 +617,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             {"unsupported_instructions", relevant_unsupported.size()},
             {"unsupported_opcodes", relevant_unsupported},
         };
+        if (transformed.coverage.tensor_map) manifest["tensor_map"] = true;
         if (request.fast_settle) manifest["fast_impl"]="settle";
         else if (mode=="synchronous") {
             manifest["fast_impl"]="helper";
@@ -621,7 +628,9 @@ extern "C" int process_input(const char* input, int length, char* output)
             if (request.fast_refetch) manifest["fast_refetch"]="measure";
             if (request.fast_cache) manifest["fast_cache"]=true;
             if (request.fast_interleaved) manifest["fast_interleaved"]=true;
+            if (request.fast_capacity) manifest["fast_capacity"]=true;
             if (request.request_bytes) manifest["request_bytes"]=true;
+            if (transformed.auto_serial) manifest["fast_auto_serial"]=true;
             if (!l2_priority_reason.empty()) manifest["l2_priority_reason"]=l2_priority_reason;
             if (request.l2_priority!="unchanged" && !request.l2_priority.empty()) {
                 manifest["l2_priority_loads"]=transformed.l2_priority_loads;

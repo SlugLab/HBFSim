@@ -1,14 +1,8 @@
 # TODO
 
-This file is the public backlog for HBFSim. Every entry names one piece of work and the artifact
-that would prove the work finished, so an outside contributor can pick an entry up without reading
-the whole repository first. No entry carries a date and no entry carries a deadline; ordering inside
-a group follows dependency, not calendar.
-
-Every entry carries an evidence path: the proof document, the test, or the measured number whose
-existence closes the entry. An entry is checked off only once the named artifact is in the
-repository. Each completed entry ships a tagged release, and the checkbox is ticked in the same
-commit that lands the evidence, so the release history and the checked boxes always agree.
+This backlog records open questions and the evidence needed to close them.
+Keep release measurements with their original workload and configuration.
+Check an entry off when its evidence is in the repository.
 
 An entry described below as a known defect is already recorded in the project's internal defect
 register, with a severity grade and a source-code citation. That register is a working document
@@ -17,17 +11,20 @@ entry. A known defect is a repair with a paper trail, not a new idea.
 
 ## Status at a glance
 
-Four releases are tagged: `v0.1.0`, the repository presentation work listed under Done at the bottom
-of this file; `v0.1.1`, the UCIe multistack interface described in
-[docs/releases/v0.1.1.md](docs/releases/v0.1.1.md); `v0.1.2`, described in
-[docs/releases/v0.1.2.md](docs/releases/v0.1.2.md); and `v1.0.0`, the near-native fast path described in
-[docs/releases/v1.0.0.md](docs/releases/v1.0.0.md).
+See the [v1.1 release](docs/releases/v1.1.0.md) for the tagged baseline and
+the [documentation index](docs/README.md) for subsequent changes. FAST now
+recognizes eligible single-warp chains automatically and supports
+[read-only file mappings](docs/reference/capacity-fast.md). The GPU tests cover overlapping
+readers and partial frame reuse. Write-back and sustained pressure across
+multiple streams remain open.
 
-HBFSim applies High-Bandwidth Flash (**HBF**) timing, capacity and thermal effects to an inference
-workload while the workload executes on a real GPU. Timing-only mode runs on a real GPU today:
-bpftime interception, automatic rewriting of supported global loads and stores in PTX (the
-intermediate code NVIDIA's compiler emits), host range registration and the host service are
-implemented. An unmodified vLLM 0.15.1 serving Qwen3-30B returned the token identifiers of the
+## Earlier validation
+
+These results come from earlier validation runs. Release notes
+cover [v1.0.0](docs/releases/v1.0.0.md), [v0.1.2](docs/releases/v0.1.2.md)
+and [v0.1.1](docs/releases/v0.1.1.md). See Done for v0.1.0.
+
+An unmodified vLLM 0.15.1 serving Qwen3-30B returned the token identifiers of the
 uninstrumented baseline, with 24 of 2,304 `fused_moe_kernel` launches carrying modeled delay. Only
 16,384 bytes of a 61,064,245,248-byte tensor were registered for the vLLM run.
 
@@ -35,15 +32,15 @@ Capacity mode completed a 110 GiB logical address range against a 2 GiB high-ban
 (**HBM**) page cache on a 97,887 MiB GPU, with checksum `14245581564465502923` matching the baseline
 and zero unsafe launches. The 110 GiB run proves a sparse logical span and correct page routing, not
 that 110 GiB was physically read. The calibrated fast path served one deterministic Qwen3-30B case
-in 2.014352 s against 44.469 s on the detailed online MQSim reference path, 20.8 times faster. The
-20.8 ratio is emulator wall time, not a prediction about HBF hardware.
+in 2.014352 s against 44.469 s on the detailed online MQSim reference path, a 22.1× speedup. The
+22.1× ratio is emulator wall time, not a prediction about HBF hardware.
 
-Temperature does not yet reach the timing path. The six calibration breakpoints at 1, 4, 16, 64, 256
+The six calibration breakpoints at 1, 4, 16, 64, 256
 and 512 contiguous 4 KiB pages match the measured device exactly, but all six breakpoints were used
 to fit the curve and none was held back, so the match is a deterministic calibration check rather
-than cross-validation. The formal EQ1 to EQ4 measurement campaign stands at 30 of 20,485 planned
+than cross-validation. The formal EQ1 to EQ4 measurement campaign then stood at 30 of 20,485 planned
 runs, with EQ1 blocked and EQ2, EQ3 and EQ4 partial. The [original CPU-only build](docs/build/cpu-build-and-tests.md)
-passed all 61 tests on a 64-core, 251 GB host. CPU CI now excludes only `context_lifecycle`.
+passed all 61 tests on a 64-core, 251 GB host. At that point CPU CI excluded only `context_lifecycle`.
 
 ## Correctness and fidelity
 
@@ -55,7 +52,7 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: a proof document under `docs/proofs/` in which a same-page repeat is charged a buffer transfer, plus a regression test that fails against the current charging rule.
 - [ ] Charge a write once per 4 KiB program unit instead of once per store instruction. Filling one 4 KiB page currently costs 13.07 ms or 3.27 ms against the measured fsync P50 of 408,305 ns, 8 to 32 times the specification figure. Known defect, severity A, `03-A-write-charged-per-instruction-not-per-4kib.md`, in conflict with OCP section 5.4.1 item 3, page 58. `17-contributions-and-experiments-we-could-add.md` calls the change the highest priority and a repair rather than a contribution. No GPU hardware.
   - Evidence that closes it: a modeled write of one 4 KiB page landing within the measured 408,305 ns program cost, recorded in a proof document.
-- [ ] Redesign the capacity mode write path so an evicted page is not rewritten in place. HBF forbids random writing inside a block, and the legal alternative is a whole-block replay costing 104.5 ms, a write amplification of 256 times. Known defect, severity A, `04-A-capacity-mode-rewrites-a-page-in-place.md`, in conflict with OCP sections 11.5.2.2 and 11.5.2.6, pages 121 to 122. `17-contributions-and-experiments-we-could-add.md` calls the redesign the largest single piece of work on the list. No GPU hardware for the model, GPU hardware to re-run the capacity proofs.
+- [ ] Redesign the reference capacity write path so an evicted page is not rewritten in place. HBF forbids random writing inside a block, and the legal alternative is a whole-block replay costing 104.5 ms, a write amplification of 256 times. Known defect, severity A, `04-A-capacity-mode-rewrites-a-page-in-place.md`, in conflict with OCP sections 11.5.2.2 and 11.5.2.6, pages 121 to 122. `17-contributions-and-experiments-we-could-add.md` calls the redesign the largest single piece of work on the list. No GPU hardware for the model, GPU hardware to re-run the capacity proofs.
   - Evidence that closes it: a capacity-mode proof document reporting block-replay cost and measured write amplification in place of an in-place page rewrite.
 - [ ] Export a skipped-access numerator so an access admitted without timing appears in a counter. The accounting unit is the kernel launch while charging happens per warp-merged request; in the first live run 10,584 launches touched registered memory, 0 were timed, and 0 ns of media time was reported. Known defect, severity A, `05-A-accounting-unit-is-the-kernel-launch.md`. No GPU hardware to add the counters, GPU hardware to measure.
   - Evidence that closes it: item 7 of `15-experiments-we-must-add-before-submission.md`, one workload run with timing forced on for every access and again with timing forced off for every access, with the difference reported.
@@ -63,11 +60,11 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: a calibration at `time_scale` 1, 10 and 100 from which physical numbers are derived rather than scaled wall time, with the `time_scale` of every run recorded.
 - [ ] Settle whether an HBF write is a store instruction at all, and at which layer the injector belongs. The write path is modeled today by rewriting `st.global` in PTX. Known defect, severity A, `01-A-write-path-may-not-be-a-store-instruction.md`; the PTX-versus-SASS layer question is question 7 of `16-questions-only-you-can-answer.md`. Decision first, work second. No GPU hardware for the decision.
   - Evidence that closes it: a written decision under `docs/` naming the layer and naming the operations that layer can and cannot see, with the defect entry closed against the decision.
-- [ ] Add a page-residency filter across warps. Without the filter, two warps reading one resident page are charged two full media reads, so the reported time comes out above hardware. Known defect, severity B, `09-B-no-page-residency-filter-across-warps.md`. The design consultation proposes two 4 KiB page-cache entries per bank and estimates 1 to 2 weeks, needing a device-visible shared structure and contention handling. GPU hardware.
+- [ ] Validate page reuse across warps on the original three patterns. [FAST settle](docs/perf/fast-settle.md) already merges first touches per launch. The earlier double-charge report (`09-B-no-page-residency-filter-across-warps.md`) predates that filter. GPU hardware.
   - Evidence that closes it: three warp-level microbenchmarks, 32 lanes on one 64-byte sector, 32 lanes on different sectors of one page, and 32 lanes on different pages, which the current code cannot tell apart in the first two cases.
 - [ ] Set `page_bytes` to 4096 in `conservative.json`, `nominal.json` and `aggressive.json`. At 16 KiB the merge unit is more aggressive than the OCP NAND page granularity, so two addresses 4 KiB apart fall in one modeled page. Recorded in `18-spec-conformance-findings.md`; only `cd8p-vmem-p50.json` uses 4096 today. Hours to change, about one week to re-run everything downstream. GPU hardware for the re-runs.
   - Evidence that closes it: the three profiles changed and every downstream proof document re-run at 4 KiB.
-- [ ] Inject delay where an access is consumed rather than where the access is issued. Injecting at the issue site turns an access that could have been overlapped into a stall in place. Known defect, severity B, `10-B-delay-injected-at-issue-not-at-use.md`, and item 9 of `15-experiments-we-must-add-before-submission.md`. GPU hardware.
+- [ ] Compare issue-time and consume-time waits on the same workload. [FAST](docs/perf/fast-timing-modes.md) supports `HBFSIM_FAST_CONSUME=wait` for eligible unlinked pools. The original issue-time behavior is documented in `10-B-delay-injected-at-issue-not-at-use.md`. GPU hardware.
   - Evidence that closes it: a paired measurement of one workload with injection at the issue site and with injection at the consume site.
 - [ ] Stop the MQSim engine from running out of free blocks when a run touches nearly every page of a plane. The adapter exposes the whole physical capacity as logical capacity with no over-provisioning and allocates a physical page on the first read of a page. With `HBFSIM_FIX_MQSIM_GC_PROGRESS` on, a write to a never-written page still stalls once its plane is below 10 free blocks and no block holds an invalid page (`mqsim_gc_no_eligible`, the 161st distinct write on a 256-page plane), and reading nearly every page once ends the engine with `Requesting a free block from an empty pool!` (240th of 256 first reads on the 32-block fixture). Options: give MQSim a nonzero over-provisioning ratio, cap the logical capacity the adapter exposes, or reject at registration a range that does not fit below the per-plane reserve; the first two change modeled numbers of every profile. No GPU hardware.
   - Evidence that closes it: `mqsim_gc_no_eligible` turned into a test that the 161st write completes or is rejected with an error, and a first-read test over a whole plane that ends without the engine exiting.
@@ -116,7 +113,7 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: a proof document reporting all four metrics for one workload, with per-block counters exported.
 - [ ] Make the program-erase cycle limit a function of temperature, closing the loop from workload through write traffic, garbage collection, block wear, temperature and retired capacity. The activation energy in `configs/eq3_thermal/sources.json` is 1.04 eV with a 95 percent confidence interval of 1.01 to 1.08 eV and a coefficient of determination of 0.76, fitted over 20 to 70 degrees C. The same file records that the 85 degrees C specification point extrapolates beyond the fit temperature range, and the extrapolation has to be stated wherever the 85 degrees C point is used. 3 to 4 weeks after the wear accounting above. GPU hardware for thermal calibration.
   - Evidence that closes it: a retention deadline and a refresh write volume derived from a simulated junction-temperature trace, in a proof document that states the extrapolation.
-- [ ] Connect temperature to the timing path. `src/eq3_thermal/` is a standalone CPU library with an independent `project()` declaration and no `add_subdirectory(src/eq3_thermal)` in the top-level `CMakeLists.txt`, so the baseline runtime links none of the thermal code, and `docs/eval/thermal_coverage.md` records the integration decision as deferred. Known defect, severity B, `08-B-thermal-not-connected-to-timing.md`, and item 5 of `15-experiments-we-must-add-before-submission.md`, one of the four blocking experiments. GPU hardware.
+- [ ] Measure throughput with thermal feedback enabled. The [daemon thermal interface](docs/reference/thermal.md) now feeds temperature into MQSim when `HBFSIM_THERMAL_CONFIG` is set. The original integration gap is recorded in `08-B-thermal-not-connected-to-timing.md`. GPU hardware.
   - Evidence that closes it: a throughput difference between two thermal states produced by the running simulator rather than by an offline library.
 - [ ] Implement thermal throttling as plane closure and write redirection, so delivered bandwidth becomes a function of time. A simulator that reports one fixed bandwidth figure mispredicts the serving queue. Depends on the per-stack and per-channel service tails and on per-stack power accounting. 2 to 3 weeks. GPU hardware.
   - Evidence that closes it: a bandwidth-against-time series from one run in which the hottest high-traffic planes close and writes move to cooler planes.
@@ -133,7 +130,7 @@ assigned in the internal defect register described at the top of this file.
   - Evidence that closes it: three re-run sweeps on the frozen head, with the pre-fix provenance kept and marked as superseded.
 - [ ] Restore the figure renderer for the revised evaluation plan. The old renderer passing does not mean the new T1, T2, C1 and C2 figures are implemented, and the new figures are recorded as blocked on the renderer. No GPU hardware.
   - Evidence that closes it: the new figures produced from recorded run data, each figure paired with the run that produced the figure.
-- [ ] Establish or withdraw the prefetch benefit claim. No validated prefetch benefit was established: at the original capacity, one-layer-ahead prefetch was inactive and matched on-demand item for item, and two further rows were classified as prefetch trigger not observed. The only cells in which prefetch fired changed capacity, so the capacity-sensitivity cells cannot establish a speedup claim. The prefetch model is built only under `HBFSIM_ENABLE_EVAL_TOOLS`, off by default, and is a sensitivity model rather than an implemented predictor. GPU hardware.
+- [ ] Measure prefetch at fixed capacity. The earlier one-layer-ahead experiment triggered prefetch only after changing capacity. Two other rows had no observed trigger. Use the [runtime API](include/hbfsim/prefetch.h) and verify fills before comparing generation times. The offline sensitivity model (`HBFSIM_ENABLE_EVAL_TOOLS`) is separate. GPU hardware.
   - Evidence that closes it: a run in which prefetch fires at the original capacity with the generation-time difference reported, or a written withdrawal of the claim.
 
 ## Repository and tooling

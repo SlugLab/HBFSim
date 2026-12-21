@@ -9,7 +9,7 @@ first-touch claim, the settle area, request accounting) is in
 
 | what | default | other choices | selected with |
 |---|---|---|---|
-| where a page read is charged | computed stall | consume-point wait; settle rule | `HBFSIM_FAST_CONSUME` |
+| where a page read is charged | computed stall, with [automatic detection of serialized reads](#serialized-page-reads) | consume-point wait; settle rule | `HBFSIM_FAST_CONSUME` |
 | read latency of a page | fixed: the profile's `read_latency_ns` | model provider (per-page classes, schedule, temperature, API) | `HBFSIM_FAST_LATENCY_PROVIDER`, `HBFSIM_FAST_LATENCY_CONFIG`, pool key `read_latency_provider` |
 | pages re-read from DRAM in one launch | not counted (each page charged once per launch) | measured per (kernel, grid) | `HBFSIM_FAST_REFETCH=measure` + `HBFSIM_FAST_REFETCH_TABLE` |
 | L2 eviction priority of HBF loads | unchanged (nothing emitted) | `normal`, `first`, `last` | `HBFSIM_HBF_L2_PRIORITY`, profile key `hbf_l2_priority` |
@@ -23,7 +23,17 @@ records them in the pass manifest (`pass-manifests.jsonl`): `fast_wait`
 (`slack` or `consume`), `l2_priority`, `l2_priority_loads`,
 `l2_priority_copies`, `l2_priority_copy_note`, `fast_refetch`.
 
+For [file-backed capacity ranges](../reference/capacity-fast.md), set
+`HBFSIM_CAPACITY=1` before rewriting PTX and check the mapping restrictions.
+[Hybrid](../reference/hybrid.md) uses the per-access helper for its FAST
+requests. The settle options below do not control Hybrid.
+
 ## Where a page read is charged (`HBFSIM_FAST_CONSUME`)
+
+For ordinary loads and `cp.async` groups, the following rules apply.
+Leave both `HBFSIM_FAST_CONSUME` and `HBFSIM_FAST_SERIAL_KERNEL` unset to
+allow the [serial rule](#serialized-page-reads) for single-warp chains such
+as C1. Explicit `slack` disables that selection.
 
 | value | name | what the kernel does | modeled kernel time |
 |---|---|---|---|
@@ -98,10 +108,17 @@ So a warp that is stalled on its first page issues its later loads later,
 and the other warps fill the gap: the consume-point wait reproduces this
 chain physically, the computed stall computes it per thread.
 
-Modules whose asynchronous copies complete through an mbarrier, bulk copies
-(TMA) and predicated commit/wait instructions are emitted as plain settle;
-the manifest says `"fast_wait_reason": "async_copy_completion_without_wait_group"`.
-The consume-point wait refuses pools with a link (trap at kernel entry).
+The generic consume pass falls back to plain settle for modules with
+`mbarrier` completion, bulk copies or predicated commit/wait instructions.
+It records `"fast_wait_reason": "async_copy_completion_without_wait_group"`.
+A separate [tiled TMA read pass](../reference/tma.md) handles one supported
+global-to-shared tile per CTA with fixed latency. It releases the consumer
+only after native `mbarrier` completion and the modeled deadline.
+
+Linked pools use computed stall or settle. Consume-point wait traps at
+kernel entry on these pools. For a [shared HBF pool](shared-hbf-pool.md),
+clients reserve one demand link across processes or hosts. Each keeps its
+own HBM cache. Explicit prefetch does not reserve this shared link.
 
 ### Ordinary loads and dependent chains
 
@@ -141,6 +158,20 @@ a use and the next issue stamp. These costs matter most at sub-microsecond
 tier latencies.
 
 ### Serialized page reads
+
+With both `HBFSIM_FAST_CONSUME` and `HBFSIM_FAST_SERIAL_KERNEL` unset,
+the pass checks for a straight-line integer load loop. Each address must
+depend on the preceding load, including the loop backedge. For eligible
+direct driver launches on the legacy stream, a marker precedes the grid.
+The device checks that a single converged warp executed the chain, all
+lanes issued the same address at each step, and each step read a fresh
+registered page. Other load paths keep their computed stall. Explicit
+`slack`, `wait` and `settle` bypass automatic selection.
+
+The pass manifest sets `fast_auto_serial` for a candidate. The runtime
+counter `serial_launches` reports how often the checks succeeded. Automatic
+selection estimates kernel completion time. Use `wait` to enforce each
+consumer deadline or `slack` for workloads with separate compute phases.
 
 An application can declare a memory-bound kernel whose page reads form one
 dependent chain. Set the following before starting the application and keep the settings fixed for the process lifetime.

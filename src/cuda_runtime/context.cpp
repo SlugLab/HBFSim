@@ -1,6 +1,7 @@
 #include "context.hpp"
 
 #include "capacity_runtime.hpp"
+#include "capacity_fast.hpp"
 #include "range_table.hpp"
 
 #include "../host_service/control_layout.hpp"
@@ -144,6 +145,13 @@ struct hbfsim_context {
                hbfsim::host_service::kRangeCapacity>
         capacity_mappings;
     std::unique_ptr<hbfsim::runtime::RangeTable> ranges;
+    // FAST capacity (capacity_fast.hpp): capacity ranges of a FAST settle run
+    // with HBFSIM_CAPACITY=1. Declared after capacity: destroyed first.
+    std::unique_ptr<hbfsim::runtime::FastCapacity> fast_capacity;
+    // Its veto in the capacity runtime's HbmCache. Declared after
+    // fast_capacity: cleared before the engine is destroyed (the cache keeps
+    // the function and would otherwise call into a destroyed engine).
+    hbfsim::runtime::ScopedEvictionVeto fast_capacity_veto;
     std::uint64_t next_capacity_request_id{1};
     std::mutex capacity_mutex;
     std::mutex process_mutex;
@@ -340,7 +348,12 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
             if (hbfsim::fast_impl::settle_expected(std::getenv("HBFSIM_FAST_IMPL"),
                                                    std::getenv("HBFSIM_FAST_PROFILE"),
                                                    reason) &&
-                context->settle_refusal != reason) {
+                context->settle_refusal != reason &&
+                // FAST capacity: the pass took the helper by itself
+                // (fast_impl::capacity_fallback): no settle kernel runs.
+                !(hbfsim::fast_capacity::capacity_declared(std::getenv("HBFSIM_CAPACITY")) &&
+                  hbfsim::fast_impl::capacity_fallback_reason(
+                      hbfsim::fast_impl::choose_from_environment().reason))) {
                 std::fprintf(stderr,
                              "HBFSim: FAST settle unavailable: %s (settle-mode kernels trap; "
                              "run with HBFSIM_FAST_IMPL=helper, or name the profile in "
@@ -364,7 +377,8 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                              records[i].page_bytes, records[i].reserved1});
         }
         const auto plan = hbfsim::fast_settle::plan_page_states(
-            spans.data(), spans.size(), table, hbfsim::fast_settle::kMaxStatePages);
+            spans.data(), spans.size(), table, hbfsim::fast_settle::kMaxStatePages,
+            context->fast_capacity != nullptr);
         if (!plan.ok) return refuse(plan.reason);
         if (context->settle_area == nullptr) {
             void* area = nullptr;
@@ -530,6 +544,26 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
         if (::cudaMemcpy(context->settle_area, &descriptor, sizeof(descriptor),
                          cudaMemcpyHostToDevice) != cudaSuccess) {
             return refuse("descriptor_write");
+        }
+        // FAST capacity: the capacity area of this range table (0 when the
+        // context maps no capacity range on the FAST path).
+        if (context->fast_capacity) {
+            std::vector<hbfsim::fast_capacity::Range> capacity_ranges;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (records[i].mode == HBFSIM_RANGE_MODE_CAPACITY) {
+                    capacity_ranges.push_back({records[i].base, records[i].length,
+                                               records[i].file_offset, records[i].range_id});
+                }
+            }
+            const auto capacity_area = context->fast_capacity->publish(
+                capacity_ranges, reinterpret_cast<std::uintptr_t>(context->settle_area));
+            if (!capacity_area) return refuse("capacity_area");
+            const std::uint64_t word = *capacity_area;
+            if (::cudaMemcpy(static_cast<std::byte*>(context->settle_area) +
+                                 hbfsim::fast_capacity::kSettleAreaWord,
+                             &word, sizeof(word), cudaMemcpyHostToDevice) != cudaSuccess) {
+                return refuse("capacity_area_write");
+            }
         }
         // The read-latency table every first touch looks up (fast_latency.hpp).
         if (const char* reason = configure_fast_latency(context, table.pools[plan.pool], plan.pool,
@@ -1572,6 +1606,10 @@ ReleaseResult release_context(hbfsim_context* context,
             return ReleaseResult::quarantined;
         }
     }
+    // The FAST capacity thread resolves through the capacity runtime: stop
+    // it first, after taking its veto out of the runtime's cache.
+    context->fast_capacity_veto.reset();
+    context->fast_capacity.reset();
     if (context->capacity) {
         if(!context->capacity_programs)context->capacity->stop();
         for (auto& mapping : context->capacity_mappings) {
@@ -2977,7 +3015,36 @@ extern "C" int hbfsim_map_file(hbfsim_context* context, const char* path,
     }
     hbfsim::host_service::ControlView control(context->control_mapping,
                                                context->control_bytes);
-    if ((hbfsim::host_service::atomic_load(
+    // FAST capacity (include/hbfsim/fast_capacity.hpp): a FAST run whose
+    // modules are built with HBFSIM_CAPACITY=1 serves the range on the GPU
+    // (device page table, host miss service, settle charges) and needs no
+    // MQSim daemon. map_route decides: the reference path when the run's
+    // modules are not settle modules built for it (as before), the FAST path,
+    // or a refusal (with the reason printed) when the modules are settle
+    // modules that cannot read this range.
+    hbfsim::fast_capacity::MapDecision route{hbfsim::fast_capacity::MapRoute::Reference, ""};
+    if (control.header()->timing_model == HBFSIM_MODEL_FAST &&
+        hbfsim::fast_capacity::capacity_declared(std::getenv("HBFSIM_CAPACITY"))) {
+        const auto choice = hbfsim::fast_impl::choose_from_environment();
+        route = hbfsim::fast_capacity::map_route(
+            {.fast_model = true,
+             .declared = true,
+             .settle = choice.settle,
+             .cache = choice.cache,
+             .interleaved = choice.interleaved,
+             .read_only = options->permissions == HBFSIM_RANGE_READ,
+             .programs = context->capacity_programs != nullptr});
+    }
+    if (route.route == hbfsim::fast_capacity::MapRoute::Refuse) {
+        std::fprintf(stderr,
+                     "HBFSim: hbfsim_map_file: capacity range refused (%s): this FAST settle run "
+                     "declares HBFSIM_CAPACITY=1 and its modules cannot read it; %s\n",
+                     route.reason, hbfsim::fast_capacity::map_refusal_hint(route.reason));
+        return HBFSIM_UNSUPPORTED;
+    }
+    const bool fast_capacity = route.route == hbfsim::fast_capacity::MapRoute::Fast;
+    if (!fast_capacity &&
+        (hbfsim::host_service::atomic_load(
              control.header()->reserved0, std::memory_order_acquire) &
          hbfsim::host_service::kControlCapabilityCapacityMedia) == 0) {
         return HBFSIM_UNSUPPORTED;
@@ -3021,6 +3088,26 @@ extern "C" int hbfsim_map_file(hbfsim_context* context, const char* path,
             if (!context->capacity) {
                 return HBFSIM_CUDA_ERROR;
             }
+        }
+        if (fast_capacity && !context->fast_capacity) {
+            auto* runtime = context->capacity.get();
+            context->fast_capacity = hbfsim::runtime::FastCapacity::create(
+                {.cuda_context = context->cuda_context,
+                 .page_bytes = context->profile->page_bytes,
+                 .timeout_ns = control.header()->request_timeout_ns},
+                [runtime](std::uint64_t logical_page) -> std::optional<std::uint64_t> {
+                    const auto resolved = runtime->service().resolve(logical_page, 0);
+                    if (resolved.status != hbfsim::RequestStatus::Ready) return std::nullopt;
+                    return resolved.frame_address;
+                });
+            if (!context->fast_capacity) {
+                return HBFSIM_CUDA_ERROR;
+            }
+            auto* engine = context->fast_capacity.get();
+            context->fast_capacity_veto = hbfsim::runtime::ScopedEvictionVeto(
+                runtime->cache(), [engine](std::uint64_t page, std::uint64_t frame) {
+                    return engine->evictable(page, frame);
+                });
         }
 
         auto mapping = std::make_unique<hbfsim::runtime::CapacityMapping>();

@@ -63,6 +63,8 @@ class TensorMapRegistry {
                          std::span<const std::byte, 128> destination);
     bool fence(std::uintptr_t context, int device,
                std::span<const std::byte, 128> descriptor);
+    [[nodiscard]] std::vector<TensorMapRecord> records_after(
+        std::uintptr_t context, int device, std::size_t published) const;
     void erase_context(std::uintptr_t context);
     void erase_device(int device);
     void clear();

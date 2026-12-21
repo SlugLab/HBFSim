@@ -427,6 +427,7 @@ impl<'a> LiftContext<'a> {
         let embedding_stride_domain = self.options.sm_version == 120
             && exact_embedding_stride_domain(kernel_name, instructions);
         if embedding_stride_domain {
+            emit_embedding_assert_symbols(&mut self.output);
             self.output.push_str("// DOMAIN_RESTRICTED: exact embedding dstDim=srcDim=0; runtime validation required\n");
             // Both audited dimension-zero stride slots are upper words of
             // existing 8-byte parameter groups. Keep the established ABI.
@@ -540,7 +541,12 @@ impl<'a> LiftContext<'a> {
         if fused_collective_domain {
             self.output.push_str("// DOMAIN_RESTRICTED: exact fused B0 full-warp collective; block1024 hidden2048 single-CTA cluster required\n");
         }
+        let mut previous = None;
         for inst in instructions {
+            let carried = previous.take().and_then(|prev| {
+                if self.branch_targets.contains(&inst.address) { None }
+                else { adjacent_addc(prev, inst) }
+            });
             self.output
                 .push_str(&format!("{}:\n", label_for_address(inst.address)));
             if self.options.include_sass_comments {
@@ -582,6 +588,8 @@ impl<'a> LiftContext<'a> {
             });
             let scoped_stride = if embedding_stride_domain {
                 match inst.address {
+                    0x1f0 => Some(EMBEDDING_ASSERT.to_string()),
+                    0x200..=0x2e0 => Some("// folded into the CUDA bounds assertion".to_string()),
                     0x350 => Some(cuda_param_load_op(inst, &predicate_prefix(inst), 13, 4)),
                     0x360 => Some(cuda_param_load_op(inst, &predicate_prefix(inst), 40, 4)),
                     _ => None,
@@ -619,7 +627,7 @@ impl<'a> LiftContext<'a> {
                     _ => None,
                 }
             } else { None };
-            let lifted = scoped_window.or(scoped_division).or(scoped_stride).or(scoped_collective).or_else(|| {
+            let lifted = scoped_window.or(carried).or(scoped_division).or(scoped_stride).or(scoped_collective).or_else(|| {
                 if scoped_integer {
                     self.unsupported(inst, "unsupported exact CUTLASS integer/predicate form")
                 } else {
@@ -627,6 +635,9 @@ impl<'a> LiftContext<'a> {
                 }
             });
             if let Some(line) = lifted {
+                if inst.opcode == "IADD3" && inst.modifiers.is_empty() && inst.src_operands.len() == 5 {
+                    previous = Some(inst);
+                }
                 self.output.push_str(&format!("    {}\n", indent_continuation(&line)));
             }
         }
@@ -682,6 +693,12 @@ impl<'a> LiftContext<'a> {
             return self.inexact(inst, &problem);
         }
         let pred = predicate_prefix(inst);
+        if inst.opcode == "IMAD" && inst.src_operands.len()==4 {
+            if let Some(line)=imad_carry_op(inst) {return Some(line);}
+        }
+        if is_64bit_modifier(inst) {
+            if let Some(row) = wide_register_op(inst, &pred) { return Some(row); }
+        }
         match inst.opcode.as_str() {
             "CS2R" if cs2r_srz_pair_form(inst) => {
                 let SassOperand::Register(dst) = &inst.dest_operands[0] else {
@@ -850,6 +867,15 @@ impl<'a> LiftContext<'a> {
             "SEL" if is_wide_memory_data(inst) => self.inexact(inst, "unsupported wide select pair form"),
             "SEL" => Some(sel_op(inst, &pred)),
             "USEL" => Some(usel_op(inst, &pred)),
+            "PLOP3" if is_plop3_complement(inst) => {
+                let dst = dest_operand(inst)?;
+                let src = &inst.src_operands[1];
+                Some(if is_predicate_true_operand(src) {
+                    format!("{pred}setp.ne.u32 {dst}, 0, 0;")
+                } else {
+                    format!("{pred}not.pred {dst}, {};", format_predicate_logic_operand(src))
+                })
+            }
             "PLOP3" if is_plop3_binary_lut(inst) => Some(plop3_binary_lut_op(inst, &pred)),
             "PLOP3" => self.inexact(inst, "predicate LOP3 lifting is not implemented"),
             "PSETP" => self.inexact(inst, "predicate set lifting is not implemented"),
@@ -1109,6 +1135,47 @@ fn exact_norm_division_region(kernel: &str, instructions: &[EnhancedSassInstruct
     Some(region)
 }
 
+// The pinned Indexing.cu member has a single indirect call in the failed
+// bounds check. .rela.nv.constant4[0x2338] names __assertfail. Relocations
+// 0x22e8, 0x22e0 and 0x2198 name its expression, file and function. Rebuild
+// the CUDA assertion ABI, not the absolute addresses of the original ELF.
+fn emit_embedding_assert_symbols(output: &mut String) {
+    output.push_str(".extern .func __assertfail (.param .b64 expr, .param .b64 file, .param .b32 line, .param .b64 func, .param .b64 char_size);\n");
+    for (sym, value) in [
+        ("expr", "srcIndex < srcSelectDimSize"),
+        ("file", "/pytorch/aten/src/ATen/native/cuda/Indexing.cu"),
+        ("func", "indexSelectSmallIndex"),
+    ] {
+        let data = value
+            .bytes()
+            .chain([0])
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        output.push_str(&format!(
+            ".global .align 1 .b8 __hbf_idx_{sym}[] = {{{data}}};\n"
+        ));
+    }
+}
+
+const EMBEDDING_ASSERT: &str = "{
+    .reg .b64 %ptr;
+    .param .b64 e, f, fn_name, size;
+    .param .b32 line;
+    mov.u64 %ptr, __hbf_idx_expr;
+    cvta.global.u64 %ptr, %ptr;
+    st.param.b64 [e], %ptr;
+    mov.u64 %ptr, __hbf_idx_file;
+    cvta.global.u64 %ptr, %ptr;
+    st.param.b64 [f], %ptr;
+    st.param.b32 [line], 1478;
+    mov.u64 %ptr, __hbf_idx_func;
+    cvta.global.u64 %ptr, %ptr;
+    st.param.b64 [fn_name], %ptr;
+    st.param.b64 [size], 1;
+    call.uni __assertfail, (e, f, line, fn_name, size);
+}";
+
 // This generated quarantine is valid only for actual dstDim=srcDim=0. Owner's
 // DOMAIN_RESTRICTED runner must bind and reject other dimensions before launch.
 // Generic dynamic constant bank handling is not changed or claimed supported.
@@ -1255,6 +1322,16 @@ impl RegisterDecls {
                 if let Some(SassOperand::Register(reg)) = inst.src_operands.last() {
                     if reg.prefix == "!P" {
                         decls.max_pred = decls.max_pred.max(reg.number + 1);
+                    }
+                }
+            }
+            if inst.opcode == "IMAD" && inst.src_operands.len()==4 {
+                if let Some(SassOperand::Register(r)) = inst.src_operands.last() {
+                    if r.prefix=="R" {decls.max_gpr=decls.max_gpr.max(r.number+2);}
+                }
+                if has_modifier(inst,"WIDE") {
+                    if let Some(SassOperand::Register(r))=inst.dest_operands.first() {
+                        if r.prefix=="R" {decls.max_gpr=decls.max_gpr.max(r.number+2);}
                     }
                 }
             }
@@ -2306,6 +2383,125 @@ fn f2f_bf16_op(inst: &EnhancedSassInstruction, pred: &str) -> String {
         pred, source, pred, pred, dst)
 }
 
+// SASS pairs alias two 32-bit registers. Read both halves before changing
+// either destination, including the in-place select and F2I forms.
+fn pair_words(op: &SassOperand) -> Option<String> {
+    let r = plain_data_register(op)?;
+    if r.is_zero || r.number % 2 != 0 {
+        return None;
+    }
+    let prefix = match r.prefix.as_str() {
+        "R" if r.number <= 252 => "%r",
+        "UR" if r.number <= 60 => "%ur",
+        _ => return None,
+    };
+    Some(format!(
+        "{{{prefix}{}, {prefix}{}}}",
+        r.number,
+        r.number + 1
+    ))
+}
+
+fn wide_operand(op: &SassOperand, name: &str, pred: &str, setup: &mut String) -> Option<String> {
+    match op {
+        SassOperand::Register(r) if matches!(r.prefix.as_str(), "RZ" | "URZ") => Some("0".into()),
+        SassOperand::Immediate(-1) => Some("-1".into()),
+        _ => {
+            let words = pair_words(op)?;
+            setup.push_str(&format!("    {pred}mov.b64 {name}, {words};\n"));
+            Some(name.into())
+        }
+    }
+}
+
+fn wide_register_op(inst: &EnhancedSassInstruction, pred: &str) -> Option<String> {
+    let [dst] = &inst.dest_operands[..] else {
+        return None;
+    };
+    let args = &inst.src_operands[..];
+    let mut setup = String::new();
+    let mut get = |op, name| wide_operand(op, name, pred, &mut setup);
+    let output = || {
+        plain_destination(inst, false).ok()?;
+        pair_words(dst)
+    };
+    let code = match (inst.opcode.as_str(), modifier_list(inst).as_slice(), args) {
+        ("SEL", ["64"], [a, b, cond]) => {
+            let mut left = get(a, "%lo64")?;
+            let mut right = get(b, "%hi64")?;
+            let (p, invert) = format_sel_predicate_operand(cond);
+            if p.strip_prefix("%p")?.parse::<u8>().ok()? > 6 {
+                return None;
+            }
+            if invert {
+                std::mem::swap(&mut left, &mut right);
+            }
+            format!(
+                "{pred}selp.b64 %res64, {left}, {right}, {p};\n    {pred}mov.b64 {}, %res64;",
+                output()?
+            )
+        }
+        (
+            "ISETP",
+            [cmp @ ("LT" | "LE" | "GT" | "GE" | "EQ" | "NE"), ty @ ("U64" | "S64"), "AND"],
+            [pt, a, b, t],
+        ) if matches!(pt, SassOperand::Register(r) if r.prefix=="PT")
+            && static_predicate_value(t) == Some(true) =>
+        {
+            let (SassOperand::Register(r)
+            | SassOperand::Predicate {
+                register: r,
+                negated: false,
+            }) = dst
+            else {
+                return None;
+            };
+            if r.prefix != "P" || r.component.is_some() {
+                return None;
+            }
+            format!(
+                "{pred}setp.{}.{} {}, {}, {};",
+                cmp.to_ascii_lowercase(),
+                ty.to_ascii_lowercase(),
+                format_register(r),
+                get(a, "%lo64")?,
+                get(b, "%hi64")?
+            )
+        }
+        ("I2F", [ty @ ("U64" | "S64"), mode @ ..], [a]) => {
+            let rounding = match mode {
+                [] => "rn",
+                ["RP"] => "rp",
+                ["RM"] => "rm",
+                ["RZ"] => "rz",
+                _ => return None,
+            };
+            format!(
+                "{pred}cvt.{rounding}.f32.{} {}, {};",
+                ty.to_ascii_lowercase(),
+                plain_destination(inst, false).ok()?,
+                get(a, "%lo64")?
+            )
+        }
+        ("F2I", [ty @ ("U64" | "S64"), "TRUNC"], [src]) => {
+            let r = plain_data_register(src)?;
+            if r.prefix != "R" {
+                return None;
+            }
+            format!(
+                "{pred}cvt.rzi.{}.f32 %res64, {};\n    {pred}mov.b64 {}, %res64;",
+                ty.to_ascii_lowercase(),
+                format_register(r),
+                output()?
+            )
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{{\n    .reg .b64 %lo64, %hi64, %res64;\n{setup}    {code}\n}}"
+    ))
+}
+
 fn sel_op(inst: &EnhancedSassInstruction, pred: &str) -> String {
     let dst = dest_operand(inst).unwrap_or_else(|| "%r0".to_string());
     let mut src0 = inst
@@ -2761,7 +2957,9 @@ fn load_op(inst: &EnhancedSassInstruction, pred: &str) -> String {
     // ld.global.L1::evict_first (tests/ptxas_roundtrip.rs).
     let global = inst.opcode == "LDG";
     let semantics = if global && has_modifier(inst, "STRONG") {
-        if has_modifier(inst, "SM") { "relaxed.cta." } else { "relaxed.gpu." }
+        if has_modifier(inst, "SM") { "relaxed.cta." }
+        else if has_modifier(inst, "SYS") { "relaxed.sys." }
+        else { "relaxed.gpu." }
     } else { "" };
     let nc = if global && has_modifier(inst, "CONSTANT") { ".nc" } else { "" };
     let evict = if global && has_modifier(inst, "EF") { ".L1::evict_first" } else { "" };
@@ -3152,7 +3350,8 @@ fn cutlass_window_instruction(inst: &EnhancedSassInstruction, x2: bool) -> Optio
             else if inst.address == high_address { (high_reg, "hi", 1024) }
             else { (swin_reg, "hi", 0) };
         return Some(format!("{{\n    .reg .b64 %window_base;\n    .reg .b32 %window_lo, %window_hi;\n    cvta.shared.u64 %window_base, scratch;\n    add.u64 %window_base, %window_base, {};\n    mov.b64 {{%window_lo, %window_hi}}, %window_base;\n    mov.b32 %ur{}, %window_{};\n}}", offset, reg, part));
-    }    let load_region = if x2 { (0x10c0..=0x20b0).contains(&inst.address) } else { (0x1340..=0x1810).contains(&inst.address) };
+    }
+    let load_region = if x2 { (0x10c0..=0x20b0).contains(&inst.address) } else { (0x1340..=0x1810).contains(&inst.address) };
     if inst.opcode != "LD" || inst.modifiers.len() != 1 || inst.modifiers[0] != "E"
         || !load_region || inst.dest_operands.len() != 1 || inst.src_operands.len() != 1
     { return None; }
@@ -3163,9 +3362,11 @@ fn cutlass_window_instruction(inst: &EnhancedSassInstruction, x2: bool) -> Optio
     if !label.starts_with(descriptor) || !label.contains(".64") { return None; }
     let setup = desc_address_pair_setup(&inst.src_operands[0], "")?;
     let address = desc_address_to_ptx(label)?;
-    // PTX generic ld consumes a valid cvta.shared pointer. Snapshot the entire
-    // pair before writing its destination, including pointer/destination alias.
-    Some(format!("{}\n    ld.u32 {}, {};", setup, format_register(dst), address))
+    // Only this fingerprinted tile window originates at cvta.shared.
+    // Keep both words through the conversion, then use the original offset.
+    // Explicit shared addressing also keeps these loads out of HBF accounting.
+    let reg = desc_address_register_number(label)?;
+    Some(format!("{setup}\n    cvta.to.shared.u64 %rd{reg}, %rd{reg};\n    ld.shared.u32 {}, {address};", format_register(dst)))
 }
 // Derived from exact save/restore chains and CUTLASS PredicateVector layout.
 // Direct P2R opcode probe and native same-input/output validation remain pending.
@@ -3768,6 +3969,21 @@ fn is_idp_4a_s8_s8(inst: &EnhancedSassInstruction) -> bool {
     inst.opcode == "IDP"
         && has_modifier(inst, "4A")
         && inst.modifiers.iter().filter(|m| m.as_str() == "S8").count() >= 2
+}
+
+// With the other two inputs true the first LUT selects bit 3 or 7.
+// The second result, described by the second LUT, is discarded.
+fn is_plop3_complement(inst: &EnhancedSassInstruction) -> bool {
+    if modifier_list(inst) != ["LUT"]
+        || inst.dest_operands.len() != 1
+        || carry_predicate(&inst.dest_operands[0], false).is_none()
+    {
+        return false;
+    }
+    matches!(&inst.src_operands[..],
+        [q, a, b, c, SassOperand::Immediate(8), SassOperand::Immediate(128)]
+        if [q, b, c].into_iter().all(is_predicate_true_operand)
+            && (is_predicate_true_operand(a) || carry_predicate(a, false).is_some()))
 }
 
 fn is_plop3_binary_lut(inst: &EnhancedSassInstruction) -> bool {
@@ -4558,8 +4774,8 @@ fn generic_form_problem(inst: &EnhancedSassInstruction) -> Option<String> {
         "LDG" => {
             let wide = has_modifier(inst, "64") || has_modifier(inst, "128");
             let strong = has_modifier(inst, "STRONG");
-            modifiers_within(inst, &["E", "U8", "S8", "U16", "S16", "32", "U32", "S32", "CONSTANT", "64", "128", "LTC128B", "EF", "STRONG", "SM", "GPU"])
-                && strong == (has_modifier(inst, "SM") ^ has_modifier(inst, "GPU"))
+            modifiers_within(inst, &["E", "U8", "S8", "U16", "S16", "32", "U32", "S32", "CONSTANT", "64", "128", "LTC128B", "EF", "STRONG", "SM", "GPU", "SYS"])
+                && ["SM", "GPU", "SYS"].iter().filter(|scope| has_modifier(inst, scope)).count() == usize::from(strong)
                 && !(strong && has_modifier(inst, "CONSTANT"))
                 && !(wide && (strong || has_modifier(inst, "EF")))
         }
@@ -4935,10 +5151,154 @@ fn integer_term(operand: &SassOperand, uniform: bool) -> Result<IntegerTerm, Str
     }
 }
 
+// Reuse PTX CC only within a fall-through pair. The low half also
+// materializes the SASS predicate for any subsequent live uses.
+fn adjacent_addc(prev: &EnhancedSassInstruction, curr: &EnhancedSassInstruction) -> Option<String> {
+    if prev.opcode != "IADD3"
+        || curr.opcode != "IADD3"
+        || prev.predicate.is_some()
+        || curr.predicate.is_some()
+        || !prev.modifiers.is_empty()
+        || modifier_list(curr) != ["X"]
+    {
+        return None;
+    }
+    let [p, _, a, b, _] = &prev.src_operands[..] else {
+        return None;
+    };
+    let [_, _, x, y, z, cin, off] = &curr.src_operands[..] else {
+        return None;
+    };
+    if carry_predicate(p, false)? != carry_predicate(cin, false)?
+        || static_predicate_value(off) != Some(false)
+        || !is_zero_register_operand(z)
+    {
+        return None;
+    }
+    iadd_carry_op(prev, "")?;
+    iadd_carry_op(curr, "")?;
+    let plain = |r| match integer_term(r, false).ok()? {
+        IntegerTerm::Plain(s) => Some(s),
+        _ => None,
+    };
+    plain(a)?;
+    plain(b)?;
+    Some(format!(
+        "addc.u32 {}, {}, {};",
+        plain_destination(curr, false).ok()?,
+        plain(x)?,
+        plain(y)?
+    ))
+}
+
+// Carry predicates are independent registers in SASS, not PTX's implicit CC.
+// Accept the two-addend form with a single carry-out, and extended adds that
+// consume up to two predicates but discard both outgoing carries.
+fn carry_predicate(op: &SassOperand, uniform: bool) -> Option<String> {
+    let r = match op {
+        SassOperand::Register(r)
+        | SassOperand::Predicate {
+            register: r,
+            negated: false,
+        } => r,
+        _ => return None,
+    };
+    if r.prefix != (if uniform { "UP" } else { "P" }) || r.number > 6 || r.component.is_some() {
+        return None;
+    }
+    Some(format_register(r))
+}
+
+fn iadd_carry_op(inst: &EnhancedSassInstruction, pred: &str) -> Option<String> {
+    let uniform = inst.opcode == "UIADD3";
+    let dst = plain_destination(inst, uniform).ok()?;
+    let discarded = |op: &SassOperand| matches!(op,SassOperand::Register(r) if r.prefix == if uniform {"UPT"} else {"PT"});
+    let value = |op| match integer_term(op, uniform).ok()? {
+        IntegerTerm::Plain(x) => Some(x),
+        _ => None,
+    };
+    let code = match (modifier_list(inst).as_slice(), inst.src_operands.as_slice()) {
+        ([], [p, q, a, b, c]) if discarded(q) && is_zero_register_operand(c) => {
+            // A predicated instruction must not change its own execution mask.
+            if inst.predicate.is_some() {
+                return None;
+            }
+            let flag = carry_predicate(p, uniform)?;
+            let lhs = value(a)?;
+            match integer_term(b,uniform).ok()? {
+                // -b is ~b + 1. The extra carry at b == 0 matters.
+                IntegerTerm::Neg(rhs) if is_zero_register_operand(a) =>
+                    format!("setp.eq.u32 {flag}, {rhs}, 0;\n    neg.s32 {dst}, {rhs};"),
+                IntegerTerm::Plain(rhs) if !matches!(b,SassOperand::Immediate(x) if *x<0) =>
+                    format!("add.cc.u32 {dst}, {lhs}, {rhs};\n    addc.u32 %cin0, 0, 0;\n    setp.ne.u32 {flag}, %cin0, 0;"),
+                _ => return None,
+            }
+        }
+        (["X"], [p, q, a, b, c, x, y]) if discarded(p) && discarded(q) => {
+            let mut setup = String::new();
+            let rhs = match integer_term(b, uniform).ok()? {
+                IntegerTerm::Plain(v) => v,
+                IntegerTerm::Not(v) => {
+                    setup.push_str(&format!("{pred}not.b32 %inv, {v};\n    "));
+                    "%inv".to_string()
+                }
+                _ => return None,
+            };
+            let mut add = vec![value(a)?, rhs, value(c)?];
+            for (i, op) in [x, y].into_iter().enumerate() {
+                match static_predicate_value(op) {
+                    Some(false) => continue,
+                    Some(true) => add.push("1".to_owned()),
+                    None => {
+                        let flag = carry_predicate(op, uniform)?;
+                        setup.push_str(&format!("{pred}selp.u32 %cin{i}, 1, 0, {flag};\n    "));
+                        add.push(format!("%cin{i}"));
+                    }
+                }
+            }
+            setup.push_str(&format!("{pred}add.u32 %sum, {}, {};", add[0], add[1]));
+            for v in &add[2..] {
+                if v != "0" {
+                    setup.push_str(&format!("\n    {pred}add.u32 %sum, %sum, {v};"));
+                }
+            }
+            format!("{setup}\n    {pred}mov.b32 {dst}, %sum;")
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{{\n    .reg .b32 %sum, %inv, %cin<2>;\n    {code}\n}}"
+    ))
+}
+
+// Both IMAD.WIDE.U32 and IMAD.HI.U32 take a 64-bit addend. The carry is
+// the overflow of the full product plus that addend, even for the high form.
+fn imad_carry_op(inst: &EnhancedSassInstruction) -> Option<String> {
+    let [flag, a, b, acc] = &inst.src_operands[..] else {
+        return None;
+    };
+    if inst.predicate.is_some() {
+        return None;
+    }
+    let p = carry_predicate(flag, false)?;
+    let dst = plain_destination(inst, false).ok()?;
+    let mut setup = String::new();
+    let c = wide_operand(acc, "%acc", "", &mut setup)?;
+    let x = format_register(plain_data_register(a)?);
+    let y = format_register(plain_data_register(b)?);
+    let write = match modifier_list(inst).as_slice() {
+        ["HI", "U32"] => format!("mov.b64 {{%lo, %hi}}, %sum;\n    mov.b32 {dst}, %hi;"),
+        ["WIDE", "U32"] => format!("mov.b64 {}, %sum;", pair_words(&inst.dest_operands[0])?),
+        _ => return None,
+    };
+    Some(format!("{{\n    .reg .b64 %acc, %product, %sum;\n    .reg .b32 %lo, %hi;\n{setup}    mul.wide.u32 %product, {x}, {y};\n    add.u64 %sum, %product, {c};\n    setp.lt.u64 {p}, %sum, %product;\n    {write}\n}}"))
+}
+
 /// IADD3 and UIADD3 without carry: d = a + b + c modulo 2^32, where each source
 /// may be negated (two's complement) or complemented. Carry-out predicates
-/// must be PT (UPT) and .X carry-in is not lowered.
+/// outside the special cases handled above must be PT (UPT).
 fn iadd3_exact_op(inst: &EnhancedSassInstruction, pred: &str) -> Result<String, String> {
+    if let Some(row)=iadd_carry_op(inst,pred) {return Ok(row);}
     let uniform = inst.opcode == "UIADD3";
     if !inst.modifiers.is_empty() {
         return Err(format!("{} modifiers {:?} (carry-in or wide forms) are not lowered", inst.opcode, modifier_list(inst)));
@@ -5465,10 +5825,8 @@ Function : kernel
         )
         .expect("SM120 ptxas follow-up bucket ops should lift");
 
-        // ISETP.GE.S64 compares the pairs R8:R9 and UR4:UR5; it used to
-        // become a 32-bit setp.ge.s32 on the low words and is now rejected.
-        let addresses: Vec<_> = result.diagnostics.iter().map(|d| d.address).collect();
-        assert_eq!(addresses, vec![Some(0x0)], "{:?}", result.diagnostics);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(result.ptx.contains("setp.ge.s64 %p0, %lo64, %hi64;"));
         assert!(!result.ptx.contains("setp.ge.s32 %p0, %r8, %ur4;"));
         assert!(result.ptx.contains("mov.u32 %r4, 0;"));
         // SHF.R.U64 keeps the low word of the 64-bit pair shifted right.

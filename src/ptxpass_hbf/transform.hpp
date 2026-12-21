@@ -12,6 +12,7 @@ struct CoverageManifest {
     std::uint64_t unsupported_instructions{0};
     std::uint64_t excluded_functions{0};
     std::vector<std::string> unsupported_opcodes;
+    bool tensor_map{false};
 };
 
 struct TransformRequest {
@@ -34,6 +35,10 @@ struct TransformRequest {
     // time each wait point would have waited and let the settle step apply
     // the launch's computed stall after the kernel (computed-stall variant).
     bool fast_consume_slack{false};
+    // Optional launch metadata for to_patch_kernel, from the Triton cache.
+    std::uint32_t triton_shared_bytes{0};
+    // Default slack only. Explicit timing choices never take the automatic path.
+    bool fast_auto_serial{false};
     // With fast_settle: the pool is behind the HBM cache. A claim calls
     // __hbfsim_settle_cache after its exchange and takes the entry it returns
     // (miss, hit, in-flight hit; include/hbfsim/fast_settle_cache.hpp); only
@@ -42,6 +47,12 @@ struct TransformRequest {
     bool fast_cache{false};
     // Use the same first-touch hook for logical-page lookup without caching.
     bool fast_interleaved{false};
+    // With fast_settle: the run maps capacity ranges on the FAST path
+    // (include/hbfsim/fast_capacity.hpp, HBFSIM_CAPACITY=1). Before each
+    // global load of a settle entry the address is translated to the frame
+    // of its page (src/ptxpass_hbf/capacity_emit.cpp); the first-touch claim
+    // keeps the logical address. Off: nothing of it is emitted.
+    bool fast_capacity{false};
     // With fast_settle: L2 eviction priority of loads that read a registered
     // (HBF) page: "" or "unchanged" (nothing emitted), "normal", "first",
     // "last" (createpolicy.fractional.L2::evict_<p> + .L2::cache_hint).
@@ -75,6 +86,7 @@ struct TransformRequest {
 };
 
 struct TransformResult {
+    bool auto_serial{false};
     std::string output_ptx;
     CoverageManifest coverage;
     bool modified{false};

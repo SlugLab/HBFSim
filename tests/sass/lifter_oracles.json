@@ -15,17 +15,15 @@
       "ptx_sha256": "8e442ab98fa75d49c94d9dd104ecef8818933c3caaebecafa949ee6d2f8ff034",
       "produced_by": "hmma lifter line, candidates v17 and v19",
       "status": "differs",
-      "reason": "One line differs: SEL.64 R18, R18, R30, !P0 at 0x2980. The oracle lowered it as a 32-bit selp, which leaves the high register of the pair unchanged; this lifter rejects the 64-bit select (norm line rule), so the instruction is reported unsupported. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: generic rows now carry explicit rounding (add.rn, mul.rn) and pass the exact form checks; the only lifter diagnostic is still SEL.64 at 0x2980. The kernel stays rejected (CUTLASS domain restriction, BAR/BSSY/BSYNC rows). Best-effort round: SEL.64 at 0x2980 gets the hmma v19 lowering, a 32-bit selp of the low registers as in the oracle (structural); the 12 BAR/BSSY/BSYNC rows and the CUTLASS domain restriction are listed as structural approximations; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "reason": "The former 32-bit SEL drops the high word. Select both words and restore explicit shared addressing for the tile loaded through a cvta.shared pointer. Assembly succeeds. Strict mode still requires launch-domain and synchronization evidence.",
       "strict": {
         "lifter_status": "REJECTED",
-        "rejected_rows": [
-          "0x2980"
-        ],
-        "current_ptx_sha256": "712bdcfdf4173712d77dff5638059d22ccc72c23bec5e5bf94c1609081c4f677"
+        "rejected_rows": [],
+        "current_ptx_sha256": "cf26216f1bdb2d0ed081b7f45c82724b96d2875fd5830e5fd0bb71e3f2cf5387"
       },
       "best_effort": {
         "lifter_status": "RECOVERED_APPROXIMATE",
-        "exact_rows": 803,
+        "exact_rows": 804,
         "rejected_rows": [],
         "approximate_rows": [
           [
@@ -87,16 +85,11 @@
             "0x31d0",
             "structural",
             "synchronization"
-          ],
-          [
-            "0x2980",
-            "structural",
-            "lowering"
           ]
         ],
         "kernel_level_approximations": 1,
         "ptxas": "PASSED",
-        "current_ptx_sha256": "a22142bcf8c9a4e773ec18d5314b50225d8766dfc5c33c088340b56a7e7b004e"
+        "current_ptx_sha256": "cf26216f1bdb2d0ed081b7f45c82724b96d2875fd5830e5fd0bb71e3f2cf5387"
       }
     },
     {
@@ -108,17 +101,15 @@
       "ptx_sha256": "06977cb1d5ea2369cf2e09b718b55633b1a9e5a24e89bea728537943f2821787",
       "produced_by": "hmma lifter line, candidate v19",
       "status": "differs",
-      "reason": "One line differs: SEL.64 R16, R16, R30, !P0 at 0x2360. The oracle lowered it as a 32-bit selp, which leaves the high register of the pair unchanged; this lifter rejects the 64-bit select (norm line rule), so the instruction is reported unsupported. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: generic rows now carry explicit rounding (add.rn, mul.rn) and pass the exact form checks; the only lifter diagnostic is still SEL.64 at 0x2360. The kernel stays rejected (CUTLASS domain restriction, BAR/BSSY/BSYNC rows). Best-effort round: SEL.64 at 0x2360 gets the hmma v19 lowering, a 32-bit selp of the low registers as in the oracle (structural); the 12 BAR/BSSY/BSYNC rows and the CUTLASS domain restriction are listed as structural approximations; ptxas assembles the PTX; RECOVERED_APPROXIMATE.",
+      "reason": "The former 32-bit SEL drops the high word. Select both words and restore explicit shared addressing for the tile loaded through a cvta.shared pointer. Assembly succeeds. Strict mode still requires launch-domain and synchronization evidence.",
       "strict": {
         "lifter_status": "REJECTED",
-        "rejected_rows": [
-          "0x2360"
-        ],
-        "current_ptx_sha256": "32f59ffb4c19de04925f382112420007512a04c283556e61572062f63de813f5"
+        "rejected_rows": [],
+        "current_ptx_sha256": "33bfb34452f511172e1feb7b30a2ecb36869c6a437bc78f03e83370719510a4c"
       },
       "best_effort": {
         "lifter_status": "RECOVERED_APPROXIMATE",
-        "exact_rows": 699,
+        "exact_rows": 700,
         "rejected_rows": [],
         "approximate_rows": [
           [
@@ -180,16 +171,11 @@
             "0x2ba0",
             "structural",
             "synchronization"
-          ],
-          [
-            "0x2360",
-            "structural",
-            "lowering"
           ]
         ],
         "kernel_level_approximations": 1,
         "ptxas": "PASSED",
-        "current_ptx_sha256": "97bd717823b6771875ce4ef19c9b1d6b9238c3c7df60415163dcf1ee9a2b3f97"
+        "current_ptx_sha256": "33bfb34452f511172e1feb7b30a2ecb36869c6a437bc78f03e83370719510a4c"
       }
     },
     {
@@ -362,51 +348,16 @@
       "ptx_sha256": "6b665a608393a1dd8ae8dace7e26dd7ac6f0102ee14ca0c06f3ed8ca2d323041",
       "produced_by": "norm lifter line, candidate v23; the runtime variant 2c65c7c5... is this file after a separate domain-restriction script",
       "status": "differs",
-      "reason": "One line differs: UISETP.NE.U32.AND UP0, UPT, UR4, URZ, UPT at 0x0030. The oracle writes the comparison operands swapped (0, %ur4) because UPT was not recognised as a static predicate; this lifter keeps the SASS order. The two are equal for NE. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: 31 rows are rejected by the lifter: 11 IADD3.X carry-in, 8 IADD3 with a carry-out predicate, 3 IMAD.HI.U32 pair forms, 2 SEL.64, 2 IMAD.WIDE, 2 ISETP.U64, 1 ISETP.S64, 1 I2F.U64.RP, 1 F2I.U64.TRUNC (before: 7). The kernel stays rejected. Best-effort round: 29 of the 31 rows get the pre-change or research-fork lowering (all structural: carries dropped, 64-bit select, comparisons and conversions as 32-bit); IMAD.WIDE.U32 with a carry-out predicate at 0x4790 and 0x4860 has no lowering in 98fa924 or the forks, so the kernel stays REJECTED.",
+      "reason": "Carry-producing IMAD and IADD3, their predicate consumers, and 64-bit register operations now keep both words, including the integer slow path. Assembly succeeds. Strict mode still requires launch-domain and synchronization evidence.",
       "strict": {
         "lifter_status": "REJECTED",
-        "rejected_rows": [
-          "0x200",
-          "0x230",
-          "0x4660",
-          "0x4670",
-          "0x4690",
-          "0x46a0",
-          "0x4700",
-          "0x4730",
-          "0x4760",
-          "0x4790",
-          "0x47b0",
-          "0x47c0",
-          "0x47d0",
-          "0x47f0",
-          "0x4810",
-          "0x4840",
-          "0x4860",
-          "0x4880",
-          "0x48a0",
-          "0x48b0",
-          "0x48d0",
-          "0x48f0",
-          "0x4910",
-          "0x4920",
-          "0x4940",
-          "0x4990",
-          "0x49b0",
-          "0x4a00",
-          "0x4a10",
-          "0x4a20",
-          "0x4a50"
-        ],
-        "current_ptx_sha256": "73661ba3c0540c814ab3f4f3bd97ab6934339a6a5d5248a0768fa44e357eed06"
+        "rejected_rows": [],
+        "current_ptx_sha256": "b4894245bd3cd6f902d7ae87108dd24e9b51175a2e8c18d6526bb2d42d3ec3d3"
       },
       "best_effort": {
-        "lifter_status": "REJECTED",
-        "exact_rows": 1254,
-        "rejected_rows": [
-          "0x4790",
-          "0x4860"
-        ],
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 1285,
+        "rejected_rows": [],
         "approximate_rows": [
           [
             "0x2b0",
@@ -542,156 +493,11 @@
             "0x50d0",
             "structural",
             "synchronization"
-          ],
-          [
-            "0x200",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x230",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4660",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4670",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4690",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x46a0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4700",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4730",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4760",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x47b0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x47c0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x47d0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x47f0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4810",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4840",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4880",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x48a0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x48b0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x48d0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x48f0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4910",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4920",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4940",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4990",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x49b0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4a00",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4a10",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4a20",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x4a50",
-            "structural",
-            "lowering"
           ]
         ],
         "kernel_level_approximations": 3,
         "ptxas": "PASSED",
-        "current_ptx_sha256": "a8ed9888a72073b079c597cc3950a370398da3ccca86ccf7eedaeec2596415a7"
+        "current_ptx_sha256": "b4894245bd3cd6f902d7ae87108dd24e9b51175a2e8c18d6526bb2d42d3ec3d3"
       }
     },
     {
@@ -814,27 +620,16 @@
       "ptx_sha256": "6819906256410e64b70f9b15c232fd3929e18ee3a0f8620901d5764ff8b04d22",
       "produced_by": "norm lifter line, an early candidate; the runtime variant c71f5c0a... is this file after a separate domain-restriction script",
       "status": "differs",
-      "reason": "The oracle comes from an early norm candidate: 64-bit uniform constant loads written as 32-bit moves of 0, IMAD.HI.U32 without the carry, inexact LEA. This lifter's output equals the norm line v23 output for this kernel. Closing braces of multi-line lowerings are indented (formatting only). Fail-closed round: 7 rows are rejected by the lifter: three LDCU.64 and one LDC from constant bank 4 (formerly written as mov 0), ISETP.GE.S64 at 0x1d0, LEPC and CALL (before: LEPC and CALL). The kernel stays rejected. Best-effort round: ISETP.GE.S64 at 0x1d0 is lowered as a 32-bit comparison and the four c[0x4] constant-bank loads as 0 or as a 32-bit load (structural); LEPC at 0x2d0 and CALL.ABS.NOINC at 0x2e0 have no lowering anywhere, and ptxas rejects the 64-bit loads written into 32-bit registers, so the kernel stays REJECTED.",
+      "reason": "Both words participate in the index bound check. The pinned member's LDC bank 4, LEPC and indirect CALL on failure become a CUDA __assertfail call with the original diagnostic arguments. Assembly succeeds. Strict mode still requires launch-domain and synchronization evidence.",
       "strict": {
         "lifter_status": "REJECTED",
-        "rejected_rows": [
-          "0x1d0",
-          "0x1f0",
-          "0x230",
-          "0x250",
-          "0x260",
-          "0x2d0",
-          "0x2e0"
-        ],
-        "current_ptx_sha256": "8154ca563368bd8ccc7b69ca7191df8c5ffaf75c8994e429c21914b1630c105d"
+        "rejected_rows": [],
+        "current_ptx_sha256": "bc448e67654e45da1b2bce8bee09d525f4025185b4fbe7d6fc1ab76df317c20f"
       },
       "best_effort": {
-        "lifter_status": "REJECTED",
-        "exact_rows": 125,
-        "rejected_rows": [
-          "0x2d0",
-          "0x2e0"
-        ],
+        "lifter_status": "RECOVERED_APPROXIMATE",
+        "exact_rows": 132,
+        "rejected_rows": [],
         "approximate_rows": [
           [
             "0x1b0",
@@ -855,36 +650,11 @@
             "0x740",
             "structural",
             "synchronization"
-          ],
-          [
-            "0x1d0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x1f0",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x230",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x250",
-            "structural",
-            "lowering"
-          ],
-          [
-            "0x260",
-            "structural",
-            "lowering"
           ]
         ],
         "kernel_level_approximations": 1,
-        "ptxas": "FAILED",
-        "current_ptx_sha256": "623a04ccf4bbfadc75e1549b61a666c2a5e99071b90e0defc2a916a66904c183"
+        "ptxas": "PASSED",
+        "current_ptx_sha256": "bc448e67654e45da1b2bce8bee09d525f4025185b4fbe7d6fc1ab76df317c20f"
       }
     },
     {

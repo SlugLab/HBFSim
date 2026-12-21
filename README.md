@@ -37,6 +37,15 @@ track fills across launches. Two clients can share a link to an HBF pool.
 See the [placement guide](docs/reference/placements.md) and [timing modes](docs/perf/fast-timing-modes.md).
 The [v1.0 release notes](docs/releases/v1.0.0.md) preserve the earlier measurements.
 
+## Changes since [v1.1](docs/releases/v1.1.0.md)
+
+- [FAST timing](docs/perf/fast-timing-modes.md#serialized-page-reads) automatically recognizes single-warp pointer chains such as C1. Check `serial_launches` to see how often the runtime selected this rule.
+- [Hybrid](docs/reference/hybrid.md) lets you choose the fraction of timing requests sent to MQSim. [FAST Capacity](docs/reference/capacity-fast.md) handles hits on eligible read-only file mappings on the GPU.
+- [TMA](docs/reference/tma.md) can overlap a tiled read with independent work in one CTA. The consumer waits for both the native barrier and modeled service.
+- [HBF Pool](docs/perf/shared-hbf-pool.md) can share one demand queue across GPUs on separate hosts over SSH. Each GPU keeps its own cache.
+- The [SASS workflow](scripts/sass_workflow.py) recovers observed entries with their original launch layouts and checks their outputs on the GPU before binding. See the [recovery guide](docs/reference/sass-recovery.md).
+- The standalone [HBF-IR prototype](tools/hbfir/README.md) instruments PTX and AMDGPU LLVM IR. AMD validation covers compilation and disassembly only.
+
 <details>
 <summary>v1.0 results and limitations</summary>
 
@@ -58,8 +67,8 @@ All measurements were taken on an NVIDIA RTX PRO 6000 Blackwell with CUDA 13.0.
 Known limits in v1.0:
 
 - For short requests at the model level, wall-clock time is bound by host work, so a 20 us delay overlaps host work.
-- TMA kernels are still refused at run time. The host-side TensorMap libraries and the PTX transform exist; the device side is not implemented.
-- `wait_stats_live_test`: T2 sits at its 0.5 ms wall-time bound (0.498-0.511 ms across runs) and fails intermittently; it runs in the expected-failure test wait_stats_synthetic_open together with T1, T3, T3b, T3c, T4 and T5b, whose helper-path counter definitions are open.
+- v1.0 refused TMA kernels at launch. The current [tiled read path](docs/reference/tma.md) supports a single CTA-local transfer.
+- The v1.0 synthetic wait test marked seven cases as expected failures. The current `wait_stats_synthetic` runs all cases and checks per-warp charges separately from kernel duration.
 - OLMoE scale and CUDA-graph capture were not tested in this release.
 
 </details>
@@ -100,13 +109,7 @@ HBFSim has the following four design goals:
 
 HBFSim is used to evaluate various questions on real LLM workloads, for example:
 
-- **Capacity split between HBM and HBF**: the organizational architecture of HBF and HBM is not settled yet. There are currently at least 4 architectures:
-  - a daisy-chain architecture in which HBM serves as a cache for HBF
-  - an architecture in which HBF and HBM sit side by side and take up GPU pins
-  - an all-HBF architecture
-  - an architecture that interleaves HBF and HBM
-
-  How to measure different architectures and different HBF-to-HBM capacity split ratios is one of the directions our simulator is working toward.
+- **Capacity split between HBM and HBF**. Compare [five placements](docs/reference/placements.md) and vary how much data resides in HBM. The first four place HBF on the package. HBF Pool models an external pool shared by clients.
 - **Data placement**: for weights and KV cache with different lifetimes, which to place on HBM and which to place on HBF.
 - **How HBF physical parameters in turn affect architecture settings**: the read/write latency of HBF, two orders of magnitude higher than that of HBM, puts LLM KV prefetching algorithms to a severe test. In addition, the number of HBF devices connected to one GPU, UCIe simulation, and page striping are also among our goals.
 - **Slowdown caused by temperature**: the temperature where the transistors sit inside the chip is higher than the temperature of the package surface.
@@ -118,7 +121,7 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 ## Key features
 
 - **Automatic PTX rewriting, no manual kernel changes**: HBFSim uses eBPF to intercept the GPU execution path and automatically rewrites supported PTX global loads/stores, with no need to modify CUDA kernels by hand one by one.
-- **SASS→PTX recovery for closed-source kernels (optional)**: lets closed-source precompiled kernels that lack PTX enter the same instrumentation flow as well. [Compile a PTX module, inline SASS or mixed CUDA fatbin](tools/sass_runtime/README.md#compile-a-ptx-or-mixed-kernel).
+- **SASS→PTX recovery for closed-source kernels (optional)**: instruments supported kernels that ship without PTX after they pass admission checks. [Compile a PTX module, inline SASS or mixed CUDA fatbin](tools/sass_runtime/README.md#compile-a-ptx-or-mixed-kernel).
 - **Registration by address, timing only for HBF addresses**: an application registers HBF address ranges through the [C API](include/hbfsim/api.h); unregistered addresses keep the native memory-access path and receive no injected HBF latency.
 - **Two modes, Timing-only and Capacity**: in Timing-only mode, data stays in GPU memory, and simulated latency is injected only for registered accesses. Capacity mode backs logical data with a file and holds resident pages in a bounded page cache in GPU memory, so that logical capacity beyond physical GPU memory can run; sparse accesses to a 110 GiB logical address range have been validated on a GPU with 98 GB of memory.
 - **Two timing backends**: `reference` hands requests to online MQSim, which uses a detailed media service model; `fast` computes timing locally on the GPU from the selected profile, avoiding a host round trip per request; a `hybrid` mode combines `reference` and `fast`.
@@ -287,11 +290,11 @@ The separate experimental device-future path requires `HBFSIM_ENABLE_TIMING_FUTU
 | **Timing-only** | Data stays in real GPU memory, and simulated latency is injected for registered accesses | Sensitivity to latency, bandwidth, and contention |
 | **Capacity** | A file backs the logical data, and a bounded page cache in GPU memory holds resident pages | Logical capacity beyond physical GPU memory, paging, and cache behavior |
 
-The two modes share address registration, coverage rules, and profiles. In Capacity mode, file mappings in the same context share one bounded page cache: a hit accesses a resident frame; on a miss, the host capacity service reads the exact page bytes from the backing file and counts a simulated media read; evicting a dirty page involves a write-back to the backing file and a simulated media program.
+File mappings in one context share a bounded HBM page cache. The host reads missing pages from the backing file. On the reference path, dirty evictions also incur a write-back and modeled program. See the [eviction and write limitations](docs/51-defect-review-and-fixes.md). The original 110 GiB sparse check did not exercise eviction.
 
-> **The Capacity eviction path still has known correctness problems:** a frame may be reused before the GPU finishes consuming the frame, and rewriting dirty pages in place also violates the sequential programming constraint of HBF. Experiments that involve eviction or writes should first check the [defect description](docs/51-defect-review-and-fixes.md) and the [fix plan](TODO.md#correctness-and-fidelity). The published 110 GiB sparse-access validation did not go through the eviction path.
+For [FAST Capacity](docs/reference/capacity-fast.md), set `HBFSIM_CAPACITY=1` and `HBFSIM_FAST_PROFILE` before PTX rewriting. Settle modules translate hits on the GPU. This requires a read-only mapping, a pool without modeled HBM caching or interleaving, and no capacity program obligations. Overlapping readers can temporarily pin extra frames. Size the frame pool for their combined working sets. A settle module rejects read-write mappings. The per-access helper routes Capacity requests to the MQSim service.
 
-Runtime prefetching is separate from the current default path: the repository has an offline prefetch-sensitivity model, built through `HBFSIM_ENABLE_EVAL_TOOLS`. For architecture-pool profiles, the launch gate exports `hbfsim_prefetch_async`, which reserves pool bandwidth and fills the modeled HBM cache for a registered span ([architecture pools](docs/reference/arch-pools.md)); the vLLM adapter in `adapters/vllm/arch_placement.py` selects experts to prefetch when a policy is enabled. For details of capacity translation, see the [Capacity design](docs/skills/07-capacity-address-translation.md).
+For timing ranges behind a modeled HBM cache, [`hbfsim_prefetch_async`](include/hbfsim/prefetch.h) reserves bandwidth on misses and records when each fill completes. Demand reads wait only for the remaining time. Prefetch does not fill Capacity frames or use the shared demand queue. The offline sensitivity model is a separate build option (`HBFSIM_ENABLE_EVAL_TOOLS`).
 
 ### 4. Timing backends: the detailed reference path and the GPU-local fast path
 
@@ -303,9 +306,9 @@ HBFSim uses **MQSim as a flash media model, not as a model of the SSD host softw
 | `fast` | Computes timing locally on the GPU from the selected profile, avoiding a host round trip per request |
 | `hybrid` | Routes a fraction of timing requests through Comprehensive (MQSim) and the rest through the Fast helper |
 
-Use `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1` in the vLLM launcher to send one in ten requests to MQSim from the start. The [Hybrid guide](docs/reference/hybrid.md) covers the seed, C API, counters and a small runnable check.
+Use `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1` in the vLLM launcher to send one in ten timing requests to MQSim after warp grouping. See [Hybrid timing](docs/reference/hybrid.md) for the seed and request counters.
 
-**Capacity mode always uses the reference path.** The parameters of `fast` are determined by the profile: synthetic profiles are for hypothetical sweeps, whereas `cd8p-vmem-p50` comes from a calibration curve of a measured software path, and synthetic profiles must not be confused with `cd8p-vmem-p50`. [Backend implementation and experiments](docs/proofs/2026-08-11-hybrid-complete.md)
+Synthetic FAST profiles support hypothetical sweeps. `cd8p-vmem-p50` uses a measured software calibration curve. See the [backend experiments](docs/proofs/2026-08-11-hybrid-complete.md).
 
 The optional **UCIe backend for multiple HBF devices** (called multistack in the code and configuration) simulates one GPU connected to multiple HBF devices; the backend further models AXI read transfers, page striping across HBF devices, request coalescing, and independent service limits, with one MQSim worker per HBF device. The UCIe backend is enabled with `HBFSIM_ENABLE_UCIE=ON`, is currently a read-only interface, and has completed CPU-side validation. [UCIe documentation](docs/ucie/README.md) · [v0.1.1 release notes](docs/releases/v0.1.1.md)
 
@@ -313,7 +316,7 @@ The optional **UCIe backend for multiple HBF devices** (called multistack in the
 
 The optional **EQ3 module** connects junction temperature, service policy, data retention deadlines, and refresh. Temperature is not just a column at the end of a report: temperature affects the sustainable service rate and also shortens data retention deadlines; the refresh performed to retain data in turn adds read/write traffic and maintenance overhead.
 
-EQ3 simulates the heat inside a package where one GPU connects to multiple memory devices: each of the four topology configurations under [`configs/eq3_thermal/topologies/`](configs/eq3_thermal/topologies/) places 8 memory devices (HBM or HBF devices) around one GPU, matching the four architectures listed under [design goal 4](#question), with HBF devices that are 8-Hi (8 NAND dies stacked inside one HBF device) or 16-Hi. The parameters of the four topologies are assumed values, and the thermal resistances and capacitances are uncalibrated test values.
+EQ3 simulates the heat inside a package where one GPU connects to multiple memory devices: each of the four topology configurations under [`configs/eq3_thermal/topologies/`](configs/eq3_thermal/topologies/) places 8 memory devices (HBM or HBF devices) around one GPU, covering the four on-package [placements](#question), with HBF devices that are 8-Hi (8 NAND dies stacked inside one HBF device) or 16-Hi. The parameters of the four topologies are assumed values, and the thermal resistances and capacitances are uncalibrated test values.
 
 EQ3 records service and maintenance statistics and increments a wear count on each successful erase; there is currently no lifetime model for outputting MTBF. For the module design, how to enable the module, and validation records, see the [EQ3 thermal documentation](docs/eq3_thermal/README.md) and the [system thermal experiments](experiments/eq3_system_thermal/README.md).
 
@@ -411,7 +414,7 @@ Use each result within the scope of its experiment: **the fast-path speedup is a
 
 **Thermal behavior.** The -8.10% in the table above comes from a comparison of cold and hot exclusive matrix-multiply runs; another experiment, with a matrix multiply running concurrently with fio, gave -3.72%, and the thermal configuration uses the -3.72% figure. The -8.10% and -3.72% figures correspond to different run conditions and should not substitute for each other. [Related record](docs/proofs/2026-08-11-hybrid-complete.md)
 
-**End-to-end performance.** The evaluation records of the current public `main` have not yet verified complete prefill/decode latency or TPOT, so the run times in the table above cannot be read directly as end-to-end inference predictions on HBF. [Evaluation scope](docs/eval/capacity_qwen3_30b_a3b.md)
+**End-to-end performance.** The table reports simulator run times. It does not break down prefill, decode or time per output token. [Evaluation scope](docs/eval/capacity_qwen3_30b_a3b.md)
 
 </details>
 

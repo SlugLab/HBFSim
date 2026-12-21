@@ -105,6 +105,12 @@ def make_test(entry, roots):
             with tempfile.TemporaryDirectory() as scratch:
                 rc, ptx, report = lift(LIFTER, source, entry['kernel'], entry.get('sm', 'sm_120'), scratch,
                                        mode == 'strict')
+                if entry['name'].startswith('cutlass_bf16_') and mode == 'best_effort':
+                    self.assertIn('cvta.to.shared.u64', ptx.read_text())
+                    self.assertNotIn(' ld.u32 ', ptx.read_text())
+                if entry['name'] == 'embedding_index_select_small' and mode == 'best_effort':
+                    self.assertIn("call.uni __assertfail,", ptx.read_text(),
+                                  "the indirect tensor bounds assertion must survive lifting")
                 runs[mode] = (rc, sha256(ptx), body_instructions(ptx.read_text()), report)
         rc, digest, count, diagnostics = runs['strict']
         RESULTS.append((entry['name'], digest == entry['ptx_sha256'], digest, rc, count,

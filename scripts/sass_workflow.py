@@ -8,15 +8,16 @@ Steps (each is also a subcommand, run in this order):
             HBFSIM_SASS_DISCOVERY_DIR=DIR/discovery: the agent saves every
             module image without PTX as <sha256>.bin and lists the kernels
             looked up and launched without a binding in discovery.jsonl.
-  recover   run tools/sass_runtime/instrument.py --runtime-out on every saved
+  recover   for recorded cases, recover each observed entry separately.
+            Without cases, run instrument.py --runtime-out on every saved
             image: the lifter recovers PTX, the HBF pass checks it, and the
             runtime files (recovered PTX, recovered-variants.json) are written.
   admit     run tools/sass_runtime/admission.py for every recovered kernel
             that has a recorded launch in CASES.json (the format of
             tests/sass/admission_cases.json; a case names the kernel and,
             optionally, image_sha256): original kernel from the saved image,
-            recovered kernel from its PTX, byte-for-byte comparison. Needs
-            the GPU; run the command under the GPU lock.
+            recovered kernel from its PTX, exact comparison unless a BF16
+            output explicitly permits one ULP. Run under the GPU lock.
   stage     collect the recovered PTX files and one recovered-variants.json
             with the admission results in DIR/stage.
   run       run the program with HBFSIM_ENABLE_SASS_LIFTER=1 and
@@ -101,7 +102,10 @@ def discover(work, command):
         'coverage': coverage_counts(out / 'coverage.jsonl')})
 
 
-def recover(work, build_dir):
+def recover(work, build_dir, cases_path=None, ptxas='ptxas'):
+    cases = json.loads(Path(cases_path).read_text())['cases'] if cases_path else []
+    seen = {(r['image_sha256'], r['kernel']) for r in read_jsonl(work / 'discovery/discovery.jsonl')
+            if r.get('event') in ('function', 'unmodeled_launch')}
     out = work / 'recover'
     if out.exists():
         shutil.rmtree(out)
@@ -111,6 +115,13 @@ def recover(work, build_dir):
         sha = image.stem
         target = out / sha
         target.mkdir()
+        if cases and seen:
+            import recorded_recovery
+            selected = {c['kernel'] for c in cases if c.get('image_sha256', sha) == sha
+                        and (sha, c['kernel']) in seen}
+            if selected:
+                rows.append(recorded_recovery.recover(image, target, build_dir, selected, ptxas))
+            continue
         env = dict(os.environ, HBFSIM_BUILD_DIR=str(build_dir))
         result = subprocess.run([sys.executable, '-B', str(RUNTIME / 'instrument.py'), str(image),
                                  '-o', str(target / 'instrumented'), '--runtime-out', str(target / 'runtime')],
@@ -155,7 +166,7 @@ def annotate_variant(runtime, variant, cases):
     return variant
 
 
-def admit(work, cases_path, ptxas):
+def admit(work, cases_path, ptxas, build_dir):
     out = work / 'admit'
     if out.exists():
         shutil.rmtree(out)
@@ -170,11 +181,20 @@ def admit(work, cases_path, ptxas):
         for index, variant in enumerate(manifest['variants']):
             selected = [c for c in cases if c['kernel'] == variant['kernel']
                         and c.get('image_sha256', variant['source_image_sha256']) == variant['source_image_sha256']]
+            variant.pop('admission', None)
             variant = manifest['variants'][index] = annotate_variant(runtime, variant, selected)
             variants_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
             row = {'kernel': variant['kernel'], 'image_sha256': variant['source_image_sha256'],
                    'cases': len(selected)}
             rows.append(row)
+            if selected:
+                import recorded_recovery
+                try:
+                    recorded_recovery.check_rewrite(runtime, variant, build_dir,
+                                                    out / f'{runtime.parent.name}-{index}.pass.json')
+                except (ValueError, OSError) as error:
+                    row['errors'] = [str(error)]
+                    continue
             for case in selected:
                 case_file = out / f"{case['name']}.case.json"
                 result_file = out / f"{case['name']}.admission.json"
@@ -264,9 +284,9 @@ def main(argv=None):
         if step == 'discover':
             report[step] = discover(work, command)
         elif step == 'recover':
-            report[step] = recover(work, args.build_dir.absolute())
+            report[step] = recover(work, args.build_dir.absolute(), args.cases, args.ptxas)
         elif step == 'admit':
-            report[step] = admit(work, args.cases, args.ptxas)
+            report[step] = admit(work, args.cases, args.ptxas, args.build_dir.absolute())
         elif step == 'stage':
             report[step] = stage(work)
         else:

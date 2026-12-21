@@ -68,6 +68,58 @@ int main()
     unsetenv("HBFSIM_COMPREHENSIVE_RATIO");
     unsetenv("HBFSIM_FAST_IMPL");
     unsetenv("HBFSIM_FAST_PROFILE");
+
+    // FAST capacity (docs/reference/capacity-fast.md): with HBFSIM_CAPACITY=1
+    // the automatic choice takes the helper where the capacity translation is
+    // not built (a pool behind the HBM cache, an interleaved pool) or the
+    // reference path is needed (program obligations); capacity ranges then
+    // take the reference path. HBFSIM_FAST_IMPL=settle is kept.
+    {
+        const fi::Choice cached{true, "", true, false};
+        const fi::Choice striped{true, "", false, true};
+        const fi::Choice plain{true, "", false, false};
+        CHECK(!fi::capacity_fallback(cached, nullptr, "1", nullptr).settle);
+        CHECK(fi::capacity_fallback(cached, nullptr, "1", nullptr).reason ==
+              std::string{"capacity_on_cached_pool"});
+        CHECK(!fi::capacity_fallback(cached, "auto", "1", nullptr).cache);
+        CHECK(fi::capacity_fallback(striped, "", "1", nullptr).reason ==
+              std::string{"capacity_on_interleaved_pool"});
+        CHECK(fi::capacity_fallback(cached, nullptr, nullptr, nullptr).settle);
+        CHECK(fi::capacity_fallback(cached, nullptr, "0", nullptr).settle);
+        CHECK(fi::capacity_fallback(cached, "settle", "1", nullptr).settle);
+        CHECK(fi::capacity_fallback(cached, "settle", "1", nullptr).cache);
+        CHECK(fi::capacity_fallback(plain, nullptr, "1", nullptr).settle);
+        CHECK(!fi::capacity_fallback(plain, nullptr, "1", "1").settle);
+        CHECK(fi::capacity_fallback(plain, nullptr, "1", "1").reason ==
+              std::string{"capacity_program_obligations"});
+        CHECK(fi::capacity_fallback(plain, nullptr, "1", "0").settle);
+        CHECK(fi::capacity_fallback(plain, "settle", "1", "1").settle);
+        const fi::Choice helper{false, "requested"};
+        CHECK(fi::capacity_fallback(helper, "helper", "1", "1").reason == std::string{"requested"});
+        CHECK(fi::capacity_fallback_reason("capacity_on_cached_pool"));
+        CHECK(fi::capacity_fallback_reason("capacity_program_obligations"));
+        CHECK(!fi::capacity_fallback_reason("hbm_cache"));
+        CHECK(!fi::capacity_fallback_reason(nullptr));
+        // The process's choice.
+        const auto a1 = std::string(HBFSIM_SOURCE_DIR) + "/configs/profiles/arch/a1.json";
+        const auto a3 = std::string(HBFSIM_SOURCE_DIR) + "/configs/profiles/arch/a3.json";
+        const auto a4i = std::string(HBFSIM_SOURCE_DIR) + "/configs/profiles/arch/a4-interleaved.json";
+        setenv("HBFSIM_CAPACITY", "1", 1);
+        setenv("HBFSIM_FAST_PROFILE", a1.c_str(), 1);
+        CHECK(!fi::choose_from_environment().settle);
+        CHECK(fi::choose_from_environment().reason == std::string{"capacity_on_cached_pool"});
+        setenv("HBFSIM_FAST_PROFILE", a4i.c_str(), 1);
+        CHECK(fi::choose_from_environment().reason == std::string{"capacity_on_interleaved_pool"});
+        setenv("HBFSIM_FAST_PROFILE", a3.c_str(), 1);
+        CHECK(fi::choose_from_environment().settle);
+        setenv("HBFSIM_FAST_PROFILE", a1.c_str(), 1);
+        setenv("HBFSIM_FAST_IMPL", "settle", 1);
+        CHECK(fi::choose_from_environment().settle && fi::choose_from_environment().cache);
+        unsetenv("HBFSIM_FAST_IMPL");
+        unsetenv("HBFSIM_CAPACITY");
+        CHECK(fi::choose_from_environment().settle && fi::choose_from_environment().cache);
+        unsetenv("HBFSIM_FAST_PROFILE");
+    }
     // Profiles it does not model: no pools (the legacy single channel of the
     // flash profile), no charge filter.
     CHECK(refusal("configs/profiles/hbf-flash-application16k-2tib.json") == "no_architecture_pools");

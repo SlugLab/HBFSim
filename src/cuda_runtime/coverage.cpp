@@ -1,7 +1,7 @@
 #include "hbfsim/coverage.hpp"
 
 #include <json.hpp>
-#include <openssl/sha.h>
+#include "../ptxpass_hbf/ptx_hash.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -43,9 +43,7 @@ std::string future_contract_json(const std::string& original_sha256,
 
 std::string future_contract_identity(const std::string& contract)
 {
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(contract.data()),contract.size(),digest);
-    return hex_id({}, digest);
+    return hex_id({}, ptx::sha256(contract));
 }
 
 std::string future_kernel_contract_symbol(const std::string& kernel)
@@ -207,6 +205,7 @@ ModuleManifest module_manifest_from_json(const std::string& text)
         .instrumented = json.value("instrumented", false),
         .cubin_only = json.value("cubin_only", false),
     };
+    manifest.tensor_map = json.value("tensor_map", false);
     for (const auto& parameter :
          json.value("parameters", nlohmann::json::array())) {
         ParameterMetadata metadata{
@@ -605,10 +604,16 @@ GateDecision CoverageGate::check_launch(const KernelLaunch& launch) const
         }
     }
     const bool has_hbf = launch_policy != RangePolicy::None;
-    const bool strict_timing = strict_instrumentation_policy() &&
+    // The argument names a descriptor, which can point anywhere in the
+    // registered weights. Only the device issue knows its effective address.
+    const bool tensor = manifest && manifest->tensor_map && !ranges_.empty();
+    if (tensor && std::ranges::any_of(ranges_, [](const AddressRange& r) {
+        return r.policy == RangePolicy::CapacityUnbacked;
+    })) return rejected(launch, "unsupported_tma_capacity");
+    const bool strict_timing = tensor || (strict_instrumentation_policy() &&
         std::ranges::any_of(ranges_, [](const AddressRange& range) {
             return range.policy == RangePolicy::TimingBacked;
-        });
+        }));
     RangePolicy aggregate_policy = RangePolicy::None;
     if (opaque_aggregate && !ranges_.empty()) {
         aggregate_policy = std::ranges::any_of(

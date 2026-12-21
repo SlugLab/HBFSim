@@ -2,6 +2,7 @@
 #include "scoped_aux_range.hpp"
 #include "manifest_tail.hpp"
 #include "launch_hooks.hpp"
+#include "device_tensormap.hpp"
 #include "prefetch_entry.hpp"
 #include <algorithm>
 #include "hbfsim/coverage.hpp"
@@ -1493,6 +1494,62 @@ int eval_abort() noexcept
     } catch (...) { return -9; }
 }
 
+// Each transformed module has an append-only descriptor table. Publish the
+// count last, after the descriptor bytes are visible to the launching stream.
+struct TmaBinding {
+    CUdeviceptr address;
+    std::uint32_t count;
+};
+std::mutex tma_mutex;
+std::map<CUmodule, TmaBinding> tma_modules;
+std::atomic<bool> has_tma_modules{false};
+
+void forget_tma(CUmodule module)
+{
+    if (!has_tma_modules.load()) return;
+    std::lock_guard lock(tma_mutex);
+    tma_modules.erase(module);
+    has_tma_modules.store(!tma_modules.empty());
+}
+
+bool refresh_tma(CUmodule module) noexcept
+{
+    using namespace hbfsim::host_service;
+    using copy_type = CUresult (*)(CUdeviceptr, const void*, std::size_t);
+    static auto copy = reinterpret_cast<copy_type>(driver_symbol("cuMemcpyHtoD_v2"));
+    try {
+        std::lock_guard lock(tma_mutex);
+        auto it = tma_modules.find(module);
+        if (it == tma_modules.end()) return true;
+        auto& binding = it->second;
+        const auto domain = current_cuda_domain();
+        if (!domain || !copy) return false;
+        const auto records = hbfsim::global_tensormap_registry().records_after(
+            domain->context, domain->device, binding.count);
+        if (records.empty()) return true;
+        if (records.size() > kTensorMapCapacity - binding.count) return false;
+        struct alignas(64) Table { std::byte data[tensormap_table_bytes()]; };
+        auto table = std::make_unique<Table>();
+        TensorMapTableView view(table->data, sizeof(table->data));
+        if (!view.initialize()) return false;
+        auto* header = view.header();
+        header->tensormap_count = binding.count;
+        header->tensormap_publication_generation = binding.count;
+        hbfsim::runtime::DeviceTensorMapTable publisher(view);
+        for (const auto& record : records)
+            if (!record.fenced || !publisher.publish(record)) return false;
+        const auto offset = sizeof(*header) + binding.count * sizeof(SharedTensorMapSlot);
+        if (copy(binding.address + offset, table->data + offset,
+                 records.size() * sizeof(SharedTensorMapSlot)) != CUDA_SUCCESS ||
+            copy(binding.address + offsetof(SharedTensorMapTableHeader, tensormap_count),
+                 &header->tensormap_count, sizeof(binding.count)) != CUDA_SUCCESS) return false;
+        binding.count = header->tensormap_count;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool initialize_module_control(hbfsim::ModuleHandle raw_module,
                                std::uintptr_t control_alias,
                                std::uint64_t generation, void*) noexcept
@@ -1521,6 +1578,16 @@ bool initialize_module_control(hbfsim::ModuleHandle raw_module,
         return false;
     }
     if (control_alias != 0) {
+        CUdeviceptr maps = 0;
+        std::size_t bytes = 0;
+        if (get_global(&maps, &bytes, module, "__hbfsim_tma_maps") == CUDA_SUCCESS &&
+            bytes == hbfsim::host_service::tensormap_table_bytes()) {
+            try {
+                std::lock_guard lock(tma_mutex);
+                tma_modules.insert_or_assign(module, TmaBinding{maps, 0});
+                has_tma_modules.store(true);
+            } catch (...) { return false; }
+        }
         // Publish generation before alias. A failed second write leaves the
         // dereference-enabling alias at zero; best-effort generation rollback
         // keeps diagnostics clean but is not required for safety.
@@ -1535,6 +1602,7 @@ bool initialize_module_control(hbfsim::ModuleHandle raw_module,
             return false;
         }
     } else {
+        forget_tma(module);
         // Invalidate the alias first. Even if clearing generation fails, the
         // module can no longer dereference the retiring control mapping.
         if (copy(alias_address, &control_alias, sizeof(control_alias)) !=
@@ -1549,6 +1617,7 @@ bool initialize_module_control(hbfsim::ModuleHandle raw_module,
 
 void erase_module_identity(hbfsim::ModuleHandle module, void*) noexcept
 {
+    forget_tma(reinterpret_cast<CUmodule>(module));
     module_identities().erase(module);
 }
 
@@ -1717,6 +1786,7 @@ void erase_module_state(hbfsim::ModuleHandle module, void* state) noexcept
 
 void erase_context_state(std::uintptr_t cuda_context) noexcept
 {
+    hbfsim::global_tensormap_registry().erase_context(cuda_context);
     access_erase_context(cuda_context);
     timing_bindings().erase_context(cuda_context, erase_module_state,
                                     nullptr);
@@ -1724,6 +1794,7 @@ void erase_context_state(std::uintptr_t cuda_context) noexcept
 
 void erase_unbound_device_state(int device_ordinal) noexcept
 {
+    hbfsim::global_tensormap_registry().erase_device(device_ordinal);
     access_erase_device(device_ordinal);
     timing_bindings().erase_unbound_device(
         device_ordinal, erase_module_state, nullptr);
@@ -1779,8 +1850,7 @@ load_prefetch_module(const CudaDomain& domain) noexcept
             return std::nullopt;
         }
         CUfunction clock = nullptr;
-        if (std::getenv("HBFSIM_FAST_SERIAL_KERNEL"))
-            (void)get_function(&clock, module, "__hbfsim_serial_clock_v1");
+        (void)get_function(&clock, module, "__hbfsim_serial_clock_v1");
         const hbfsim::prefetch::LoadedModule loaded{
             .module = reinterpret_cast<std::uintptr_t>(module),
             .function = reinterpret_cast<std::uintptr_t>(function),
@@ -1882,6 +1952,11 @@ hbfsim::GateDecision require_timing_binding(hbfsim::GateDecision decision,
     static auto get_module=reinterpret_cast<get_module_type>(driver_symbol("cuFuncGetModule"));
     CUmodule module=nullptr;
     const bool known=function && get_module && get_module(&module,function)==CUDA_SUCCESS && module;
+    if (decision.allowed && known && has_tma_modules.load() && !refresh_tma(module)) {
+        decision.allowed = false;
+        decision.reason = "tensormap_binding_unavailable";
+        return decision;
+    }
     if ((known && timing_bindings().future_module(module_handle(module))) ||
         (!known && timing_bindings().future_unit_observed())) {
         decision.allowed=false;
@@ -2955,6 +3030,24 @@ driver_launch_type next_launch()
     return reinterpret_cast<driver_launch_type>(direct ? direct : dlsym(RTLD_NEXT, name));
 }
 
+// The pass exports this tag only for entries with a verified backedge.
+// Query the live module, so a recycled function handle cannot retain a tag.
+bool has_serial_loop(CUfunction function)
+{
+    using module_type = CUresult (*)(CUmodule*, CUfunction);
+    using global_type = CUresult (*)(CUdeviceptr*, std::size_t*, CUmodule, const char*);
+    static auto get_module = reinterpret_cast<module_type>(driver_symbol("cuFuncGetModule"));
+    static auto get_global = reinterpret_cast<global_type>(driver_symbol("cuModuleGetGlobal_v2"));
+    CUmodule module = nullptr;
+    CUdeviceptr address = 0;
+    std::size_t size = 0;
+    function = canonical_function(function);
+    if (!get_module || !get_global || !function || get_module(&module, function) != CUDA_SUCCESS)
+        return false;
+    const auto tag = "__hbfsim_auto_serial_" + function_name(function);
+    return get_global(&address, &size, module, tag.c_str()) == CUDA_SUCCESS && size == 4;
+}
+
 CUresult driver_launch(const char* symbol, CUfunction function,
                        unsigned int grid_x, unsigned int grid_y,
                        unsigned int grid_z, unsigned int block_x,
@@ -2995,26 +3088,33 @@ CUresult driver_launch(const char* symbol, CUfunction function,
     std::unique_lock<std::mutex> serial_guard;
     std::optional<hbfsim::prefetch::LoadedModule> marker;
     std::optional<CudaDomain> domain;
-    if (!serial.empty() && function_name(function) == serial) {
-        if (stream || std::strcmp(symbol, "cuLaunchKernel") != 0 ||
-            grid_x != 1 || grid_y != 1 || grid_z != 1 ||
-            block_x > 32 || block_y != 1 || block_z != 1)
-            return finish(CUDA_ERROR_NOT_SUPPORTED);
+    const bool eligible = !stream && std::strcmp(symbol, "cuLaunchKernel") == 0 &&
+                          grid_x == 1 && grid_y == 1 && grid_z == 1 &&
+                          block_x && block_x <= 32 && block_y == 1 && block_z == 1;
+    const bool requested = !serial.empty() && function_name(function) == serial;
+    static const bool use_default = !std::getenv("HBFSIM_FAST_CONSUME") &&
+                                    !std::getenv("HBFSIM_FAST_SERIAL_KERNEL") &&
+                                    std::getenv("HBFSIM_FAST_PROFILE");
+    if (requested && !eligible) return finish(CUDA_ERROR_NOT_SUPPORTED);
+    if (requested || (eligible && use_default && has_serial_loop(function))) {
         serial_guard = std::unique_lock<std::mutex>(serial_submissions);
         domain = current_cuda_domain();
-        if (!domain) return finish(CUDA_ERROR_INVALID_CONTEXT);
-        marker = prefetch_modules().find(domain->context);
-        if (!marker) marker = load_prefetch_module(*domain);
-        if (!marker || !marker->clock) return finish(CUDA_ERROR_NOT_SUPPORTED);
+        if (domain) {
+            marker = prefetch_modules().find(domain->context);
+            if (!marker) marker = load_prefetch_module(*domain);
+        } else if (requested) {
+            return finish(CUDA_ERROR_INVALID_CONTEXT);
+        }
     }
     auto launch_guard = runtime_gate().launch_guard();
-    if (marker) {
-        if (!timing_bindings().ready_for_active(marker->module, domain->context, domain->device))
-            return finish(CUDA_ERROR_NOT_SUPPORTED);
+    if (marker && marker->clock &&
+        timing_bindings().ready_for_active(marker->module, domain->context, domain->device)) {
         static auto submit = reinterpret_cast<driver_launch_type>(driver_symbol("cuLaunchKernel"));
         if (!submit || submit(reinterpret_cast<CUfunction>(marker->clock),
                 1, 1, 1, 1, 1, 1, 0, stream, nullptr, nullptr) != CUDA_SUCCESS)
             return finish(CUDA_ERROR_LAUNCH_FAILED);
+    } else if (requested) {
+        return finish(CUDA_ERROR_NOT_SUPPORTED);
     }
     FutureGeometryScope geometry(
         {{grid_x, grid_y, grid_z}, {block_x, block_y, block_z}});
@@ -4541,6 +4641,17 @@ extern "C" int hbfsim_bind_original_cuda_function(
     return inserted || found->second == patched ? 0 : -1;
 }
 
+// A driver may reuse the address of a function after its image is unloaded.
+extern "C" void hbfsim_unbind_original_cuda_function(
+    CUfunction original, CUfunction patched) noexcept
+{
+    std::lock_guard lock(function_alias_mutex());
+    auto& aliases = function_aliases();
+    const auto found = aliases.find(original);
+    if (found != aliases.end() && found->second == patched)
+        aliases.erase(found);
+}
+
 extern "C" int hbfsim_approve_original_cuda_function(
     CUfunction function, void** parameters, void** extra) noexcept
 {
@@ -4666,6 +4777,7 @@ extern "C" CUresult cuModuleUnload(CUmodule module)
     const auto result = original(module);
     if (result == CUDA_SUCCESS) {
         access_untrack_module(module);
+        forget_tma(module);
         module_identities().erase(module_handle(module));
         timing_bindings().erase(module_handle(module));
     }
@@ -4918,6 +5030,10 @@ void* interposed_wrapper_address(const char* symbol, bool per_thread)
          wrapper_address(&cuGraphLaunch_ptsz)},
         {"cuGraphLaunch_ptsz", wrapper_address(&cuGraphLaunch_ptsz),
          wrapper_address(&cuGraphLaunch_ptsz)},
+#ifdef HBFSIM_TMA_INTERPOSE
+        {"cuTensorMapEncodeTiled", wrapper_address(&cuTensorMapEncodeTiled), nullptr},
+        {"cuTensorMapReplaceAddress", wrapper_address(&cuTensorMapReplaceAddress), nullptr},
+#endif
         {"cuModuleLoadDataEx", wrapper_address(&cuModuleLoadDataEx), nullptr},
         {"cuModuleUnload", wrapper_address(&cuModuleUnload), nullptr},
         {"cuCtxDestroy", wrapper_address(&cuCtxDestroy), nullptr},

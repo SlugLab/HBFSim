@@ -93,3 +93,40 @@ def annotate_pointers(ptx, kernel, pointer_offsets):
         raise ValueError('pointer offsets could not be applied')
     start, end = match.span(2)
     return ptx[:start] + text + ptx[end:]
+
+
+def restore_layout(ptx, kernel, layout):
+    """Keep unused ABI slots so the gate can inspect the original argument list.
+
+    A split aggregate uses the launcher's byte map instead. All bytes read
+    by the lifted PTX must be present in the packed original arguments.
+    """
+    entry = next(m for m in ENTRY.finditer(ptx) if m[1] == kernel)
+    rows = byte_map(ptx, kernel)
+    used = {(r['source_offset'], r['bytes']): decl[0]
+            for r, decl in zip(rows, PARAM.finditer(entry[2]))}
+    if any(size > 8 for _, size in layout):
+        # The lifter may read two adjacent u32 fields as one u64, or omit
+        # unused bytes at the end of a structure. Never read inter-field padding.
+        if len(used) != len(rows) or any(
+                not any(start <= byte < start + width for start, width in layout)
+                for offset, size in used for byte in range(offset, offset + size)):
+            raise ValueError('aggregate parameter map references missing bytes')
+        return ptx
+    if len(used) != len(rows) or not set(used).issubset(layout):
+        raise ValueError('recovered fields do not match the binary parameter layout')
+    declarations = []
+    for index, field in enumerate(layout):
+        if field in used:
+            declarations.append(used[field])
+        elif field[1] in (1, 2, 4, 8):
+            declarations.append(f'.param .u{field[1] * 8} unused_scalar_{index}')
+        else:
+            raise ValueError('cannot restore an omitted aggregate')
+    start, end = entry.span(2)
+    text = ptx[:start] + '\n    ' + ',\n    '.join(declarations) + '\n' + ptx[end:]
+    restored = byte_map(text, kernel)
+    if ([(r['source_offset'], r['bytes']) for r in restored] != layout or
+            any(r['source_offset'] != r['recovered_offset'] for r in restored)):
+        raise ValueError('restored parameter offsets do not match original')
+    return text

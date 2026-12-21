@@ -70,7 +70,8 @@ typedef struct hbfsim_stats {
  * and after a request and subtract. charged_wait_ns and realized_wait_ns are
  * sums over page groups and overlap across warps: they are not wall time.
  * critical_wait_ns is, summed over launches, the largest cumulative charged
- * wait of a single warp in the launch, the part that lengthens a kernel.
+ * wait of a single warp in the launch. Other warps may hide that wait,
+ * and additional waves of blocks may extend the kernel further.
  * Under HBFSIM_HBF_WAIT_MODE=zero_injected the charge is still counted and
  * realized_wait_ns stays 0. */
 typedef struct hbfsim_wait_stats {

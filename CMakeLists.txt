@@ -707,6 +707,8 @@ if(CUDAToolkit_FOUND)
         )
         set_target_properties(
             fake_cuda_lookup PROPERTIES OUTPUT_NAME cuda SOVERSION 1
+            # Keep the CUDA test double off the search path of real GPU workloads.
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/fake-driver"
         )
         if(HBFSIM_ENABLE_CUDA)
             add_executable(

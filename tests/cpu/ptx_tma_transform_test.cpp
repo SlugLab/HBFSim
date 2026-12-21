@@ -171,12 +171,7 @@ int main()
                     std::string::npos,
             "TMA bulk-group read/full paths were not separated");
 
-    // The device helpers that the transformed code calls
-    // (__hbfsim_tma_issue, __hbfsim_tma_barrier_poll, ...) are not in the
-    // embedded device helper yet, so transform_ptx must not splice this
-    // output into a module. It keeps the original instruction and reports it
-    // as unsupported with the reason, which makes the launch gate refuse a
-    // kernel that could reach HBF memory through it.
+    // The native wait in this fixture does not guard a consumer.
     {
         const auto refused = hbfsim::ptx::transform_ptx({
             .full_ptx = ptx,
@@ -193,8 +188,8 @@ int main()
         require(has_entry(refused.coverage.unsupported_opcodes,
                           "cp.async.bulk.tensor.1d.shared::cta.global.tile."
                           "mbarrier::complete_tx::bytes "
-                          "[tma_device_helpers_pending]"),
-                "the TMA load was not reported with the pending-helper reason");
+                          "[tma_rejected:unchecked_tma_poll]"),
+                "the TMA load was not reported with the unchecked-wait reason");
     }
 
     const std::string unknown = R"ptx(

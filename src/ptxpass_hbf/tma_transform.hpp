@@ -18,6 +18,6 @@ struct TmaTransformResult {
 
 [[nodiscard]] TmaTransformResult transform_tma(
     std::string_view ptx, std::string_view kernel,
-    AsyncObjectLimits limits = {});
+    AsyncObjectLimits limits = {}, bool live = false);
 
 }  // namespace hbfsim::ptx

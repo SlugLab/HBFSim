@@ -8,7 +8,7 @@
 #endif
 
 #include <json.hpp>
-#include <openssl/sha.h>
+#include "ptx_hash.hpp"
 
 #include <array>
 #include <algorithm>
@@ -581,13 +581,7 @@ std::vector<PassParameter> future_parameter_metadata(const std::string& ptx,
 
 constexpr std::string_view module_identity_symbol = "__hbfsim_module_identity";
 
-std::array<unsigned char, SHA256_DIGEST_LENGTH> sha256(const std::string& text)
-{
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
-    SHA256(reinterpret_cast<const unsigned char*>(text.data()), text.size(),
-           digest.data());
-    return digest;
-}
+using hbfsim::ptx::sha256;
 
 std::string
 hex_identity(const std::array<unsigned char, SHA256_DIGEST_LENGTH>& identity)

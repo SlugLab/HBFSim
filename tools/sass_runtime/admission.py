@@ -6,7 +6,10 @@ produced the same bytes as the original kernel. For one case this tool loads
 the original kernel from its module image and the recovered kernel from its
 PTX (assembled with ptxas), launches both on the GPU with the same parameter
 bytes and the same deterministic buffer contents, and compares every buffer,
-including guard bytes on both sides, byte for byte.
+including guard bytes on both sides, byte for byte. An optional case field
+"bf16_output_ulps": {"out": 1} allows finite BF16 values of that output to
+differ by one representable step when the modified elements agree. Guards
+and all other buffers still require exact equality.
 
 A case names the original image and kernel, the launch geometry, the packed
 parameter bytes of a real launch and the device buffers those parameters
@@ -113,8 +116,10 @@ def decide(lifter_rc, reason_codes, status):
     """(admitted, why) for one recovered kernel."""
     if status != 'passed':
         return False, f'admission test {status}'
-    if lifter_rc == 0:
+    if lifter_rc == 0 and not reason_codes:
         return True, 'lifter accepted; byte-equal'
+    if not reason_codes:
+        return False, 'lifter failed without a diagnostic'
     other = sorted(set(reason_codes) - ANSWERED_BY_ADMISSION)
     if other:
         return False, 'lifter reasons not answered by the admission test: ' + ', '.join(other)
@@ -131,6 +136,55 @@ def slice_arguments(packed, layout):
                              f'{len(packed)} parameter bytes of the original launch')
         arguments.append(packed[offset:offset + size])
     return arguments
+
+
+def bf16_close(original, recovered, ulps):
+    """Allow at most one representable step on finite, same-sign BF16 outputs."""
+    if len(original) != len(recovered) or len(original) % 2 or ulps not in (0, 1):
+        return False
+    for (a,), (b,) in zip(struct.iter_unpack('<H', original), struct.iter_unpack('<H', recovered)):
+        if (a & 0x7f80) == 0x7f80 or (b & 0x7f80) == 0x7f80:
+            return False
+        if (a ^ b) & 0x8000 or abs(a - b) > ulps:
+            return False
+    return True
+
+
+def compare_buffers(case, contents, original, recovered):
+    """Only explicitly typed numerical outputs can use a specified tolerance."""
+    tolerance = case.get('bf16_output_ulps', {})
+    if not isinstance(tolerance, dict) or not set(tolerance) <= set(contents):
+        raise ValueError('unknown BF16 output buffer')
+    differences, tolerated = [], []
+    for name, initial in contents.items():
+        left, right = original[name], recovered[name]
+        guard = bytes([GUARD_FILL]) * GUARD_BYTES
+        for sample in (left, right):
+            if (len(sample) != len(initial) + 2 * GUARD_BYTES or
+                    sample[:GUARD_BYTES] != guard or sample[-GUARD_BYTES:] != guard):
+                raise ValueError(f'guard or buffer size changed: {name}')
+        a, b = left[GUARD_BYTES:-GUARD_BYTES], right[GUARD_BYTES:-GUARD_BYTES]
+        if name in tolerance:
+            if type(tolerance[name]) is not int or tolerance[name] != 1:
+                raise ValueError('only one BF16 ULP is supported')
+            if a == initial or b == initial:
+                raise ValueError(f'declared BF16 output not written: {name}')
+            if bf16_close(a, b, tolerance[name]):
+                if a != b:
+                    for offset in range(0, len(a), 2):
+                        word = slice(offset, offset + 2)
+                        if (a[word] == initial[word]) != (b[word] == initial[word]):
+                            raise ValueError(f'BF16 write set differs: {name} at {offset}')
+                    tolerated.append(name)
+                continue
+            if a == b:
+                raise ValueError(f'nonfinite or malformed BF16 output: {name}')
+        diff = first_difference(left, right)
+        if diff is not None:
+            offset, x, y, count = diff
+            differences.append({'buffer': name, 'offset': offset - GUARD_BYTES,
+                                'original_byte': x, 'recovered_byte': y, 'differing_bytes': count})
+    return differences, tolerated
 
 
 def first_difference(original, recovered):
@@ -454,13 +508,10 @@ def run_case(case, image_path, ptx_path, ptxas, arch='sm_120', only_sets=None):
             result['input_sets'].append(record)
             all_passed = False
             break  # a fault leaves the context unusable
-        differences = []
-        for buf in case['buffers']:
-            diff = first_difference(first[buf['name']], third[buf['name']])
-            if diff is not None:
-                offset, a, b, count = diff
-                differences.append({'buffer': buf['name'], 'offset': offset - GUARD_BYTES,
-                                    'original_byte': a, 'recovered_byte': b, 'differing_bytes': count})
+        differences, tolerated = compare_buffers(case, contents, first, third)
+        if case.get('bf16_output_ulps'):
+            record['bf16_output_ulps'] = case['bf16_output_ulps']
+            record['tolerated_buffers'] = tolerated
         record['status'] = 'passed' if not differences else 'failed'
         if differences:
             record['first_difference'] = differences[0]
@@ -494,9 +545,12 @@ def record_results(variants_path, results):
         cases, domains, byte_map = [], [], None
         for r in rows:
             admitted, why = decide(r.get('lifter_rc', 0), r.get('lifter_reason_codes', []), r['status'])
+            if admitted and any(s.get('tolerated_buffers') for s in r.get('input_sets', [])):
+                why = 'within declared BF16 output tolerance; all other bytes equal'
             cases.append({'case': r.get('case'), 'status': r['status'], 'admitted': admitted, 'decision': why,
                           'image_sha256': r.get('image_sha256'),
-                          'input_sets': [{k: s[k] for k in ('name', 'seed', 'status', 'first_difference')
+                          'input_sets': [{k: s[k] for k in ('name', 'seed', 'status', 'first_difference',
+                                                       'bf16_output_ulps', 'tolerated_buffers')
                                           if k in s} for s in r.get('input_sets', [])],
                           'result_sha256': sha256_bytes(json.dumps(r, sort_keys=True).encode())})
             if admitted and r.get('image_sha256') == entry.get('source_image_sha256'):

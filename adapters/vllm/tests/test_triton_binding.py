@@ -253,3 +253,15 @@ def test_other_binding_failures_are_not_retried(tmp_path):
                           {"ptx": str(ptx)}, "hash-b")
     assert binder.retry_gate_rejected() == (0, 0)
     assert calls == ["other"]
+
+
+def test_wait_uses_matching_triton_shared_memory(tmp_path):
+    source = tmp_path / "project.ptx"
+    source.write_bytes(PTX_A)
+    meta = {"target": {"backend": "cuda", "arch": 120, "warp_size": 32},
+            "name": "project", "shared": 12288, "num_warps": 4}
+    source.with_suffix(".json").write_text(json.dumps(meta))
+    assert staging.wait_shared_bytes(source, "project") == 12288
+    assert staging.wait_shared_bytes(source, "other") == 0
+    source.with_suffix(".json").write_text("{")
+    assert staging.wait_shared_bytes(source, "project") == 0

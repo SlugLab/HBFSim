@@ -9,8 +9,8 @@ cuModuleLoadData.
 
 Checked:
 - discovery: a PTX-less ELF or fatbin image is saved once as <sha256>.bin with
-  exactly its bytes and one discovery.jsonl line; a PTX image or a fatbin with
-  a PTX member is not saved; function and unmodeled-launch lines are written
+  exactly its bytes and one discovery.jsonl line; PTX alone is skipped, but mixed
+  fatbins can carry entries available only as SASS; function and unmodeled-launch lines are written
   once per (kernel, image);
 - binding lookup in recovered-variants.json by (kernel, image sha256): only a
   variant whose admission passed is bound;
@@ -93,16 +93,22 @@ int main(int argc, char **argv) {
     const char *ptx = ".version 8.7\n.target sm_120\n";
     need(!d.record_module(ptx).has_value(), "PTX text image must not be recorded");
     auto with_ptx = fake_fatbin(1, std::vector<unsigned char>(ptx, ptx + std::strlen(ptx)));
-    need(!d.record_module(with_ptx.data()).has_value(), "fatbin with a PTX member must not be recorded");
+    need(!d.record_module(with_ptx.data()).has_value(), "PTX-only fatbin must not be recorded");
     auto elf_only = fake_fatbin(2, fake_elf());
     auto s2 = d.record_module(elf_only.data());
     need(s2.has_value() && *s2 == sha(elf_only.data(), elf_only.size() - 32), "ELF-only fatbin recorded with its size");
     need(lines(dir / "discovery.jsonl") == 2, "two module lines");
-    std::cout << "discovery: PTX image and fatbin with PTX are not saved; ELF-only fatbin is\n";
+    auto mixed = with_ptx;
+    mixed.resize(mixed.size() - 32);
+    mixed.insert(mixed.end(), elf_only.begin() + 16, elf_only.end() - 32);
+    const std::uint64_t payload = mixed.size() - 16;
+    std::memcpy(mixed.data() + 8, &payload, 8);
+    need(d.record_module(mixed.data()) == sha(mixed.data(), mixed.size()),
+         "mixed fatbin must be discoverable by exact image digest");
 
     need(d.record_function("k", *s1) && !d.record_function("k", *s1), "function line once");
     need(d.record_unmodeled_launch("k", *s1) && !d.record_unmodeled_launch("k", *s1), "unmodeled launch line once");
-    need(lines(dir / "discovery.jsonl") == 4, "function and unmodeled launch lines");
+    need(lines(dir / "discovery.jsonl") == 5, "function and unmodeled launch lines");
     {
         std::ifstream in(dir / "discovery.jsonl"); std::string l; std::size_t unmodeled = 0;
         while (std::getline(in, l)) {
@@ -147,6 +153,11 @@ int main(int argc, char **argv) {
     need(*static_cast<std::uint64_t *>(rec[1]) == 0x8000, "slot 1 gets the original in pointer");
     std::uint64_t slot2; std::memcpy(&slot2, rec[2], 8);
     need(slot2 == (std::uint64_t(8) << 32 | 2048), "slot 2 reads the two u32 parameters at 0x10");
+    // A library may expose the same bytes as one by-value aggregate.
+    void *aggregate[] = {packed.data()};
+    auto by_value = pack_parameters(aggregate, {{0, packed.size()}});
+    need(recovered_parameters(by_value, v, rec) && rec.size() == 3 &&
+         rec[1] == by_value.data() + 8, "aggregate expands to the recovered pointer slots");
     out = 0x9000;
     need(in_domain(v, grid, block, 0, pack_parameters(params, layout)), "another pointer stays in the domain");
     hidden = 1024;

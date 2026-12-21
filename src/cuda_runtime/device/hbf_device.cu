@@ -1430,6 +1430,9 @@ __device__ CompletionResult resolve_fast_or_hybrid(
         }
     }
     const auto wait_end = zero_injected_wait ? wait_begin : gpu_time_ns();
+#ifdef HBFSIM_TEST_TRACE_FAST_WAIT
+    HBFSIM_TEST_TRACE_FAST_WAIT(arrival, transfer_target, wait_begin, wait_end);
+#endif
     (void)(state != nullptr ? device_fetch_add(&state->fast_requests, 1) : system_fetch_add(&header->fast_requests, 1));
     const auto modeled_ns = hbfsim::device::fast_service_ns(
         base_latency, media.bytes,
@@ -1782,11 +1785,15 @@ __hbfsim_resolve(std::uint64_t address, std::uint32_t bytes,
     {
         // The warp waits as long as its longest page group: fold that charge
         // into the warp's cumulative wait for critical_wait_ns.
+        // Only page leaders have a nonzero charge. Reduce them directly
+        // across the warp. A single step can exceed 2^32 ns, so only the
+        // lanes with the largest high word compete on the low word.
         const auto charged = resolution.charged_wait_ns;
-        const auto charged32 = static_cast<std::uint32_t>(
-            charged < 0xffffffffULL ? charged : 0xffffffffULL);
-        const auto step = __reduce_max_sync(
-            entry, decided ? 0U : __shfl_sync(group, charged32, leader));
+        const auto high = static_cast<std::uint32_t>(charged >> 32);
+        const auto max_high = __reduce_max_sync(entry, high);
+        const auto low = __reduce_max_sync(
+            entry, high == max_high ? static_cast<std::uint32_t>(charged) : 0U);
+        const auto step = (static_cast<std::uint64_t>(max_high) << 32) | low;
         const auto holders = __ballot_sync(entry, !decided && timing_state != nullptr);
         if (step != 0 && holders != 0 &&
             static_cast<int>(lane_id()) == __ffs(static_cast<int>(holders)) - 1) {
@@ -2728,6 +2735,7 @@ __device__ __noinline__ std::uint64_t shared_link_delay(
             asm volatile("trap;");
         __nanosleep(128);
     }
+    if (!m.duration_ns) asm volatile("trap;");  // host reservation failed
     const auto end = hbfsim::arch::sat_add(m.duration_ns, rtt);
     return end > elapsed ? end - elapsed : 0;
 }
@@ -3325,6 +3333,35 @@ extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
     std::uint32_t wave)
 {
     settle_exit_impl<false>(acc, pages, accesses, access_bytes, registers, area_address, wave);
+}
+
+// Keep the computed stall until every guard succeeds. An unmarked stream,
+// split warp, disjoint lane addresses or page reuse retains ordinary slack.
+extern "C" __device__ __noinline__ void __hbfsim_auto_exit(
+    std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
+    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
+    std::uint32_t wave, std::uint64_t service)
+{
+    if (!area_address) return;
+    auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(area_address));
+    const auto mask = __activemask();
+    const auto threads = static_cast<std::uint64_t>(gridDim.x) * gridDim.y * gridDim.z *
+                         blockDim.x * blockDim.y * blockDim.z;
+    if (threads <= 32 && __all_sync(mask, service != ~0ULL)) {
+        const auto touched = __reduce_add_sync(mask, pages);
+        const auto chain = __reduce_max_sync(mask, static_cast<std::uint32_t>(
+            hbfsim::fast_latency::chain_of(acc)));
+        const auto reads = __reduce_add_sync(mask, accesses);
+        const auto& d = area->descriptor;
+        if (settle::auto_serial_match(area->totals.serial_grid, grid_epoch(), threads,
+                                      __popc(mask), touched, chain, reads) &&
+            !(d.cache & settle::kDescriptorCacheOn) && !d.interleaved &&
+            !d.has_link && !area->totals.shared_mailboxes) {
+            registers &= ~settle::kSlackExitFlag;
+            acc = service;
+        }
+    }
+    settle_exit_impl<true>(acc, pages, accesses, access_bytes, registers, area_address, wave);
 }
 
 extern "C" __device__ __noinline__ void __hbfsim_serial_exit(

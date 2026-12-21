@@ -118,6 +118,7 @@ struct ModuleManifest {
     std::optional<FutureKernelContract> future_kernel;
     std::string future_contract;
     std::string future_manifest_sha256;
+    bool tensor_map{false};
 };
 
 struct ArgumentSlot {

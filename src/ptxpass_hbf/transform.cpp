@@ -3,9 +3,12 @@
 #include <hbfsim/fast_settle.hpp>
 #include <cctype>
 
+#include "capacity_emit.hpp"
+
 #include "ptx_memory_op.hpp"
 #include "ptx_source.hpp"
 #include "tma_transform.hpp"
+#include "serial_loop.hpp"
 #include <hbfsim/device_cc.hpp>
 #include <hbfsim/fast_latency.hpp>
 #include <hbfsim/fast_prefilter.hpp>
@@ -14,7 +17,7 @@
 #if defined(HBFSIM_ENABLE_TIMING_FUTURES)
 #include "future_transform.hpp"
 #endif
-#include <openssl/sha.h>
+#include "ptx_hash.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -28,6 +31,7 @@
 
 #if defined(HBFSIM_HAVE_DEVICE_HELPER_PTX)
 #include "hbf_device_ptx.hpp"
+#include "hbf_tma_ptx.hpp"
 #endif
 
 #include <regex>
@@ -118,22 +122,18 @@ bool tma_statement(const std::string& line, std::string& opcode)
     return true;
 }
 
-// Why a kernel's tensor copies cannot be modeled yet, in the form appended to
-// the reported opcode. transform_tma validates and rewrites them, but its
-// output calls __hbfsim_tma_* / __hbfsim_tensormap_* device helpers that the
-// embedded device helper does not define yet, so the rewrite is never
-// spliced into the module and the original instruction is kept.
+// Preserve the precise rejection in the module manifest.
 std::string tma_status(const std::string& ptx, const std::string& kernel)
 {
     try {
-        const auto result = transform_tma(ptx, kernel);
+        const auto result = transform_tma(ptx, kernel, {}, true);
         if (!result.rejection_reason.empty()) {
             return "tma_rejected:" + result.rejection_reason;
         }
         if (!result.modified) {
             return "tma_not_recognised";
         }
-        return "tma_device_helpers_pending";
+        return "tma_rejected:live_helper_unavailable";
     } catch (const ParseError& error) {
         return std::string{"tma_parse_error: "} + error.what();
     } catch (const std::exception& error) {
@@ -222,7 +222,7 @@ bool defines_device_helper_marker(const std::string& ptx)
     return std::regex_search(ptx, definition);
 }
 
-void append_device_helper(std::string& ptx, bool trusted_existing_helper)
+void append_device_helper(std::string& ptx, bool trusted_existing_helper, bool tma)
 {
     const bool marker = defines_device_helper_marker(ptx);
     const bool resolver = defines_function(ptx, "__hbfsim_resolve");
@@ -231,8 +231,12 @@ void append_device_helper(std::string& ptx, bool trusted_existing_helper)
 #if defined(HBFSIM_HAVE_DEVICE_HELPER_PTX)
         const bool exact_helper =
             trusted_existing_helper && marker && resolver && fault &&
-            ptx.find(kEmbeddedDevicePtx) != std::string::npos;
+            (ptx.find(kEmbeddedDevicePtx) != std::string::npos ||
+             ptx.find(kEmbeddedTmaDevicePtx) != std::string::npos);
         if (exact_helper) {
+            if (tma && ptx.find(kEmbeddedTmaDevicePtx) == std::string::npos)
+                ptx.replace(ptx.find(kEmbeddedDevicePtx), std::string_view{kEmbeddedDevicePtx}.size(),
+                            kEmbeddedTmaDevicePtx);
             return;
         }
 #endif
@@ -252,7 +256,7 @@ void append_device_helper(std::string& ptx, bool trusted_existing_helper)
                              : ptx.find('\n', address_size);
     const auto insertion = newline == std::string::npos ? 0 : newline + 1;
     std::string helper{"\n// HBFSim embedded device helper\n"};
-    helper.append(kEmbeddedDevicePtx);
+    helper.append(tma ? kEmbeddedTmaDevicePtx : kEmbeddedDevicePtx);
     helper.push_back('\n');
     ptx.insert(insertion, helper);
 #else
@@ -296,9 +300,8 @@ std::map<std::string, int> native_entry_registers(const std::string& ptx,
     if (ptxas.empty()) {
         return {};
     }
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(ptx.data()), ptx.size(), digest);
-    const std::string key(reinterpret_cast<const char*>(digest), sizeof(digest));
+    const auto digest = sha256(ptx);
+    const std::string key(reinterpret_cast<const char*>(digest.data()), digest.size());
     {
         std::lock_guard lock(mutex);
         if (const auto found = cache.find(key); found != cache.end()) {
@@ -1110,7 +1113,7 @@ std::string settle_log(const PtxMemoryOp& op, std::uint64_t id,
 // later (redux.sync); otherwise each lane keeps its own need.
 std::string settle_log_load(const PtxMemoryOp& op, const std::string& line, std::uint64_t id,
                             bool consume, bool consume_slack, bool share, bool refetch,
-                            bool request_bytes)
+                            bool request_bytes, bool serial_hop)
 {
     const auto n = std::to_string(id);
     const auto rq = "%hbfsim_slq_" + n;
@@ -1160,6 +1163,14 @@ std::string settle_log_load(const PtxMemoryOp& op, const std::string& line, std:
     }
     if (consume) out << "    mov.u64 %hbfsim_cw_tc, %globaltimer;\n";
     out << line << '\n';
+    if (serial_hop) {
+        // Check the captured address after issuing the load, using the same
+        // active mask as the consume check. Do not delay the dependent read.
+        out << "    match.all.sync.b64 %hbfsim_auto_tmp|%hbfsim_auto_equal, "
+            << a << ", " << issue << ";\n"
+            << "    and.pred %hbfsim_auto_valid, %hbfsim_auto_valid, %hbfsim_auto_equal;\n"
+            << "    add.u32 %hbfsim_auto_steps, %hbfsim_auto_steps, 1;\n";
+    }
     if (consume) out << "    mov.b64 %hbfsim_cw_ln, 0;\n";
     if (!op.predicate.empty()) {
         out << "    " << negated_predicate(op.predicate) << " bra "
@@ -1394,7 +1405,7 @@ std::string settle_exit(const std::string& predicate, const std::string& opcode,
                         std::uint64_t id, int registers, bool consume = false,
                         bool slack = false, const std::string& drain = {},
                         const std::string& refetch_entry = {}, bool cache = false,
-                        bool serial = false)
+                        bool serial = false, bool automatic = false)
 {
     const bool refetch = !refetch_entry.empty();
     const std::uint32_t exit_registers =
@@ -1446,6 +1457,11 @@ std::string settle_exit(const std::string& predicate, const std::string& opcode,
         << "    .param .b32 %hbfsim_sl_xr_" << n << ";\n"
         << "    .param .b64 %hbfsim_sl_xa_" << n << ";\n"
         << "    .param .b32 %hbfsim_sl_xw_" << n << ";\n"
+        << (automatic ? "    .param .b64 %hbfsim_auto_service;\n"
+                        "    setp.eq.u32 %hbfsim_auto_equal, %hbfsim_auto_steps, %hbfsim_sl_hits;\n"
+                        "    and.pred %hbfsim_auto_valid, %hbfsim_auto_valid, %hbfsim_auto_equal;\n"
+                        "    selp.b64 %hbfsim_cw_y, %hbfsim_sl_acc, -1, %hbfsim_auto_valid;\n"
+                        "    st.param.b64 [%hbfsim_auto_service], %hbfsim_cw_y;\n" : "")
         << "    st.param.b64 [%hbfsim_sl_xc_" << n << "], " << chain << ";\n"
         << "    st.param.b32 [%hbfsim_sl_xp_" << n << "], %hbfsim_sl_pages;\n"
         << "    st.param.b32 [%hbfsim_sl_xh_" << n << "], %hbfsim_sl_hits;\n"
@@ -1453,10 +1469,11 @@ std::string settle_exit(const std::string& predicate, const std::string& opcode,
         << "    st.param.b32 [%hbfsim_sl_xr_" << n << "], " << exit_registers << ";\n"
         << "    st.param.b64 [%hbfsim_sl_xa_" << n << "], %hbfsim_sl_area;\n"
         << "    st.param.b32 [%hbfsim_sl_xw_" << n << "], %hbfsim_sl_wave;\n"
-        << (serial ? "    call __hbfsim_serial_exit, " : "    call __hbfsim_settle_exit, ")
+        << (automatic ? "    call __hbfsim_auto_exit, " : serial ? "    call __hbfsim_serial_exit, " : "    call __hbfsim_settle_exit, ")
         << "(%hbfsim_sl_xc_" << n << ", %hbfsim_sl_xp_"
         << n << ", %hbfsim_sl_xh_" << n << ", %hbfsim_sl_xb_" << n << ", %hbfsim_sl_xr_"
-        << n << ", %hbfsim_sl_xa_" << n << ", %hbfsim_sl_xw_" << n << ");\n"
+        << n << ", %hbfsim_sl_xa_" << n << ", %hbfsim_sl_xw_" << n
+        << (automatic ? ", %hbfsim_auto_service" : "") << ");\n"
         << "    } // HBFSim FAST settle exit " << n << "\n"
         << "    " << opcode << ";\n";
     if (!predicate.empty()) {
@@ -1556,8 +1573,37 @@ TransformResult transform_ptx(const TransformRequest& request)
             return result;
         }
     }
+    if (request.fast_capacity) {
+        // The capacity sequence reads the settle area and is not built for
+        // the cached or interleaved claims (fast_settle::plan_page_states
+        // refuses capacity ranges on such pools).
+        if (!request.fast_settle) {
+            throw std::invalid_argument("fast_capacity requires fast_settle");
+        }
+        if (request.fast_cache || request.fast_interleaved) {
+            throw std::invalid_argument("fast_capacity on a cached or interleaved pool");
+        }
+    }
+    bool capacity_used = false;
     TransformResult result{.output_ptx = {}, .coverage = {}, .modified = false};
-    std::istringstream input(request.full_ptx);
+    TmaTransformResult live;
+    std::string tma_kernel = request.to_patch_kernel;
+#if defined(HBFSIM_HAVE_DEVICE_HELPER_PTX)
+    if (request.full_ptx.find(".bulk.tensor.") != std::string::npos &&
+        !request.fast_capacity) {
+        try {
+            if (tma_kernel.empty()) {
+                const auto module = parse_module(request.full_ptx);
+                if (module.functions.size() == 1) tma_kernel = module.functions.front().name;
+            }
+            if (!tma_kernel.empty())
+                live = transform_tma(request.full_ptx, tma_kernel, {}, true);
+        } catch (const std::exception&) {
+            // The ordinary unsupported-operation path reports the parser error.
+        }
+    }
+#endif
+    std::istringstream input(live.modified ? live.output_ptx : request.full_ptx);
     std::ostringstream output;
     std::string line;
     std::string function_name;
@@ -1598,7 +1644,8 @@ TransformResult transform_ptx(const TransformRequest& request)
         std::regex_search(request.full_ptx, std::regex(R"(\.target\s+sm_12[0-9])")) ? 1536 : 2048;
     std::uint32_t entry_block_threads = 0;
     bool entry_has_limit = false;
-    const bool l2_on = request.fast_settle && l2_priority_on(request.l2_priority);
+    const bool l2_on = request.fast_settle && l2_priority_on(request.l2_priority) &&
+                       !request.fast_capacity;
     // cp.async with .L2::cache_hint is an illegal instruction on sm_12x GPUs
     // (measured on sm_120a): the device the module runs on decides, not its
     // .target (fast_impl::copy_hint_note); copies keep their original form
@@ -1611,7 +1658,16 @@ TransformResult transform_ptx(const TransformRequest& request)
     static const std::regex function_expression(
         R"(\.(?:entry|func)\s+(?:\([^(){};]*\)\s*)?([A-Za-z0-9_$.]+))");
 
+    const auto loops = request.fast_auto_serial && request.fast_consume_slack && consume_share &&
+                       !request.fast_refetch && !request.fast_cache && !request.fast_interleaved &&
+                       !request.fast_capacity && !l2_on
+                           ? serial_loop::find(request.full_ptx)
+                           : std::map<std::string, std::set<std::size_t>>{};
+    std::ostringstream serial_tags;
+    std::size_t source_line = 0;
+    bool automatic = false;
     while (std::getline(input, line)) {
+        ++source_line;
         std::smatch function_match;
         if (std::regex_search(line, function_match, function_expression)) {
             function_name = function_match[1].str();
@@ -1624,6 +1680,11 @@ TransformResult transform_ptx(const TransformRequest& request)
             }
             settle_function = function_match[0].str().starts_with(".entry") &&
                               settle_kernels.contains(function_name);
+            automatic = selected && !excluded && settle_function && loops.contains(function_name);
+            if (automatic) {
+                result.auto_serial = true;
+                serial_tags << ".visible .global .u32 __hbfsim_auto_serial_" << function_name << " = 1;\n";
+            }
             settle_prologue_done = false;
             entry_block_threads = 0;
             entry_has_limit = false;
@@ -1687,11 +1748,12 @@ TransformResult transform_ptx(const TransformRequest& request)
                 if (return_statement(line, return_predicate, return_opcode)) {
                     // A block does not retire with copies or loads in flight:
                     // the returning threads wait for everything outstanding.
-                    const auto drain = request.fast_consume
-                                           ? consume_wait_group(consume_groups, 0, true,
-                                                                std::to_string(++scratch_id),
-                                                                request.fast_consume_slack)
-                                           : std::string{};
+                    auto drain = request.fast_consume
+                                     ? consume_wait_group(consume_groups, 0, true,
+                                                          std::to_string(++scratch_id),
+                                                          request.fast_consume_slack)
+                                     : std::string{};
+                    if (request.fast_capacity) drain += capacity::retire(++scratch_id);
                     output << settle_exit(return_predicate, return_opcode,
                                           ++scratch_id, function_registers,
                                           request.fast_consume, request.fast_consume_slack,
@@ -1699,20 +1761,32 @@ TransformResult transform_ptx(const TransformRequest& request)
                                           request.fast_cache || request.fast_interleaved,
                                           !request.fast_consume && !request.fast_refetch &&
                                           !request.fast_cache && !request.fast_interleaved &&
-                                          serial_kernel && function_name == serial_kernel);
+                                          serial_kernel && function_name == serial_kernel, automatic);
                     continue;
                 }
                 if (const auto operation = parse_memory_op(line); operation) {
                     const bool copy = !operation->source_size.empty() ||
                                       operation->opcode.starts_with("cp.async");
                     const bool hint = l2_on && l2_hintable(*operation, hint_copies);
+                    const bool serial_hop = automatic && loops.at(function_name).contains(source_line);
+                    if (automatic && !serial_hop && operation->kind == AccessKind::Read)
+                        output << "    mov.pred %hbfsim_auto_valid, 0;\n";
+                    // FAST capacity: the load reads the frame of its page;
+                    // the settle log below keeps the logical address.
+                    std::string load_line = line;
+                    if (request.fast_capacity && operation->kind == AccessKind::Read) {
+                        const auto translation = capacity::translate(*operation, ++scratch_id);
+                        output << translation.code;
+                        load_line = replace_address(*operation, translation.address);
+                        capacity_used = true;
+                    }
                     // Cache claims need the tag lookup and miss predicate in settle_log.
                     if (operation->kind == AccessKind::Read && !copy && !hint && !request.fast_cache &&
                         !request.fast_interleaved) {
                         // Ordinary load: issued before its bookkeeping.
-                        output << settle_log_load(*operation, line, ++scratch_id, request.fast_consume,
+                        output << settle_log_load(*operation, load_line, ++scratch_id, request.fast_consume,
                                                   request.fast_consume_slack, consume_share,
-                                                  request.fast_refetch, request.request_bytes);
+                                                  request.fast_refetch, request.request_bytes, serial_hop);
                         ++result.coverage.rewritten_instructions;
                         result.modified = true;
                         if (request.fast_consume) {
@@ -1736,7 +1810,7 @@ TransformResult transform_ptx(const TransformRequest& request)
                         output << l2_split(*operation, line, ++scratch_id);
                         ++(copy ? result.l2_priority_copies : result.l2_priority_loads);
                     } else {
-                        output << line << '\n';
+                        output << load_line << '\n';
                     }
                     if (request.fast_consume && operation->kind == AccessKind::Read && !copy) {
                         for (const auto& reg : load_destinations(line)) consume_pending.insert(reg);
@@ -1991,6 +2065,12 @@ TransformResult transform_ptx(const TransformRequest& request)
                 }
                 std::string opcode;
                 if (tma_statement(piece, opcode)) {
+                    result.coverage.tensor_map = true;
+                    if (live.modified && function_name == tma_kernel) {
+                        ++result.coverage.rewritten_instructions;
+                        result.modified = true;
+                        continue;
+                    }
                     auto status = tma_reasons.find(function_name);
                     if (status == tma_reasons.end()) {
                         status = tma_reasons
@@ -2003,6 +2083,10 @@ TransformResult transform_ptx(const TransformRequest& request)
                     result.coverage.unsupported_opcodes.push_back(
                         opcode + " [" + status->second + "]");
                 } else if (unsupported_memory_instruction(piece, opcode)) {
+                    // These CTA-only accesses publish the TMA service deadline.
+                    if (live.modified && (opcode == "st.release.cta.shared::cta.u64" ||
+                                          opcode == "ld.acquire.cta.shared::cta.u64") &&
+                        piece.find("[__hbfsim_tma_deadline]") != std::string::npos) continue;
                     ++result.coverage.unsupported_instructions;
                     result.coverage.unsupported_opcodes.push_back(opcode);
                 }
@@ -2029,6 +2113,12 @@ TransformResult transform_ptx(const TransformRequest& request)
                 const auto native = static_cast<std::uint32_t>(std::max(function_registers, 0));
                 auto cap = request.fast_consume ? hbfsim::fast_settle::consume_register_cap(
                     native, entry_block_threads, target_threads_per_sm) : 0U;
+                if (!cap && request.fast_consume && !request.fast_consume_slack &&
+                    request.triton_shared_bytes && function_name == request.to_patch_kernel &&
+                    std::regex_search(request.full_ptx, std::regex(R"(\.target\s+sm_120a?\b)"))) {
+                    cap = hbfsim::fast_settle::wait_register_cap_sm120(
+                        native, entry_block_threads, request.triton_shared_bytes);
+                }
                 // With no launch bound a native entry using <=64 registers
                 // can run 1,024 threads. Preserve that launch on SMs with
                 // 65,536 registers even if bookkeeping pushes the JIT over 64.
@@ -2058,6 +2148,9 @@ TransformResult transform_ptx(const TransformRequest& request)
             brace_depth > 0) {
             output << settle_prologue(!request.fast_consume ? 0 : request.fast_consume_slack ? 2 : 1,
                                       function_registers, request.fast_cache || request.fast_interleaved);
+            if (request.fast_capacity) {
+                output << capacity::prologue(++scratch_id);
+            }
             if (l2_on) {
                 output << l2_policy_prologue(request.l2_priority);
             }
@@ -2067,6 +2160,12 @@ TransformResult transform_ptx(const TransformRequest& request)
             if (request.fast_consume) {
                 output << consume_prologue(consume_groups, request.fast_consume_slack);
                 consume_pending.clear();
+            }
+            if (automatic) {
+                output << "    .reg .pred %hbfsim_auto_valid, %hbfsim_auto_equal;\n"
+                          "    .reg .b32 %hbfsim_auto_steps, %hbfsim_auto_tmp;\n"
+                          "    mov.u32 %hbfsim_auto_steps, 0;\n"
+                          "    mov.pred %hbfsim_auto_valid, 1;\n";
             }
             settle_prologue_done = true;
         }
@@ -2107,10 +2206,16 @@ TransformResult transform_ptx(const TransformRequest& request)
             output << "    add.u64 %hbfsim_pfk_e, %hbfsim_pfk_e, 1;\n";
         }
     }
+    // Linkage directives can precede .entry on a separate line. Emit
+    // independent declarations only after the entire original module.
+    if (result.auto_serial) output << serial_tags.str();
     result.output_ptx = output.str();
     if (result.modified) {
         append_device_helper(result.output_ptx,
-                             request.trusted_existing_helper);
+                             request.trusted_existing_helper, live.modified);
+        if (capacity_used) {
+            capacity::insert_miss_function(result.output_ptx);
+        }
     }
     return result;
 }
@@ -2118,8 +2223,7 @@ TransformResult transform_ptx(const TransformRequest& request)
 std::string embedded_device_helper_sha256()
 {
     const auto helper=embedded_device_helper();
-    unsigned char hash[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(helper.data()),helper.size(),hash);
+    const auto hash = sha256(helper);
     std::ostringstream out;out<<std::hex<<std::setfill('0');
     for (auto byte:hash) out<<std::setw(2)<<static_cast<unsigned>(byte);
     return out.str();

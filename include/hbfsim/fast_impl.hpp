@@ -199,9 +199,44 @@ inline bool prefilter_owns_fast_area(const char* prefilter, const Choice& choice
     return value == "1" || value == "2";
 }
 
+// FAST capacity (include/hbfsim/fast_capacity.hpp, docs/reference/
+// capacity-fast.md): HBFSIM_CAPACITY=1 declares capacity ranges
+// (hbfsim_map_file). The pass emits the capacity translation only into plain
+// settle modules, and the capacity program obligations
+// (HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS) exist only on the reference path. So
+// when the automatic choice (HBFSIM_FAST_IMPL unset, empty or "auto") would
+// build settle modules with the HBM-cache or interleaved claim, or the run
+// asks for program obligations, it takes the helper instead: capacity ranges
+// then take the reference path (a daemon built with MQSim). An explicit
+// HBFSIM_FAST_IMPL=settle is kept; hbfsim_map_file then refuses the range
+// with the same reason (fast_capacity::map_route).
+// capacity: HBFSIM_CAPACITY; programs: HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS.
+inline Choice capacity_fallback(Choice choice, const char* impl, const char* capacity,
+                                const char* programs)
+{
+    const std::string_view value = impl == nullptr ? std::string_view{} : std::string_view{impl};
+    const bool declared = capacity != nullptr && std::string_view{capacity} == "1";
+    const bool obligations = programs != nullptr && *programs != '\0' &&
+                             std::string_view{programs} != "0";
+    if (!declared || !choice.settle || value == "settle") return choice;
+    if (choice.cache) return {false, "capacity_on_cached_pool"};
+    if (choice.interleaved) return {false, "capacity_on_interleaved_pool"};
+    if (obligations) return {false, "capacity_program_obligations"};
+    return choice;
+}
+
+// The helper was chosen by capacity_fallback (the runtime then does not
+// report settle refusals: no settle kernel runs).
+inline bool capacity_fallback_reason(const char* reason)
+{
+    const std::string_view why = reason == nullptr ? std::string_view{} : std::string_view{reason};
+    return why == "capacity_on_cached_pool" || why == "capacity_on_interleaved_pool" ||
+           why == "capacity_program_obligations";
+}
+
 // The choice for this process: HBFSIM_FAST_IMPL, and the refusal of the
 // profile HBFSIM_FAST_PROFILE names ("fast_profile_unreadable" when it cannot
-// be loaded: the helper models every profile).
+// be loaded: the helper models every profile), then capacity_fallback.
 inline Choice choose_from_environment()
 {
     // An explicit Hybrid quota requires the per-request dispatcher even if
@@ -225,7 +260,8 @@ inline Choice choose_from_environment()
     auto choice = choose(impl, refusal, profile != nullptr && *profile != '\0');
     choice.cache = choice.settle && cache;
     choice.interleaved = choice.settle && interleaved;
-    return choice;
+    return capacity_fallback(choice, impl, std::getenv("HBFSIM_CAPACITY"),
+                             std::getenv("HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS"));
 }
 
 }  // namespace hbfsim::fast_impl

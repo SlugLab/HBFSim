@@ -144,6 +144,7 @@ int child()
     CHECK(arguments[1] == 4096);
     const char* name = fakeCudaLastFunctionName();
     CHECK(name != nullptr && std::strcmp(name, "__hbfsim_prefetch_kernel_v1") == 0);
+    const auto plain_function = function;
     // The module rides the timing-binding flow: alias and generation written.
     CHECK(fakeCudaControlAlias() == alias);
     CHECK(fakeCudaControlGeneration() == generation);
@@ -155,6 +156,7 @@ int child()
     CHECK(fakeCudaModuleLoadCount() == 1);
     CHECK(fakeCudaLastLaunch(&function, grid, block, &launched_stream,
                              arguments, 2) == 2);
+    CHECK(function == plain_function);
     CHECK(launched_stream == nullptr);
     CHECK(arguments[1] == kRangeEnd - kRangeBegin);
     const auto* ids = reinterpret_cast<const int*>(0x70000000);
@@ -163,6 +165,9 @@ int child()
     CHECK(routed(inside, 4096, 2, ids, 1, stream) == HBFSIM_PREFETCH_OK);
     CHECK(fakeCudaLastLaunch(&function, grid, block, &launched_stream,
                              arguments, 2) == 2);
+    CHECK(function != nullptr && function != plain_function);
+    const char* routed_name = fakeCudaLastFunctionName();
+    CHECK(routed_name != nullptr && std::strcmp(routed_name, "__hbfsim_prefetch_routed_v1") == 0);
     CHECK(launched_stream == stream && grid[1] == 1);
     CHECK(arguments[0] == kRangeBegin + 8192 && arguments[1] == 4096);
     const int prefetch_launches = 3;

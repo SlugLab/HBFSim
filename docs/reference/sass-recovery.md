@@ -22,6 +22,12 @@ With the option on and ptxas, cuobjdump and fatbinary found, ctest runs:
 
 The CI workflow `.github/workflows/sass.yml` builds the lifter and runs its Rust tests; the other three need a CUDA build of the HBF pass.
 
+For GPU tests use a fresh build directory. Set `HBFSIM_SASS_LIVE_BPFTIME_DIR` to the patched bpftime build and, optionally, `HBFSIM_SASS_VLLM_CUBIN` to the recorded SM120 vLLM cubin. Run `ctest --test-dir build -R "^sass_.*live$" --output-on-failure`. These tests exercise wide arithmetic, module launches and CUDA Library launches, including unload and reload. The optional vLLM test checks two real normalization entries.
+
+Older test builds put a mock `libcuda.so.1` next to the application libraries. If the loader reports an undefined `cuInit`, use a clean build directory and check the driver search path. Current builds isolate that library under `tests/fake-driver`.
+
+For GPU tests, configure `HBFSIM_SASS_LIVE_BPFTIME_DIR` with the patched bpftime build and build the BPF probe with Clang. Set `HBFSIM_SASS_VLLM_CUBIN` to a recorded sm_120 vLLM image to include its live binding test. Run `ctest --test-dir build -L gpu -R '^sass_' --output-on-failure` to exercise the configured cases, including the CUDA Module and Library APIs.
+
 ## Runtime files
 
 ```sh
@@ -39,23 +45,29 @@ python3 tools/sass_runtime/instrument.py kernels.cubin -o out --runtime-out runt
 - The lifter targets sm_120 and reads `cuobjdump --dump-sass` text.
 - `instrument.py` still rejects shared and local memory, unmapped constant-bank reads and the SASS forms listed in `sass_recovery.py`. The research kernels in the oracle list use those forms; they are lifted by the lifter's command line, not by `instrument.py`.
 - Inline SASS blocks reject multi-line scoped lowerings other than IADD3 (for example IMAD.HI.U32 with a pair addend) with an error.
-- Binding recovered kernels at launch is not part of this step.
+- For a recorded binary, the workflow can admit domain or synchronization annotations after a GPU comparison. It rejects unknown lowerings. Strict mode requires exact recovery. See [discovery and binding](#discovery-and-binding-in-the-agent).
+
 ## Admission test
 
-A recovered kernel is bound in place of the original only after it produced the same bytes. `tools/sass_runtime/admission.py run` loads the original kernel from its module image and the recovered kernel from its PTX (assembled with ptxas), launches both on the GPU with the same parameter bytes and the same buffer contents, and compares every buffer and 4 KiB of guard bytes on each side, byte for byte. A case (see `tests/sass/admission_cases.json`) holds the packed parameter bytes of one recorded launch, its grid, block and dynamic shared size, and the buffers its pointers referred to (historical base and size); pointers are moved to fresh buffers. Three input sets run by default: two seeds, and one that places every buffer across a 4 GiB virtual-address boundary, so that 64-bit address arithmetic carries out of the low word. The original kernel runs twice per input set; if its two outputs differ the input set is inconclusive.
+Binding requires a successful GPU comparison. By default every byte must match. `tools/sass_runtime/admission.py run` loads the original kernel from its module image and the recovered kernel from its PTX (assembled with ptxas), launches both on the GPU with the same parameter bytes and the same buffer contents, and compares every buffer and 4 KiB of guard bytes on each side, byte for byte. A case (see `tests/sass/admission_cases.json`) holds the packed parameter bytes of one recorded launch, its grid, block and dynamic shared size, and the buffers its pointers referred to (historical base and size); pointers are moved to fresh buffers. Three input sets run by default: two seeds, and one that places every buffer across a 4 GiB virtual-address boundary, so that 64-bit address arithmetic carries out of the low word. The original kernel runs twice per input set; if its two outputs differ the input set is inconclusive.
+
+A case can opt a named BF16 output into a one-ULP tolerance with `"bf16_output_ulps": {"output": 1}`. Replace `output` with the buffer name. Both runs must write the buffer and agree on which elements changed. Values must be finite and have matching signs. Guard regions and all other buffers must still match exactly. The admission report identifies any buffer that used the tolerance.
 
 The recovered kernel gets the original bytes through the parameter byte map of `tools/sass_runtime/param_map.py`. The lifter names a parameter after the 8-byte constant-bank slot it reads (`out` is slot 0, `in` slot 1, `paramN` slot N), but PTX packs two u32 parameters 4 bytes apart: in vLLM `rms_norm_kernel` the parameter the lifter calls `param9` (hidden_size, original offset 0x48) sits at 0x44 of the recovered entry. The map gives each recovered parameter the bytes of its slot.
 
-`admission.decide` admits a kernel only if every input set was byte-equal and the lifter either accepted the kernel or gave only reasons the test answers: `REQUIRES_SEMANTIC_PROOF` (BSSY/BSYNC/BAR lowerings) and `DOMAIN_RESTRICTED_REQUIRED`. Any other reason, for example `UPSTREAM_UNSUPPORTED` (an instruction the lifter could not lower), keeps the kernel out even if the bytes matched, because the input sets may not have reached that instruction. An admission holds for the launch domain of the case: grid, block, dynamic shared size and every non-pointer parameter byte.
+`admission.decide` admits a kernel only if every input set passed comparison and the lifter either accepted the kernel or gave only reasons the test answers: `REQUIRES_SEMANTIC_PROOF` (BSSY/BSYNC/BAR lowerings) and `DOMAIN_RESTRICTED_REQUIRED`. Any other reason, for example `UPSTREAM_UNSUPPORTED` (an instruction the lifter could not lower), keeps the kernel out even if the bytes matched, because the input sets may not have reached that instruction. An admission holds for the launch domain of the case: grid, block, dynamic shared size and every non-pointer parameter byte.
 
 `tests/gpu/sass_admission_selftest.py` checks the tool itself with a hand-written kernel: an equivalent recovery passes, one that drops a negative load displacement fails at output offset 0, one that drops the carry passes the two seeds and fails the straddling input set. `tests/sass/run_admission_oracles.py` runs the test on the oracle kernels of `lifter_oracles.json` that have a recorded launch.
 
 ## Discovery and binding in the agent
 
-`patches/bpftime/0006-sass-discovery-and-recovered-binding.patch` adds to the agent:
+Set `HBFSIM_SASS_DISCOVERY_DIR` to an absolute directory. The agent saves each 64-bit cubin or fatbin containing a cubin once as `<sha256>.bin`. A mixed fatbin can contain PTX for some entries and only SASS for others. The agent keeps the whole image so the digest identifies the exact input. PTX-only images are skipped.
 
-- `HBFSIM_SASS_DISCOVERY_DIR=<absolute dir>`: module images loaded with `cuModuleLoadData`, `cuModuleLoadDataEx` or `cuModuleLoadFatBinary` that carry no PTX (a 64-bit ELF cubin, or a fatbin without a PTX member) are saved once as `<sha256>.bin`; `discovery.jsonl` gets one line per image, per (kernel, image) looked up with `cuModuleGetFunction`, and per (kernel, image) launched without a recovered binding.
-- `HBFSIM_ENABLE_SASS_LIFTER=1` with `HBFSIM_SASS_RECOVERED_MANIFEST=<recovered-variants.json>`: at the first `cuModuleGetFunction` of a kernel from such an image, the agent looks up (kernel symbol, image SHA-256). A variant whose admission passed is loaded through the native PTX path (HBF pass, compile, load inside the launch gate's module-load transaction) and bound to the original function with the exact alias the gate approves. At each `cuLaunchKernel` the original parameters are packed with the original layout and the recovered kernel receives them through the byte map; a launch outside the admitted domains is refused. `bindings.jsonl` next to the manifest records `bound`, `not_bound`, `bind_failed` and `refused_outside_domain`, with source `sass_recovered`.
+The agent tracks `cuModuleLoadData`, `cuModuleLoadDataEx`, `cuModuleLoadFatBinary` and `cuLibraryLoadData`. The discovery log records distinct images, kernel lookups and unmodeled launches. Looking up a kernel does not establish that the program launched it.
+
+With `HBFSIM_ENABLE_SASS_LIFTER=1` and `HBFSIM_SASS_RECOVERED_MANIFEST=<recovered-variants.json>`, the agent matches the image SHA-256 and kernel symbol. It resolves `cuLibraryGetKernel` handles when the application calls `cuKernelGetFunction` or launches the handle directly in the current context. It also tracks functions obtained through `cuLibraryGetModule` and `cuModuleGetFunction`. Successful unload retires the corresponding handles and aliases.
+
+Only an admitted variant enters the HBF pass and the launch gate. For `cuLaunchKernel` and `cuLaunchKernelEx`, the agent checks the launch domain and repacks parameters using the admitted byte map. A domain mismatch is refused. Without an admitted variant, auto mode retains native execution and strict mode can refuse an unmodeled HBF access. The adjacent `bindings.jsonl` records binding outcomes and domain refusals.
 
 `scripts/run_with_bpftime.sh` requires, for either variable, an agent that exports `hbfsim_sass_recovered_binding_abi_v1` (built from the current patch series), and for the switch a readable absolute manifest path.
 
@@ -65,4 +77,12 @@ The recovered kernel gets the original bytes through the parameter byte map of `
 scripts/sass_workflow.py all --work DIR --cases CASES.json -- program [args ...]
 ```
 
-runs discovery, recovery (`instrument.py --runtime-out` per saved image), the admission test for every recovered kernel with a recorded launch in `CASES.json`, staging, and the timed run with the switch on; it prints the numbers of kernels discovered, recovered, admitted and bound and of modeled launches. The admission step needs the GPU. `tests/gpu/sass_cubin_only_live_test.py` runs it on a kernel that the build assembles from `tests/gpu/sass_cubin_only_kernel.ptx` into a cubin, and checks that with the switch off and the strict policy the launch is not modeled, and with the workflow it is bound, modeled and byte-equal to the native run.
+The workflow discovers images, recovers PTX, checks recorded launch cases on the GPU, stages the variants and runs the program with binding enabled. The `modeled_launches` field counts modeled gate decisions. A launch checked at both the original and the patched function can produce two decisions.
+
+The following GPU test loads a cubin without PTX, checks strict refusal and native fallback, and verifies the output and HBF requests across an unload and reload. It exercises a private driver lookup of `cuLaunchKernel` with a direct kernel handle and an explicit `cuKernelGetFunction` followed by `cuLaunchKernelEx`. Omit `--library` for the original Module API test.
+
+```sh
+python3 tests/gpu/sass_cubin_only_live_test.py --library \
+  --build-dir "$HBFSIM_BUILD_DIR" --bpftime-build-dir "$HBFSIM_BPFTIME_BUILD_DIR" \
+  --work "$(mktemp -d)"
+```

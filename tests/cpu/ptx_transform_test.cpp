@@ -73,6 +73,13 @@ int main()
     CHECK(nc.has_value());
     CHECK(nc->bytes == 16);
 
+    const auto acquire = hbfsim::ptx::parse_memory_op(
+        "@!%p0 ld.acquire.gpu.global.u32 %r17, [%rd26];");
+    CHECK(acquire && acquire->predicate == "@!%p0" && acquire->bytes == 4);
+    const auto release = hbfsim::ptx::parse_memory_op(
+        "st.release.gpu.global.u32 [%rd26], %r17;");
+    CHECK(release && release->kind == hbfsim::ptx::AccessKind::Write);
+
     const auto volatile_load = hbfsim::ptx::parse_memory_op(
         "ld.volatile.global.u8 %rd7, [%rd8+4096];");
     CHECK(volatile_load.has_value());

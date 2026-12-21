@@ -2,8 +2,8 @@
 """Live GPU test: a kernel without PTX is discovered, recovered, admitted, bound and timed.
 
 The kernel (tests/gpu/sass_cubin_only_kernel.ptx) is assembled by ptxas into a
-cubin at build time; the host program loads that cubin with cuModuleLoadData,
-so the module has SASS only. Checks:
+cubin at build time; the host program loads only that cubin. With --library the test reloads
+the library and exercises a direct CUkernel and an explicit CUfunction. Checks:
   1. native run (no bpftime): reference output bytes;
   2. switch off, strict policy: the launch that reads an HBF range is not
      modeled (refused);
@@ -43,6 +43,7 @@ def main():
     parser.add_argument('--work', required=True, type=Path)
     parser.add_argument('--profile', type=Path, default=ROOT / 'configs' / 'profiles' / 'nominal.json')
     parser.add_argument('--ptxas', default=shutil.which('ptxas') or '/usr/local/cuda-13.0/bin/ptxas')
+    parser.add_argument('--library', action='store_true', help='exercise both Library API launch forms')
     args = parser.parse_args()
     build = args.build_dir.absolute()
     work = args.work.absolute()
@@ -51,6 +52,7 @@ def main():
     work.mkdir(parents=True)
     host = build / 'tests' / 'gpu' / 'sass_cubin_only_live_test'
     cubin = build / 'tests' / 'gpu' / 'sass_cubin_only_kernel.cubin'
+    command = [str(host), '--cubin', str(cubin)] + (['--library'] if args.library else [])
     env = dict(os.environ, HBFSIM_BUILD_DIR=str(build), HBFSIM_BPFTIME_BUILD_DIR=str(args.bpftime_build_dir.absolute()),
                HBFSIM_BPFTIME_PROBE=str(build / 'sass_cubin_probe.bpf.o'),
                HBFSIM_DAEMON_PATH=str(build / 'hbfsimd'))
@@ -59,10 +61,10 @@ def main():
     def timed_command(name):
         report_dir = work / f'{name}-report'
         report_dir.mkdir(exist_ok=True)
-        return [str(host), '--cubin', str(cubin), '--profile', str(args.profile.absolute()),
+        return [*command, '--profile', str(args.profile.absolute()),
                 '--report-dir', str(report_dir), '--output', str(work / f'{name}.json')]
 
-    native = subprocess.run([str(host), '--cubin', str(cubin), '--baseline', '--output', str(work / 'native.json')],
+    native = subprocess.run([*command, '--baseline', '--output', str(work / 'native.json')],
                             capture_output=True, text=True)
     reference = json.loads((work / 'native.json').read_text()) if (work / 'native.json').is_file() else {}
     print('native:', reference or native.stderr.strip())
@@ -82,7 +84,7 @@ def main():
     refused = sum(1 for r in coverage if r.get('allowed') is False)
     print(f'switch off, strict: exit={strict.returncode} launch_result={strict_report.get("launch_result")} '
           f'coverage modeled={modeled} refused={refused}')
-    if modeled != 0 or (strict_report.get('launch_result', 1) == 0 and refused == 0):
+    if modeled != 0 or strict_report.get('launch_result') != 801 or refused < 1:
         failures.append('with the switch off the cubin-only launch was modeled or ran unrefused under strict policy')
 
     cases = work / 'cases.json'
@@ -102,14 +104,35 @@ def main():
         failures.append(f'workflow exited {workflow.returncode}')
     if not counts.get('bound_kernels'):
         failures.append('no recovered kernel was bound')
-    if not counts.get('modeled_launches'):
-        failures.append('the timed run modeled no launch')
+    if counts.get('modeled_launches', 0) < (2 if args.library else 1):
+        failures.append('missing modeled launch')
     if timed.get('out_sha256') != reference.get('out_sha256'):
         failures.append('timed output differs from the native output')
     if not timed.get('fast_requests'):
         failures.append('no HBF request in the timed run')
     if not timed.get('charged_wait_ns'):
         failures.append('wait counters stayed zero')
+    if args.library:
+        if not 0 < timed.get('first_requests', 0) < timed.get('fast_requests', 0):
+            failures.append('both Library API launches must issue HBF requests')
+        events = summary.get('steps', {}).get('run', {}).get('binding_events', {})
+        if events.get('bound') != 2:
+            failures.append('each library generation needs its own binding')
+        # The same symbol without an admission must still run natively in auto mode.
+        manifest = work / 'unadmitted-variants.json'
+        manifest.write_text(json.dumps({'schema': 'hbfsim.sass_recovered_variants.v1', 'variants': []}))
+        fallback_env = dict(env, HBFSIM_ENABLE_SASS_LIFTER='1', HBFSIM_INSTRUMENTATION_POLICY='auto',
+                            HBFSIM_SASS_RECOVERED_MANIFEST=str(manifest),
+                            HBFSIM_COVERAGE_PATH=str(work / 'unadmitted-coverage.jsonl'),
+                            HBFSIM_PASS_MANIFEST_PATH=str(work / 'unadmitted-manifest.jsonl'))
+        fallback = subprocess.run([str(ROOT / 'scripts' / 'run_with_bpftime.sh'), '--', *timed_command('unadmitted')],
+                                  env=fallback_env, capture_output=True, text=True)
+        path = work / 'unadmitted.json'
+        result = json.loads(path.read_text()) if path.is_file() else {}
+        # The wrapper signals lack of instrumentation with exit 70.
+        if (fallback.returncode not in (0, 70) or result.get('out_sha256') != reference.get('out_sha256')
+                or result.get('fast_requests') != 0 or result.get('charged_wait_ns') != 0):
+            failures.append('unadmitted library launch did not fall back to the native kernel')
     for f in failures:
         print('FAIL:', f)
     print('sass cubin-only live test', 'FAILED' if failures else 'PASSED')

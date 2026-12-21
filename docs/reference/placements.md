@@ -114,6 +114,8 @@ python3 scripts/placement.py --launch
 Both clients reserve bandwidth in the same [demand queue](../perf/shared-hbf-pool.md).
 Their HBM caches remain independent. Use a fresh file for each job and unset
 both variables afterward. The deployment check sets up its own single client.
+For GPUs on separate hosts, use the [private Unix socket
+transport](../perf/shared-hbf-pool.md#gpus-on-separate-hosts) with SSH forwarding.
 
 The runtime recognizes `a5-hbf-pool` by `hbfsim_arch.id`, independently of
 the display name. The default pool link carries 48 GB/s of payload and adds

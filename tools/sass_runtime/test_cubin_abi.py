@@ -25,6 +25,16 @@ class CubinParameterTest(unittest.TestCase):
         subprocess.run(["ptxas", "-arch=" + self.sm, path, "-o", output], check=True)
         return output
 
+    def test_device_only_member_has_no_launch_entries(self):
+        source = self.root / "helper.ptx"
+        source.write_text(f".version 8.7\n.target {self.sm}\n.address_size 64\n"
+                          ".visible .func helper() { ret; }\n")
+        cubin = source.with_suffix(".cubin")
+        subprocess.run(["ptxas", "-arch=" + self.sm, "-c", source, "-o", cubin], check=True)
+        with self.assertRaisesRegex(ValueError, "no CUDA launch"):
+            cubin_entries("cuobjdump", cubin)
+        self.assertEqual(cubin_entries("cuobjdump", cubin, allow_empty=True), set())
+
     def test_indirect_branch_targets_do_not_hide_parameter_bank(self):
         # cuobjdump prints EIATTR_INDIRECT_BRANCH_TARGETS with empty lines inside the
         # attribute; the parameter bank attributes that follow must still be read.

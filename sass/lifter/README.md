@@ -23,6 +23,8 @@ The SASS-to-PTX recovery in HBFSim is this project's work, built on the SASS fro
 - `mod.rs` is a reduced version of Concordia's `mod.rs` that declares these modules.
 - `main.rs` (the command-line diagnostic) and the small programs in `src/bin/` were written for HBFSim; Concordia's `ptx/src/bin/` at that commit has no counterpart. The diagnostic's JSON report names this crate as the tool and Concordia `c60cfd8` as the base it is derived from.
 
+HBFSim also carries local fixes for register pairs and predicate results. For example, an adjacent `IADD3` / `IADD3.X` pair passes carry between the low and high halves. A 64-bit select writes both registers. [The GPU regression](../../tests/sass/gpu_wide_rows.py) checks these cases at overflow boundaries. A device assertion in the supported embedding kernel uses a checked call sequence and relocation. Other indirect calls still require their own lowering.
+
 Before this directory existed the lifter lived in three places: the frozen crate under `reproduction/sass-final147-20260926/` (lifter.rs SHA-256 `0ec6653a...`), and two later lines developed from it, one for tensor-core GEMM kernels (candidate v19, lifter.rs `0ada6bba...`) and one for normalization and embedding kernels (candidate v23, lifter.rs `a47c8b98...`). This crate is a three-way merge of the two later lines with the frozen crate as the base:
 
 - Kernel-specific paths of both lines are kept. They are keyed on the kernel name and a SHA-256 of its instruction text, so they do not apply to other kernels.
@@ -45,7 +47,7 @@ By default (best effort) such a row still gets a lowering, and the report lists 
 
 A kernel is `REJECTED` only when a row has no lowering at all, the input listing has a structural problem, or ptxas does not assemble the emitted PTX for the requested target (`--ptxas PATH`, else `HBFSIM_PTXAS`, else `ptxas` on `PATH`; `--ptxas off` skips the check and the report says `NOT_RUN`). Otherwise the status is `RECOVERED_EXACT` (no approximation) or `RECOVERED_APPROXIMATE`. Fixes that have an exact lowering stay exact: the `IMAD.HI.U32` carry, negative displacements, the `UIADD3` with `UPT` operands, and sign prefixes on float operands are not replaced by their old lowerings.
 
-`--strict` (or `HBFSIM_SASS_LIFTER_STRICT=1`) restores the exact-or-reject policy: every row without an exact lowering, every synchronization row and every domain restriction becomes a rejection reason, and the PTX goes to the quarantine file. The strict output is byte-identical to the output before best effort was added.
+`--strict` (or `HBFSIM_SASS_LIFTER_STRICT=1`) restores the exact-or-reject policy: every row without an exact lowering, every synchronization row and every domain restriction becomes a rejection reason, and the PTX goes to the quarantine file. Exact lowerings are shared by both modes.
 
 `tests/ptxas_roundtrip.rs` compiles small PTX kernels with ptxas for sm_120, lists them with cuobjdump, lifts them, compiles and lists again; for an exact form the two listings must agree row by row after register renaming (value numbering) with no approximation reported, and for a form without an exact lowering `--strict` must reject it and the default run must give the outcome named in the case (approximate of a given kind, approximate but rejected by ptxas, or no lowering). `tests/single_rows.rs` runs single SASS rows through the diagnostic in both modes without NVIDIA tools.
 

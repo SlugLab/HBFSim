@@ -30,9 +30,27 @@ def kernel_names(payload: bytes) -> tuple[str, ...]:
     }))
 
 
+def wait_shared_bytes(source: pathlib.Path, kernel: str) -> int:
+    """Return per-block shared bytes only for matching SM 120 Triton metadata."""
+    try:
+        data = json.loads(source.with_suffix(".json").read_bytes())
+        target = data["target"]
+        shared = data["shared"]
+        if (data["name"] == kernel and data.get("num_ctas", 1) == 1
+                and target["backend"] == "cuda" and target["arch"] == 120
+                and target["warp_size"] == 32 and type(shared) is int
+                and 0 < shared <= 101376):
+            return shared
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return 0
+
+
 def stage_ptx(cache_root: pathlib.Path, staging_dir: pathlib.Path, *,
               kernel: str | None = None,
-              transformer: Transformer | None = None) -> dict[str, Any]:
+              transformer: Transformer | None = None,
+              source_transformer: Callable[[bytes, str, pathlib.Path], bytes] | None = None,
+              ) -> dict[str, Any]:
     cache_root = cache_root.resolve()
     staging_dir = staging_dir.resolve()
     if not cache_root.is_dir():
@@ -54,9 +72,10 @@ def stage_ptx(cache_root: pathlib.Path, staging_dir: pathlib.Path, *,
             continue
         destination = staging_dir / f"{digest}.ptx"
         selected_kernel = kernel or names[0]
-        staged_payload = (
-            transformer(payload, selected_kernel) if transformer else payload
-        )
+        if source_transformer:
+            staged_payload = source_transformer(payload, selected_kernel, source)
+        else:
+            staged_payload = transformer(payload, selected_kernel) if transformer else payload
         if (not destination.exists() or
                 destination.read_bytes() != staged_payload):
             destination.write_bytes(staged_payload)
@@ -67,7 +86,7 @@ def stage_ptx(cache_root: pathlib.Path, staging_dir: pathlib.Path, *,
             "sources": [str(source.resolve())],
             "bytes": len(payload),
             "staged_bytes": len(staged_payload),
-            "prepatched": transformer is not None,
+            "prepatched": transformer is not None or source_transformer is not None,
         }
 
     ordered = [variants[key] for key in sorted(variants)]
@@ -89,7 +108,7 @@ def stage_ptx(cache_root: pathlib.Path, staging_dir: pathlib.Path, *,
 
 
 def transform_one(plugin_path: pathlib.Path, payload: bytes,
-                  kernel: str) -> bytes:
+                  kernel: str, shared_bytes: int = 0) -> bytes:
     plugin = ctypes.CDLL(str(plugin_path.resolve()))
     plugin.process_input.argtypes = (
         ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p
@@ -99,6 +118,7 @@ def transform_one(plugin_path: pathlib.Path, payload: bytes,
         "input": {
             "full_ptx": payload.decode("utf-8"),
             "to_patch_kernel": kernel,
+            "triton_shared_bytes": shared_bytes,
             "global_ebpf_map_info_symbol": "map_info",
             "ebpf_communication_data_symbol": "constData",
         },
@@ -121,16 +141,18 @@ def transform_one(plugin_path: pathlib.Path, payload: bytes,
 
 
 def subprocess_transformer(plugin_path: pathlib.Path,
-                           manifest_path: pathlib.Path) -> Transformer:
-    def invoke(payload: bytes, kernel: str) -> bytes:
+                           manifest_path: pathlib.Path) -> Callable[[bytes, str, pathlib.Path], bytes]:
+    def invoke(payload: bytes, kernel: str, source: pathlib.Path | None = None) -> bytes:
         environment = os.environ.copy()
         environment["HBFSIM_PASS_MANIFEST_PATH"] = str(
             manifest_path.resolve()
         )
+        shared = (wait_shared_bytes(source, kernel)
+                  if source is not None and environment.get("HBFSIM_FAST_CONSUME") in ("wait", "1") else 0)
         completed = subprocess.run(
             [sys.executable, str(pathlib.Path(__file__).resolve()),
              "--transform-one", "--pass-library", str(plugin_path.resolve()),
-             "--kernel", kernel],
+             "--kernel", kernel, "--triton-shared-bytes", str(shared)],
             input=payload, capture_output=True, env=environment,
         )
         if completed.returncode != 0:
@@ -146,6 +168,7 @@ def subprocess_transformer(plugin_path: pathlib.Path,
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--transform-one", action="store_true")
+    parser.add_argument("--triton-shared-bytes", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--cache-root", type=pathlib.Path)
     parser.add_argument("--staging-dir", type=pathlib.Path)
     parser.add_argument("--pass-library", type=pathlib.Path)
@@ -157,7 +180,7 @@ def main() -> int:
         if args.pass_library is None:
             parser.error("--transform-one requires --pass-library")
         sys.stdout.buffer.write(
-            transform_one(args.pass_library, sys.stdin.buffer.read(), args.kernel)
+            transform_one(args.pass_library, sys.stdin.buffer.read(), args.kernel, args.triton_shared_bytes)
         )
         return 0
     if args.cache_root is None or args.staging_dir is None:
@@ -173,7 +196,7 @@ def main() -> int:
         )
     manifest = stage_ptx(
         args.cache_root, args.staging_dir, kernel=args.kernel,
-        transformer=transformer,
+        source_transformer=transformer,
     )
     if not manifest["variants"]:
         raise SystemExit("no Triton PTX variants found")

@@ -368,6 +368,14 @@ RequestStatus CapacityPageService::flush(
     }
 
     bool synchronized = false;
+    // Only dirty pages are written back. With none, every
+    // begin_eviction_in_range below would return nothing after scanning the
+    // whole clock (it skips clean frames before any other check, so the scan
+    // changes nothing), which costs resident pages x frames steps: hours for
+    // a full pool of 524,288 frames.
+    if (cache_.dirty_pages() == 0) {
+        candidates.clear();
+    }
     for (const auto page : candidates) {
         auto eviction = cache_.begin_eviction_in_range(page, 1, true);
         if (!eviction.has_value()) {

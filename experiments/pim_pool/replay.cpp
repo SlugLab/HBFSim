@@ -272,6 +272,10 @@ int main(int argc, char **argv) try {
   for (auto m : {"direct", "local_fifo", "fifo", "merge", "causal"})
     experiment(c, small, local, m, 1, "k31-jitter24", 0, 95000);
   experiment(c, small, local, "phase", 1, "k31-jitter24", 0, 95000);
+  Config power = c;
+  power.limit_power(1200, 8500);
+  for (auto m : {"direct", "fifo", "merge", "phase"})
+    experiment(power, small, local, m, 1, "k31-power24", 0, 95000);
   c.stacks = 32;
   Config low = c;
   low.ops = 1500000000000ULL;

@@ -42,6 +42,17 @@ struct Config {
     ops = 12288000000000ULL;
   U link = 85000000000ULL, rtt = 10000, fabric = 2000000000000ULL;
   U sram = 4194304, accum = 16777216, capacity = 256000000000ULL;
+  // Apply once to the whole installation before splitting private pools.
+  // 200 W controller allowance plus 4.5 W logic per stack. Static envelope,
+  // not a thermal transient or a temperature prediction.
+  void limit_power(U watts, U femtojoules_per_bit) {
+    if (!stacks || stacks > 4096 || watts > 1000000 || !femtojoules_per_bit ||
+        femtojoules_per_bit > 1000000 || 2 * watts <= 400 + 9 * stacks)
+      throw std::invalid_argument("invalid read power budget");
+    auto bytes = __uint128_t(2 * watts - 400 - 9 * stacks) *
+                 1000000000000000ULL / (16 * stacks * femtojoules_per_bit);
+    bw = static_cast<U>(std::min<__uint128_t>(bw, bytes));
+  }
   U bandwidth() const {
     return static_cast<U>(std::min<__uint128_t>(bw, __uint128_t(planes) * page *
                                                         1000000000ULL / tr));

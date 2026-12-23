@@ -69,5 +69,16 @@ int main() {
     rejected = true;
   }
   check(rejected);
+  Config capped;
+  capped.stacks = 24;
+  capped.limit_power(1200, 8500);
+  check(capped.bandwidth() == 546568627450ULL);
+  rejected = false;
+  try {
+    capped.limit_power(300, 8500);
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  check(rejected);
   std::cout << "pim invariants pass\n";
 }

@@ -2,7 +2,7 @@
 
 **A fast HBF simulator that runs real LLM workloads on a real GPU.**
 
-[Current placements](docs/reference/placements.md) · [v1.1 release notes](docs/releases/v1.1.0.md)
+[Design goals](#question) · [Architecture](#architecture) · [Placements](docs/reference/placements.md) · [v1.1 release notes](docs/releases/v1.1.0.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -86,32 +86,36 @@ The memory wall problem is becoming more and more severe in the LLM inference st
 | Vendor parameter sheet | ✗ | ✗ | ✗ | ✗ | The timing parameters of HBF have not been published, and the specification defers them all to each vendor's product datasheet. |
 | HBFSim | ✓ | ✓ | ✓ | ✓ | — |
 
-HBFSim has the following four design goals:
+HBFSim has the following five design goals:
 
-**1. Simulate only HBF, and leave computation to the real GPU**
+**1. Preserve the overlap between memory accesses and computation on the GPU**
 
-- The core judgment of [our paper](https://arxiv.org/abs/2609.09800) is that evaluating HBF does not require simulating the GPU, only modeling the program-visible effects of HBF.
-- HBFSim routes only the accesses within address ranges registered as HBF into the HBF model; computation still runs on the real GPU, and ordinary GPU memory accesses keep their native path.
+A kernel can issue a load and keep computing with data it already has. HBFSim records when the requested page will be ready. At the first instruction that uses the data, the warp waits only for the remaining delay. The GPU schedules other warps as usual.
 
-**2. Fast simulation**
+HBFSim checks each instrumented address against the registered HBF ranges. For a supported [tiled TMA read](docs/reference/tma.md), the first dependent load from shared memory waits for both the GPU copy and the modeled HBF read.
 
-- HBFSim does not re-simulate the GPU in software, so HBFSim does not need to simulate warp instructions one by one the way a cycle-level simulator does.
-- The GPU-local fast path also avoids a host round trip per request.
-- HBFSim simulates about **4,650 times** as fast as HBF simulation based on GPGPU-Sim.
+**2. Instrument kernels even when a library ships only machine code**
 
-**3. Compare different HBF architectures by changing the configuration, without re-recording a trace**
+Some libraries ship GPU kernels as machine code (SASS) without the intermediate code (PTX) that HBFSim rewrites. The optional [SASS recovery workflow](docs/reference/sass-recovery.md) translates supported kernels back to PTX. It runs the original and recovered kernels on the GPU with identical inputs and compares their outputs byte for byte. HBFSim uses the recovered kernel only for launch configurations that passed the check. The same PTX pass instruments both kinds of kernels.
 
-- Every experiment reruns the workload itself on the real GPU and does not replay an old access sequence.
-- HBF parameters are written in a profile (a JSON configuration file under `configs/profiles/`), and switching to another set of parameters only requires switching to another profile.
-- The same address registration can be used either in Timing-only mode to study latency alone or in Capacity mode to study capacity beyond physical GPU memory.
+**3. Keep simulation fast**
 
-**4. Answer concrete design questions**
+The GPU runs the workload directly. Fast computes page readiness on the GPU, avoiding a host round trip for each request. Comprehensive sends every request to MQSim on the host. [Hybrid](docs/reference/hybrid.md) sends a configurable fraction to MQSim and handles the rest on the GPU.
+
+In the [GPGPU-Sim comparison](#methodology), HBFSim ran about **4,650 times** as fast.
+
+**4. Compare different HBF architectures by changing the configuration, without re-recording a trace**
+
+Run the same workload with a different [placement](docs/reference/placements.md). With `--placement daisy-chain`, HBM caches HBF pages. With `--placement side-by-side`, HBM and HBF hold separate sets of weights. The GPU executes the kernels again, so a change in which warps stall can change the order of later requests.
+
+**5. Answer concrete design questions**
 
 HBFSim is used to evaluate various questions on real LLM workloads, for example:
 
 - **Capacity split between HBM and HBF**. Compare [five placements](docs/reference/placements.md) and vary how much data resides in HBM. The first four place HBF on the package. HBF Pool models an external pool shared by clients.
 - **Data placement**: for weights and KV cache with different lifetimes, which to place on HBM and which to place on HBF.
-- **How HBF physical parameters in turn affect architecture settings**: the read/write latency of HBF, two orders of magnitude higher than that of HBM, puts LLM KV prefetching algorithms to a severe test. In addition, the number of HBF devices connected to one GPU, UCIe simulation, and page striping are also among our goals.
+- **Sharing a link across stacks.** When one GPU reads from several HBF stacks, does striping pages across more stacks improve throughput, or does the link limit it? The optional [UCIe backend](docs/ucie/README.md) routes reads to one MQSim worker per stack and models transfers over the shared link. It supports reads only and has been tested on the CPU.
+- **Expert prefetching.** How early must an MoE router predict the next expert to hide the read latency? For pools with a modeled HBM cache, [prefetching](include/hbfsim/prefetch.h) reserves bandwidth and records when each page will be ready. A later read waits only for the unfinished part of the transfer.
 - **Slowdown caused by temperature**: the temperature where the transistors sit inside the chip is higher than the temperature of the package surface.
   - The hotter NAND gets, the shorter its data retention period, so refresh has to run more often, and refresh also takes bandwidth.
   - A simulator that does not model temperature reports a rate that does not change over time, and so overestimates the sustainable service rate of HBF over a long run.
@@ -213,10 +217,10 @@ Industry evaluations of HBF do not agree, and each draws its conclusions from it
 ## Overall architecture
 
 <div align="center">
-  <img src="docs/assets/hbfsim-architecture.png" alt="HBFSim architecture: host-side registration and PTX rewriting; on the real GPU, accesses split into two branches by whether they fall in a registered HBF address range: in Capacity mode a registered access is served by the frame cache in GPU memory, which the host capacity service fills from the HBF data file on a miss, and an unregistered access keeps its native path; below are the online HBF timing and thermal models" width="900">
+  <img src="docs/assets/hbfsim-architecture.png" alt="HBFSim routes native and recovered PTX through one pass. The GPU runs the kernels and the placement and timing models determine when pages are ready." width="1100">
 </div>
 
-**The host side determines which accesses need to be modeled, the real GPU executes the computation, and the HBF model provides media service time and capacity behavior.** In the figure, solid boxes denote default runtime components and dashed boxes denote optional or experimental components; for the specific conditions to enable each component, see [Default configuration](#configuration). In the figure, the registered branch to Frame cache applies to Capacity mode; in Timing-only mode, a registered access also keeps its data in place in GPU memory, and only the wait in Device helpers adds the modeled delay.
+The dashed line separates the running system above from the HBF model below. Blue arrows trace actual page data. On a Capacity miss, the host reads the backing file and fills a frame in GPU memory. In Timing-only mode, the data stays in place. The model returns a ready time to the kernel. [View the full diagram](docs/assets/hbfsim-architecture.svg).
 
 <a id="methodology"></a>
 ## Why traditional evaluation methods cannot be reused

@@ -2,7 +2,7 @@
 
 **一个在真实 GPU 上运行真实 LLM 负载的快速 HBF 模拟器。**
 
-[当前放置方式](docs/reference/placements.md) · [v1.1 发布说明](docs/releases/v1.1.0.md)
+[设计目标](#question) · [总体架构](#architecture) · [放置方式](docs/reference/placements.md) · [v1.1 发布说明](docs/releases/v1.1.0.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml/badge.svg)](https://github.com/SlugLab/HBFSim/actions/workflows/ci.yml)
@@ -82,32 +82,36 @@ v1.0 已知限制:
 | 厂商参数表 | ✗ | ✗ | ✗ | ✗ | HBF 的时序参数尚未公布，规范把它们都留给了各厂商的产品数据表。 |
 | HBFSim | ✓ | ✓ | ✓ | ✓ | — |
 
-HBFSim 的设计目标有下面四条：
+HBFSim 的设计目标有下面五条：
 
-**1. 只模拟 HBF，计算交给真实 GPU**
+**1. 保留 GPU 上访存与计算的重叠**
 
-- [我们的论文](https://arxiv.org/abs/2609.09800)的核心判断是，评估 HBF 不需要模拟 GPU，只需要建模 HBF 对程序可见的影响。
-- HBFSim 只把注册为 HBF 的地址区间内的访问接入 HBF 模型；计算仍由真实 GPU 执行，普通显存访问保留原生路径。
+内核发出读请求后，还能用已有的数据继续计算。HBFSim 记录所请求页面的就绪时间。执行到第一条使用这份数据的指令时，warp 只需等待剩余的时间。GPU 仍按原来的方式调度其他 warp。
 
-**2. 模拟速度快**
+HBFSim 检查插桩处的访问地址是否落在已注册的 HBF 区间内。对于支持的 [TMA 分块读取](docs/reference/tma.md)，首次从共享内存读取这批数据的指令要等 GPU 复制和模拟的 HBF 读取都完成。
 
-- HBFSim 不在软件里重新模拟 GPU，因此不需要像周期级模拟器那样逐条模拟 warp 指令。
-- GPU 本地快速路径还避免了逐请求的主机往返。
-- HBFSim 的模拟速度约是基于 GPGPU-Sim 的 HBF 模拟的 **4,650 倍**。
+**2. 让只提供机器码的库函数也能参与模拟**
 
-**3. 改配置就能比较不同 HBF 架构，不用重录 trace**
+有些库只提供 GPU 机器码（SASS），没有可供 HBFSim 改写的中间代码（PTX）。可选的 [SASS 恢复工具](docs/reference/sass-recovery.md)把支持的内核从 SASS 转回 PTX，在 GPU 上用相同输入运行原内核和恢复后的内核，逐字节比对输出。HBFSim 只在验证通过的启动配置下使用恢复后的内核。两类内核共用同一套 PTX 插桩代码。
 
-- 每次实验都在真实 GPU 上重新运行负载本身，不回放旧的访问序列。
-- HBF 参数写在 profile（`configs/profiles/` 下的 JSON 配置文件）里，换一组参数只需要换一份 profile。
-- 同一套地址注册既可以用 Timing-only 模式只研究延迟，也可以用 Capacity 模式研究超出物理显存的容量。
+**3. 降低模拟开销**
 
-**4. 回答具体的设计问题**
+真实 GPU 直接运行负载。Fast 在 GPU 上计算页面就绪时间，省去每次请求与主机之间的往返。Comprehensive 把每个请求交给主机上的 MQSim。[Hybrid](docs/reference/hybrid.md) 按设定比例把部分请求交给 MQSim，其余请求由 GPU 处理。
+
+在[与 GPGPU-Sim 的对比实验](#methodology)中，HBFSim 的模拟速度约为基于 GPGPU-Sim 的 HBF 模拟的 **4,650 倍**。
+
+**4. 改配置就能比较不同 HBF 架构，不用重录 trace**
+
+用同一个负载比较[不同的放置方式](docs/reference/placements.md)。选择 `--placement daisy-chain` 时，HBM 缓存 HBF 页面。改用 `--placement side-by-side` 时，HBM 和 HBF 分别存放不同的权重。每次实验都在 GPU 上重新执行内核。等待数据的 warp 变了，后续请求的发出顺序也可能随之改变。
+
+**5. 回答具体的设计问题**
 
 HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 
 - **HBM 与 HBF 的容量划分**。可以比较[五种放置方式](docs/reference/placements.md)，调整 HBM 中的数据占比。前四种把 HBF 放在封装内，HBF Pool 则模拟多个客户端共享的外部存储池。
 - **数据放置**：权重、不同生命周期的 KV cache，哪些放到 HBM 上，哪些放到 HBF 上。
-- **HBF 物理参数如何反过来影响架构设置**：HBF 高于 HBM 两个数量级的读写延迟极大地考验 LLM KV 的预取算法。此外，一个 GPU 连接的 HBF device 数、UCIe 模拟以及 page 条带化也是我们的目标之一。
+- **多个 HBF 堆栈共用一条链路。** 一个 GPU 从多个堆栈读取数据时，把页面分散到更多堆栈能提高吞吐量吗？链路带宽何时会成为瓶颈？可选的 [UCIe 后端](docs/ucie/README.md)模拟共享链路上的传输，每个堆栈由一个独立的 MQSim 进程处理读请求。该后端仅支持读取，已在 CPU 上验证。
+- **专家预取。** MoE 路由器需要提前多久预测出下一个专家，才能隐藏权重读取延迟？对于带有模拟 HBM 缓存的存储池，[预取操作](include/hbfsim/prefetch.h)会预留带宽并记录每页的就绪时间。随后读取该页时，只需等待尚未完成的那部分传输。
 - **温度带来的降速**：芯片内部晶体管所在处的温度，比封装表面的温度高。
   - NAND 温度越高，数据保持期限越短，需要更频繁地刷新，而刷新也要占用带宽。
   - 模拟器如果不建模温度，报出的就是一个不随时间变化的速率，会高估 HBF 在长时间运行中的可持续服务速率。
@@ -196,10 +200,10 @@ HBF 把 NAND flash 堆叠在加速器封装内，位于 HBM 之下、SSD 之上�
 ## 总体架构
 
 <div align="center">
-  <img src="docs/assets/hbfsim-architecture.png" alt="HBFSim 架构：主机侧注册与 PTX 改写；真实 GPU 上的访问按是否落在已注册的 HBF 地址范围分成两支，已注册的在 Capacity 模式下由 GPU 显存里的 Frame cache 供给、未命中时由主机容量服务从 HBF 数据文件读页，未注册的照原路径访问；下方是在线 HBF 时序与热学模型" width="900">
+  <img src="docs/assets/hbfsim-architecture.png" alt="原生 PTX 和从 SASS 恢复的 PTX 共用插桩流程。真实 GPU 执行内核，放置模型和时序模型决定页面何时就绪。" width="1100">
 </div>
 
-**主机侧确定哪些访问需要建模，真实 GPU 执行计算，HBF 模型提供介质服务时间与容量行为。** 图中的实线框表示默认运行时组件，虚线框表示可选或实验组件；具体启用条件见[默认配置](#configuration)。图中 registered 一支连到 Frame cache，对应 Capacity 模式；Timing-only 模式下，已注册访问的数据同样留在 GPU 显存原处，只由 Device helpers 的等待加上模拟延迟。
+虚线上方是真实运行的主机和 GPU，下方是 HBF 模型。蓝色箭头表示实际传输的页面数据。Capacity 模式下，缺页时主机从后备文件读取页面，填入显存中的页框。Timing-only 模式下，数据保留在原处，模型向内核返回页面就绪时间。[查看矢量图](docs/assets/hbfsim-architecture.svg)。
 
 <a id="methodology"></a>
 ## 为什么不能沿用传统评估方法

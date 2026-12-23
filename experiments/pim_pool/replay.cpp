@@ -207,6 +207,61 @@ void private_ping(Config cfg, const Trace &t) {
             << ',' << jobs << ',' << ops << ',' << bytes << ',' << wire << ','
             << internal << ',' << times[0] << ',' << times[1] << ",,,0\n";
 }
+// Two clients with independent GPU state. One returns from a tool call,
+// the other decodes four steps. Only issue a layer once its previous
+// result is back. Each prefill chunk goes through every layer in order.
+void mixed(Config c) {
+  const U prompt = 886, active = 48, steps = 4;
+  auto routes = synthetic(c, prompt + active * steps);
+  std::ofstream out("mixed.csv");
+  out.exceptions(std::ios::failbit);
+  out << "chunk,step0_ns,step1_ns,step2_ns,step3_ns,prefill_end_ns,decode_"
+         "bytes,prefill_bytes,decode_ops,prefill_ops,wire,max_decode_layer_"
+         "ns\n";
+  for (U chunk : {0, 886, 32, 96, 64, 1}) {
+    U width = chunk;
+    Pool pool(c);
+    U dl = 0, pl = 0, offset = chunk ? 0 : prompt;
+    U d = 0, p = 0, db = 0, pb = 0, dc = 0, pc = 0, wire = 0, peak = 0,
+      previous = 0;
+    out << chunk;
+    while (dl < steps * c.layers || offset < prompt) {
+      if (offset < prompt && (dl == steps * c.layers || p <= d)) {
+        // Mode 1 uses the decoder's observed end notification. Do not
+        // widen a chunk mid-layer or act before the final reply.
+        if (chunk == 1 && pl == 0)
+          width = (dl == steps * c.layers && p >= d) ? prompt : 32;
+        const U count = std::min(width, prompt - offset);
+        auto start = routes[pl].begin() + offset;
+        auto r = pool.issue(p, Rows(start, start + count), true, false);
+        p = r.ready;
+        pb += r.physical;
+        pc += r.ops;
+        wire += r.in + r.out;
+        if (++pl == c.layers) {
+          pl = 0;
+          offset += count;
+        }
+      } else {
+        auto start =
+            routes[dl % c.layers].begin() + prompt + active * (dl / c.layers);
+        auto r = pool.issue(d, Rows(start, start + active), true, false);
+        peak = std::max(peak, r.ready - d);
+        d = r.ready;
+        db += r.physical;
+        dc += r.ops;
+        wire += r.in + r.out;
+        if (++dl % c.layers == 0) {
+          out << ',' << (d - previous);
+          previous = d;
+        }
+      }
+    }
+    out << ',' << p << ',' << db << ',' << pb << ',' << dc << ',' << pc << ','
+        << wire << ',' << peak << '\n';
+  }
+}
+
 int main(int argc, char **argv) try {
   if (argc != 3)
     return 2;
@@ -268,6 +323,7 @@ int main(int argc, char **argv) try {
   // A smaller shared box versus private devices with equal total stacks.
   private_ping(c, small);
   c.stacks = 24;
+  mixed(c);
   private_ping(c, small);
   for (auto m : {"direct", "local_fifo", "fifo", "merge", "causal"})
     experiment(c, small, local, m, 1, "k31-jitter24", 0, 95000);

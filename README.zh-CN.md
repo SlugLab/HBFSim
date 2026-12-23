@@ -98,7 +98,7 @@ HBFSim 检查插桩处的访问地址是否落在已注册的 HBF 区间内。�
 
 真实 GPU 直接运行负载。Fast 在 GPU 上计算页面就绪时间，省去每次请求与主机之间的往返。Comprehensive 把每个请求交给主机上的 MQSim。[Hybrid](docs/reference/hybrid.md) 按设定比例把部分请求交给 MQSim，其余请求由 GPU 处理。
 
-在[与 GPGPU-Sim 的对比实验](#methodology)中，HBFSim 的模拟速度约为基于 GPGPU-Sim 的 HBF 模拟的 **4,650 倍**。
+HBFSim 的模拟速度约是基于 GPGPU-Sim 的 HBF 模拟的 **4,650 倍**。
 
 **4. 改配置就能比较不同 HBF 架构，不用重录 trace**
 

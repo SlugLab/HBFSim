@@ -102,7 +102,7 @@ Some libraries ship GPU kernels as machine code (SASS) without the intermediate 
 
 The GPU runs the workload directly. Fast computes page readiness on the GPU, avoiding a host round trip for each request. Comprehensive sends every request to MQSim on the host. [Hybrid](docs/reference/hybrid.md) sends a configurable fraction to MQSim and handles the rest on the GPU.
 
-In the [GPGPU-Sim comparison](#methodology), HBFSim ran about **4,650 times** as fast.
+HBFSim simulates about **4,650 times** as fast as HBF simulation based on GPGPU-Sim.
 
 **4. Compare different HBF architectures by changing the configuration, without re-recording a trace**
 

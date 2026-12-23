@@ -90,6 +90,12 @@ assigned in the internal defect register described at the top of this file.
 
 ## Modeling: stacks, links and topology
 
+The [UCIe backend](docs/ucie/README.md) currently supports reads only. The [CPU validation](docs/proofs/2026-10-06-ucie-release-cpu.md) is complete.
+
+- [ ] Add write support to the UCIe backend.
+- [ ] Validate the UCIe backend with a GPU workload.
+- [ ] Compare capacity and bandwidth as the number of HBF stacks changes.
+
 - [ ] Add `configs/systems/` as a system-level configuration layer, holding HBM stack count, capacity, bandwidth and latency; HBF stack count with a reference to a device profile; topology; per-link bandwidth and latency; and address mapping. `configs/eq3_thermal/topologies/` already holds four topology files with `layout` values `direct`, `daisy` and `dual`, but each file is a thermal-graph fixture marked `UNCALIBRATED_TEST_FIXTURE` and carries no link bandwidth, latency or queue field. 2 to 3 days. No GPU hardware.
   - Evidence that closes it: a schema, a parser, validation and tests, with the timing path reading the new layer.
 - [ ] Keep `configs/profiles/*.json` frozen as the description of one HBF media device, and structure the configuration code as device profile, then stack organization, then interconnect topology, even where all three collapse into one file on disk. Folded into the `configs/systems/` entry above; the value is that MQSim, the tests and the historical results stay interpretable. No GPU hardware.
@@ -159,7 +165,7 @@ Each entry below names the artifact inline, so the artifact is the evidence.
 - [x] Rewrite `README.md` around a runnable quick start, and add `README.zh-CN.md`, `TODO.md`, `CONTRIBUTING.md` and `docs/README.md`.
 - [x] Verify the public clone path end to end. On a machine holding no credential for the private Overleaf repository, `git clone --recurse-submodules https://github.com/SlugLab/HBFSim.git` checked out bpftime and MQSim and skipped `paper`; `HBFSIM_ENABLE_CUDA=OFF HBFSIM_ENABLE_MQSIM=ON ./scripts/bootstrap.sh` configured, all 152 targets built, and `ctest` reported 31 of 31 passing with the three environment-bound tests excluded.
 - [x] Tag the first release, `v0.1.0`, covering the repository presentation work in this section.
-- [x] Add the UCIe multi-stack interface and release `v0.1.1`, in commit `d2e6ce2`. `HBFSIM_ENABLE_UCIE` is off by default, the interface is read-only, and validation is CPU-side; the artifacts are `docs/releases/v0.1.1.md`, `docs/ucie/README.md` and `docs/proofs/2026-10-06-ucie-release-cpu.md`.
+- [x] Add the UCIe multi-stack interface and release `v0.1.1`, in commit `d2e6ce2`. See the [release notes](docs/releases/v0.1.1.md).
 - [x] Make SASS→PTX recovery optional and fix PTX target compatibility, in commit `fccfd23`. The ordinary entry point defaults to `HBFSIM_ENABLE_SASS_LIFTER=0`. Both bpftime build paths keep the PTX target features and report the compiler diagnostics. The artifacts are the "PTX compilation failures" section of `docs/troubleshooting.md` and `tests/integration/test_bpftime_ptx_compatibility.py`.
 - [x] Rewrite `README.md` and `README.zh-CN.md` around why an HBF simulator is needed, adding a Key features section and a Roadmap section. Redraw the architecture figure and the comparison figure in draw.io, as `docs/assets/hbfsim-architecture.drawio` and `docs/assets/hbfsim-comparison.drawio`.
 

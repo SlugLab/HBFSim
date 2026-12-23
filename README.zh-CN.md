@@ -110,7 +110,7 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 
 - **HBM 与 HBF 的容量划分**。可以比较[五种放置方式](docs/reference/placements.md)，调整 HBM 中的数据占比。前四种把 HBF 放在封装内，HBF Pool 则模拟多个客户端共享的外部存储池。
 - **数据放置**：权重、不同生命周期的 KV cache，哪些放到 HBM 上，哪些放到 HBF 上。
-- **多个 HBF 堆栈共用一条链路。** 一个 GPU 从多个堆栈读取数据时，把页面分散到更多堆栈能提高吞吐量吗？链路带宽何时会成为瓶颈？可选的 [UCIe 后端](docs/ucie/README.md)模拟共享链路上的传输，每个堆栈由一个独立的 MQSim 进程处理读请求。该后端仅支持读取，已在 CPU 上验证。
+- **多个 HBF 堆栈共用一条链路。** 一个 GPU 从多个堆栈读取数据时，把页面分散到更多堆栈能提高吞吐量吗？链路带宽何时会成为瓶颈？可选的 [UCIe 后端](docs/ucie/README.md)模拟共享链路上的传输，每个堆栈由一个独立的 MQSim 进程处理读请求。
 - **专家预取。** MoE 路由器需要提前多久预测出下一个专家，才能隐藏权重读取延迟？对于带有模拟 HBM 缓存的存储池，[预取操作](include/hbfsim/prefetch.h)会预留带宽并记录每页的就绪时间。随后读取该页时，只需等待尚未完成的那部分传输。
 - **温度带来的降速**：芯片内部晶体管所在处的温度，比封装表面的温度高。
   - NAND 温度越高，数据保持期限越短，需要更频繁地刷新，而刷新也要占用带宽。
@@ -125,7 +125,7 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 - **按地址注册，只给 HBF 地址计时**：应用通过 [C API](include/hbfsim/api.h) 注册 HBF 地址范围；未注册的地址保持原生访存路径，不注入 HBF 延迟。
 - **Timing-only 与 Capacity 两种模式**：Timing-only 模式下数据留在 GPU 显存中，只对已注册访问注入模拟延迟。Capacity 模式用文件承载逻辑数据，GPU 显存中的有界 page cache 保存常驻页面，让超出物理显存的逻辑容量也能运行；已在显存为 98 GB 的 GPU 上验证 110 GiB 逻辑地址范围的稀疏访问。
 - **两种时序后端**：`reference` 把请求交给在线 MQSim，使用详细介质服务模型；`fast` 根据所选 profile 在 GPU 本地计算时序，避免逐请求的主机往返；另有结合两者的 `hybrid` 模式。
-- **一个 GPU 连接多个 HBF device（UCIe，可选）**：建模 AXI 读传输、跨 HBF device 的 page 条带化与请求合并，每个 HBF device 对应一个 MQSim worker；通过 `HBFSIM_ENABLE_UCIE=ON` 启用；当前为只读接口，已完成 CPU 侧验证。
+- **一个 GPU 连接多个 HBF device（UCIe，可选）**：建模 AXI 读传输、跨 HBF device 的 page 条带化与请求合并，每个 HBF device 对应一个 MQSim worker；通过 `HBFSIM_ENABLE_UCIE=ON` 启用。
 - **热学与可靠性（可选）**：把结温、服务策略、数据保持期限与刷新连接起来。
 - **启动前的覆盖检查**：coverage gate 在每次 kernel 启动前检查该次执行是否处于可建模范围；Capacity 地址可能进入无法证明安全的代码时，拒绝 kernel 启动。
 - **建模时间与墙上时间分开报告**：介质基准与 CUDA 微基准分别输出建模的器件时间和墙上时间，不把模拟器自身的开销算成 HBF 延迟。
@@ -297,7 +297,7 @@ HBFSim 将 **MQSim 用作 flash 介质模型，而不是 SSD 主机软件栈模�
 
 FAST 的合成配置用于假设参数扫描，`cd8p-vmem-p50` 则采用实测软件路径的标定曲线。详见[后端实验](docs/proofs/2026-08-11-hybrid-complete.md)。
 
-可选的 **UCIe 多 HBF device 后端**（代码与配置中称 multistack）模拟一个 GPU 连接多个 HBF device 的情形，进一步建模 AXI 读传输、跨 HBF device 的 page 条带化、请求合并与独立服务上限，每个 HBF device 对应一个 MQSim worker。该路径通过 `HBFSIM_ENABLE_UCIE=ON` 启用，当前为只读接口，已完成 CPU 侧验证。[UCIe 文档](docs/ucie/README.md) · [v0.1.1 发布说明](docs/releases/v0.1.1.md)
+可选的 **UCIe 多 HBF device 后端**（代码与配置中称 multistack）模拟一个 GPU 连接多个 HBF device 的情形，进一步建模 AXI 读传输、跨 HBF device 的 page 条带化、请求合并与独立服务上限，每个 HBF device 对应一个 MQSim worker。该路径通过 `HBFSIM_ENABLE_UCIE=ON` 启用。[UCIe 文档](docs/ucie/README.md) · [v0.1.1 发布说明](docs/releases/v0.1.1.md)
 
 ### 5. 热学与可靠性：让温度反馈到介质服务
 
@@ -322,7 +322,7 @@ EQ3 记录服务与维护相关统计，并在成功擦除时累加磨损计数�
 |---|---|---|
 | `HBFSIM_ENABLE_CUDA` | `ON` | CUDA 插桩与运行时组件 |
 | `HBFSIM_ENABLE_MQSIM` | `ON` | MQSim 主机服务 |
-| `HBFSIM_ENABLE_UCIE` | `OFF` | UCIe 多 HBF device 只读后端，当前已验证 CPU 路径 |
+| `HBFSIM_ENABLE_UCIE` | `OFF` | UCIe 多 HBF device 后端 |
 | `HBFSIM_ENABLE_LLM_TESTS` | `OFF` | llama.cpp 与 vLLM 集成测试 |
 | `HBFSIM_ENABLE_EVAL_TOOLS` | `OFF` | 离线评估、预取敏感性模型与回放工具 |
 | `HBFSIM_ENABLE_TIMING_FUTURES` | `OFF` | 依赖点等待实验路径，要求 CUDA 13 与 `sm_120` |
@@ -413,14 +413,14 @@ HBFSim 的公开验证覆盖真实推理框架接入、权重注册与消费者�
 - [x] **GPU 访存接入与容量层：** 显式地址注册、PTX 自动改写、启动覆盖检查，以及 Timing / Capacity 两种模式。
 - [x] **在线介质建模：** MQSim 参考路径、GPU 本地快速路径和混合模式，以及可选 EQ3 热学与维护模块。
 - [x] **推理框架与权重接入：** vLLM、llama.cpp 适配；OLMoE 原生 PTX 的 98-storage 验证与可选 SASS 路径的 147-storage 固定请求验证。
-- [x] **多 HBF device 扩展：** UCIe 只读接口、独立 MQSim worker、条带化与请求合并，完成 CPU 侧验证。
+- [x] **多 HBF device 扩展：** UCIe 接口、独立 MQSim worker、页面条带化与请求合并。
 - [x] **等待与兼容性改进：** 依赖点等待实验实现及 RTX 5090 语义检查，修复 PTX target 兼容与多组时序、插桩缺陷。
 
 ### 正在推进
 
 - [ ] **修复写入与淘汰语义：** 按 4 KiB 编程单元建模写入，遵守顺序编程约束，修复 frame 生命周期竞争。
 - [ ] **完善介质数据复用：** 引入 page buffer 与跨 warp 页面驻留过滤，避免将重复访问重复计为介质读取。
-- [ ] **扩展多 HBF device 能力：** 增加写路径、GPU 验证及不同 HBF device 数量下的容量与带宽扫描。
+- [ ] **[扩展 UCIe 后端](TODO.md#modeling-stacks-links-and-topology)**，支持更多配置，比较不同堆栈数量下的容量和带宽。
 
 <a id="documentation"></a>
 ## 文档与代码导航

@@ -114,7 +114,7 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 
 - **Capacity split between HBM and HBF**. Compare [five placements](docs/reference/placements.md) and vary how much data resides in HBM. The first four place HBF on the package. HBF Pool models an external pool shared by clients.
 - **Data placement**: for weights and KV cache with different lifetimes, which to place on HBM and which to place on HBF.
-- **Sharing a link across stacks.** When one GPU reads from several HBF stacks, does striping pages across more stacks improve throughput, or does the link limit it? The optional [UCIe backend](docs/ucie/README.md) routes reads to one MQSim worker per stack and models transfers over the shared link. It supports reads only and has been tested on the CPU.
+- **Sharing a link across stacks.** When one GPU reads from several HBF stacks, does striping pages across more stacks improve throughput, or does the link limit it? The optional [UCIe backend](docs/ucie/README.md) routes reads to one MQSim worker per stack and models transfers over the shared link.
 - **Expert prefetching.** How early must an MoE router predict the next expert to hide the read latency? For pools with a modeled HBM cache, [prefetching](include/hbfsim/prefetch.h) reserves bandwidth and records when each page will be ready. A later read waits only for the unfinished part of the transfer.
 - **Slowdown caused by temperature**: the temperature where the transistors sit inside the chip is higher than the temperature of the package surface.
   - The hotter NAND gets, the shorter its data retention period, so refresh has to run more often, and refresh also takes bandwidth.
@@ -129,7 +129,7 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 - **Registration by address, timing only for HBF addresses**: an application registers HBF address ranges through the [C API](include/hbfsim/api.h); unregistered addresses keep the native memory-access path and receive no injected HBF latency.
 - **Two modes, Timing-only and Capacity**: in Timing-only mode, data stays in GPU memory, and simulated latency is injected only for registered accesses. Capacity mode backs logical data with a file and holds resident pages in a bounded page cache in GPU memory, so that logical capacity beyond physical GPU memory can run; sparse accesses to a 110 GiB logical address range have been validated on a GPU with 98 GB of memory.
 - **Two timing backends**: `reference` hands requests to online MQSim, which uses a detailed media service model; `fast` computes timing locally on the GPU from the selected profile, avoiding a host round trip per request; a `hybrid` mode combines `reference` and `fast`.
-- **One GPU connected to multiple HBF devices (UCIe, optional)**: models AXI read transfers, page striping across HBF devices, and request coalescing, with one MQSim worker per HBF device; enabled with `HBFSIM_ENABLE_UCIE=ON`; currently a read-only interface, with CPU-side validation completed.
+- **One GPU connected to multiple HBF devices (UCIe, optional)**: models AXI read transfers, page striping across HBF devices, and request coalescing, with one MQSim worker per HBF device; enabled with `HBFSIM_ENABLE_UCIE=ON`.
 - **Thermal behavior and reliability (optional)**: connects junction temperature, service policy, data retention deadlines, and refresh.
 - **Coverage check before launch**: before every kernel launch, the coverage gate checks whether that execution is within the modelable scope; when a Capacity address may reach code that cannot be proven safe, the coverage gate rejects the kernel launch.
 - **Modeled time and wall-clock time reported separately**: the media benchmark and the CUDA microbenchmarks output modeled device time and wall-clock time separately, and do not count the simulator's own overhead as HBF latency.
@@ -314,7 +314,7 @@ Use `--placement h --hbf-timing-model hybrid --comprehensive-ratio 0.1` in the v
 
 Synthetic FAST profiles support hypothetical sweeps. `cd8p-vmem-p50` uses a measured software calibration curve. See the [backend experiments](docs/proofs/2026-08-11-hybrid-complete.md).
 
-The optional **UCIe backend for multiple HBF devices** (called multistack in the code and configuration) simulates one GPU connected to multiple HBF devices; the backend further models AXI read transfers, page striping across HBF devices, request coalescing, and independent service limits, with one MQSim worker per HBF device. The UCIe backend is enabled with `HBFSIM_ENABLE_UCIE=ON`, is currently a read-only interface, and has completed CPU-side validation. [UCIe documentation](docs/ucie/README.md) · [v0.1.1 release notes](docs/releases/v0.1.1.md)
+The optional **UCIe backend for multiple HBF devices** (called multistack in the code and configuration) simulates one GPU connected to multiple HBF devices; the backend further models AXI read transfers, page striping across HBF devices, request coalescing, and independent service limits, with one MQSim worker per HBF device. The UCIe backend is enabled with `HBFSIM_ENABLE_UCIE=ON`. [UCIe documentation](docs/ucie/README.md) · [v0.1.1 release notes](docs/releases/v0.1.1.md)
 
 ### 5. Thermal behavior and reliability: feeding temperature back into media service
 
@@ -339,7 +339,7 @@ The default build provides address registration, supported PTX memory-access rew
 |---|---|---|
 | `HBFSIM_ENABLE_CUDA` | `ON` | CUDA instrumentation and runtime components |
 | `HBFSIM_ENABLE_MQSIM` | `ON` | MQSim host service |
-| `HBFSIM_ENABLE_UCIE` | `OFF` | Read-only UCIe backend for multiple HBF devices; the CPU path is currently validated |
+| `HBFSIM_ENABLE_UCIE` | `OFF` | UCIe backend for multiple HBF devices |
 | `HBFSIM_ENABLE_LLM_TESTS` | `OFF` | llama.cpp and vLLM integration tests |
 | `HBFSIM_ENABLE_SASS_LIFTER` | `OFF` | Build the SASS-to-PTX lifter for modules without PTX |
 | `HBFSIM_ENABLE_THERMAL` | `ON` | Link the thermal observer and default derating policy into the daemon (reference/MQSim path only; default parameters uncalibrated) |
@@ -432,14 +432,14 @@ This section keeps only the feature milestones that affect usage and research ca
 - [x] **GPU memory-access integration and capacity tier:** explicit address registration, automatic PTX rewriting, launch coverage checks, and the two modes Timing / Capacity.
 - [x] **Online media modeling:** the MQSim reference path, the GPU-local fast path, and the hybrid mode, plus the optional EQ3 thermal and maintenance module.
 - [x] **Inference framework and weight integration:** vLLM and llama.cpp adapters; 98-storage validation of OLMoE on native PTX and 147-storage fixed-request validation on the optional SASS path.
-- [x] **Extension to multiple HBF devices:** the UCIe read-only interface, independent MQSim workers, striping, and request coalescing, with CPU-side validation completed.
+- [x] **Extension to multiple HBF devices:** the UCIe interface, independent MQSim workers, page striping, and request coalescing.
 - [x] **Waiting and compatibility improvements:** the experimental implementation of dependency-point waiting with RTX 5090 semantics checks; fixes for PTX target compatibility and for several groups of timing and instrumentation defects.
 
 ### In progress
 
 - [ ] **Fix write and eviction semantics:** model writes in 4 KiB program units, respect the sequential programming constraint, and fix the frame lifetime race.
 - [ ] **Improve media data reuse:** introduce a page buffer and cross-warp page-residency filtering, so that repeated accesses are not counted repeatedly as media reads.
-- [ ] **Extend support for multiple HBF devices:** add a write path, GPU validation, and capacity and bandwidth sweeps across different numbers of HBF devices.
+- [ ] **[Extend the UCIe backend](TODO.md#modeling-stacks-links-and-topology)** to support more configurations and compare capacity and bandwidth across stack counts.
 
 <a id="documentation"></a>
 ## Documentation and code guide

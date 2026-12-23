@@ -57,7 +57,9 @@ struct Config {
     return static_cast<U>(std::min<__uint128_t>(bw, __uint128_t(planes) * page *
                                                         1000000000ULL / tr));
   }
-  U weight() const { return 3 * hidden * width * 17 / 32; }
+  U route_bytes = 4, result_bytes = 2;
+  U weight_block_bytes = 17; // 32 weights, W4+scale or 64 bytes BF16
+  U weight() const { return 3 * hidden * width * weight_block_bytes / 32; }
 };
 struct Receipt {
   U ready = 0, start = 0, finish = 0, read = 0, ops = 0, in = 0, out = 0,
@@ -78,7 +80,8 @@ class Pool {
 
 public:
   explicit Pool(Config cfg) : c(cfg) {
-    if (!c.groups || c.stacks % c.groups || !c.stacks || c.stacks > 4096 ||
+    if ((c.weight_block_bytes != 17 && c.weight_block_bytes != 64) ||
+        !c.groups || c.stacks % c.groups || !c.stacks || c.stacks > 4096 ||
         !c.hidden || !c.width || c.width % 128 || !c.k || c.k > c.experts ||
         !c.layers || !c.page || !c.planes || !c.tr || !c.bandwidth() ||
         !c.ops || !c.link || !c.fabric)
@@ -108,8 +111,8 @@ public:
       }
     }
     Receipt r;
-    r.in = rows.size() * (2 * c.hidden + 4 * c.k);
-    r.out = rows.size() * 2 * c.hidden;
+    r.in = rows.size() * (2 * c.hidden + c.route_bytes * c.k);
+    r.out = rows.size() * c.result_bytes * c.hidden;
     U ready = book(ingress, at, ns(r.in, c.link)) + c.rtt / 2;
     r.start = UINT64_MAX;
     for (U lo = 0; lo < rows.size(); lo += limit) {

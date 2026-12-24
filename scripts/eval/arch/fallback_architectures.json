@@ -253,6 +253,73 @@
           "status": "assumed"
         }
       }
+    },
+    "a4-interleaved": {
+      "name": "Interleaved",
+      "label": "A4-Interleaved",
+      "kind": "interleaved",
+      "pool": {
+        "kind": "hbf",
+        "stacks": {
+          "value": 8,
+          "unit": "stacks",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "Stripe consecutive logical pages across eight integrated stacks.",
+          "status": "assumed"
+        },
+        "per_stack_bandwidth_bytes_per_s": {
+          "value": 192000000000,
+          "unit": "B/s",
+          "source_key": "assumed:equal-peak",
+          "source_quote_or_note": "Divide a 1.536 TB/s aggregate peak among eight stacks.",
+          "status": "assumed"
+        },
+        "native_tsv_utilization": {
+          "value": 0.5,
+          "unit": "fraction",
+          "source_key": "assumed:equal-share",
+          "source_quote_or_note": "Reserve half of each stack TSV peak for native HBM traffic, independently of the HBM capacity budget.",
+          "status": "assumed"
+        }
+      }
+    },
+    "a5-hbf-pool": {
+      "name": "Shared HBF pool",
+      "label": "A5-HBF-Pool",
+      "kind": "off_package",
+      "pool": {
+        "kind": "link_remote",
+        "stacks": {
+          "value": 1,
+          "unit": "stacks",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "One HBF stack per pool.",
+          "status": "assumed"
+        }
+      },
+      "link": {
+        "rtt_ns": {
+          "value": 300,
+          "unit": "ns",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "Assumed shared pool round trip, excluding media service. No device measurement.",
+          "status": "assumed"
+        },
+        "bandwidth_bytes_per_s": {
+          "value": 48000000000,
+          "unit": "B/s",
+          "source_key": "assumed:shared-link",
+          "source_quote_or_note": "At 75% payload efficiency, 64 GB/s per direction gives 48 GB/s shared across clients.",
+          "status": "assumed"
+        },
+        "shared_with_native": {
+          "value": false,
+          "unit": "bool",
+          "source_key": "assumed:topology",
+          "source_quote_or_note": "Native HBM traffic does not use the pool link.",
+          "status": "assumed"
+        }
+      }
     }
   },
   "nvme": {

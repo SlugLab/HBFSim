@@ -3,9 +3,9 @@
   "model": "qwen3-30b",
   "params_source": {
     "fallback": "scripts/eval/arch/fallback_architectures.json",
-    "fallback_sha256": "c3f2211567d66920ba2b80b257a44ea004385f38858555ba465dadf25f6586e0",
+    "fallback_sha256": "9782b85edf58ad96835e3aebdfa08cb5bcd71f977b7194edfb23fb807067c803",
     "params": "scripts/eval/arch/params/architectures.json",
-    "params_sha256": "9db0da7b846f0c75d344d2a138ad4b891a4e575d5fdf41be22308be7daad573b",
+    "params_sha256": "3022a1bc4090e2e3e8f17257ea8686d781074272375d42f45e687d6924259f8f",
     "schema": "params_table_v1"
   },
   "records": [
@@ -17,15 +17,6 @@
       "status": "assumed",
       "unit": "1",
       "value": 1
-    },
-    {
-      "field": "hbm_budget_fraction",
-      "note": "Default HBM budget = 0.5 of the model bytes; EQ4b sweeps 0.125..0.875.",
-      "origin": "params",
-      "source_key": "params:hbm_budget_default",
-      "status": "scenario",
-      "unit": "fraction of model bytes",
-      "value": 0.5
     },
     {
       "field": "models.qwen3-30b.total_weight_bytes",
@@ -47,7 +38,7 @@
     },
     {
       "field": "a3.read_latency_ns",
-      "note": "The OCP specification defers every time-dimension quantity to vendor datasheets. 20 us is the upper end of the page read latency range swept by TileLens (arXiv:2607.04031). Swept {2,10,20,50} us in EQ5a.",
+      "note": "The OCP specification defers every time-dimension quantity to vendor datasheets. 20 us is the upper end of the page read latency range swept by TileLens (arXiv:2607.04031).",
       "origin": "params",
       "source_key": "params:hbf_read_latency (https://arxiv.org/pdf/2607.04031)",
       "status": "assumed",
@@ -56,7 +47,7 @@
     },
     {
       "field": "a3.stacks",
-      "note": "One HBF cube attached to the package. With SG2 one cube (1.536 TB/s) is close to the GPU's own 1.597 TB/s, so A3 isolates latency rather than a bandwidth deficit. Swept in EQ5b.",
+      "note": "One HBF cube attached to the package. With SG2 one cube (1.536 TB/s) is close to the GPU's own 1.597 TB/s, so A3 isolates latency rather than a bandwidth deficit.",
       "origin": "params",
       "source_key": "params:hbf_stacks_default",
       "status": "assumed",

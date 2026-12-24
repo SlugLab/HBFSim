@@ -45,7 +45,7 @@ sys.path.insert(0, str(HERE))
 
 import gen_profiles  # noqa: E402
 
-ARCH_IDS = gen_profiles.ARCH_IDS
+ARCH_IDS = gen_profiles.LEGACY_IDS
 TIMING_ARCHS = tuple(a for a in ARCH_IDS if a != "a0")
 CACHED_ARCHS = ("a1", "a4-pcie", "a4-nvlink", "nvme-1x20", "nvme-4x20", "nvme-1x100")
 EQ3_WORKLOADS = (("qwen3-30b", 1), ("qwen3-30b", 16), ("olmoe-1b-7b", 1))

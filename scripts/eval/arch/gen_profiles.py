@@ -45,13 +45,16 @@ from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import placement  # noqa: E402
 DEFAULT_PARAMS = HERE / "params" / "architectures.json"
 FALLBACK_PARAMS = HERE / "fallback_architectures.json"
 DEFAULT_OUT = REPO / "configs" / "profiles" / "arch"
 
 # Architecture ids, in the order the results are plotted.
-ARCH_IDS = ("a0", "a1", "a2", "a3", "a4-pcie", "a4-nvlink",
+LEGACY_IDS = ("a0", "a1", "a2", "a3", "a4-pcie", "a4-nvlink",
             "nvme-1x20", "nvme-4x20", "nvme-1x100")
+ARCH_IDS = LEGACY_IDS + ("a4-interleaved", "a5-hbf-pool")
 CACHED_KINDS = {"hbm_cached", "off_package", "nvme"}
 # Legacy MQSim geometry copied from configs/profiles/nominal.json; it only has
 # to divide capacity_bytes (src/profile/profile.cpp calculate_blocks_per_plane).
@@ -114,6 +117,7 @@ def load_params(path: str | os.PathLike | None = None,
 # display labels below.
 ARCH_KEYS_BY_LABEL = {"A0": "a0", "A1": "a1", "A2": "a2", "A3": "a3",
                      "A4-PCIe": "a4-pcie", "A4-NVLink": "a4-nvlink",
+                     "A4-Interleaved": "a4-interleaved", "A5-HBF-Pool": "a5-hbf-pool",
                      "NVMe-1x20": "nvme-1x20", "NVMe-4x20": "nvme-4x20",
                      "NVMe-1x100": "nvme-1x100"}
 MODEL_KEYS_BY_LABEL = {"Qwen3-30B": "qwen3-30b", "OLMoE-1B-7B": "olmoe-1b-7b"}
@@ -179,7 +183,13 @@ def from_params_table(doc: dict) -> dict:
             out["nvme"]["variants"][arch_id] = variant
             continue
         arch: dict[str, Any] = {"pool": {}}
-        if stacks is not None:
+        if arch_id == "a4-interleaved":
+            for field, key in (("stacks", "interleaved_stacks"),
+                               ("per_stack_bandwidth_bytes_per_s", "tsv_peak_per_stack"),
+                               ("native_tsv_utilization", "native_tsv_utilization")):
+                if (leaf := _leaf(p, key)) is not None:
+                    arch["pool"][field] = leaf
+        elif stacks is not None:
             arch["pool"]["stacks"] = stacks
         link: dict[str, Any] = {}
         if entry.get("far") == "hbf_onpkg_chain" and gpu_bw is not None:
@@ -286,11 +296,13 @@ def build_profile(arch_id: str, params: dict, model: str = "qwen3-30b",
     overrides = dict(overrides or {})
     unknown = set(overrides) - {"read_latency_ns", "per_stack_bandwidth_bytes_per_s",
                                 "stacks", "link_bandwidth_bytes_per_s", "link_rtt_ns",
-                                "hbm_budget_fraction"}
+                                "hbm_budget_fraction", "native_tsv_utilization"}
     if unknown:
         raise ParamError(f"unknown overrides {sorted(unknown)}")
     d = params["defaults"]
     spec = arch_spec(params, arch_id)
+    if "native_tsv_utilization" in overrides and spec["kind"] != "interleaved":
+        raise ParamError("native_tsv_utilization requires an interleaved pool")
     records: list[dict] = []
 
     def take(node: Any, field: str, key: str | None = None) -> Any:
@@ -302,8 +314,9 @@ def build_profile(arch_id: str, params: dict, model: str = "qwen3-30b",
         return pv(node)
 
     time_scale = int(take(d["time_scale"], "time_scale"))
-    budget_fraction = float(take(d["hbm_budget_fraction"], "hbm_budget_fraction",
-                                 "hbm_budget_fraction"))
+    budget_fraction = (0.0 if spec["kind"] == "hbf_only" else
+                       float(take(d["hbm_budget_fraction"], "hbm_budget_fraction",
+                                  "hbm_budget_fraction")))
     if not 0.0 <= budget_fraction <= 1.0:
         raise ParamError("hbm_budget_fraction must be in [0, 1]")
     weights, weights_prov = model_bytes(params, model)
@@ -367,6 +380,10 @@ def build_profile(arch_id: str, params: dict, model: str = "qwen3-30b",
             }
         entry = {"id": 0, "kind": pool["kind"], "read_latency_ns": latency,
                  "bandwidth_bytes_per_s": aggregate, "stacks": stacks, "page_bytes": page}
+        if kind == "interleaved":
+            entry["native_tsv_utilization"] = take(pool["native_tsv_utilization"],
+                                                   f"{arch_id}.native_tsv_utilization",
+                                                   "native_tsv_utilization")
         if link is not None:
             entry["link"] = link
         pools.append(entry)
@@ -406,7 +423,7 @@ def build_profile(arch_id: str, params: dict, model: str = "qwen3-30b",
     profile["hbfsim_arch"] = {
         "id": arch_id, "name": spec["name"], "label": spec["label"], "kind": kind,
         "model": model, "hbm_budget_fraction": budget_fraction,
-        "hbm_budget_bytes": budget_bytes if kind != "hbf_only" else 0,
+        "hbm_budget_bytes": budget_bytes,
         "native_reference": kind == "native",
         "legacy_approximation": {
             "read_latency_ns": "pool read_latency_ns + link rtt_ns",
@@ -452,6 +469,10 @@ def validate_profile(profile: dict) -> None:
                 raise ParamError(f"pool lacks {key}")
         if pool["kind"] not in ("hbf", "nvme", "link_remote"):
             raise ParamError("pool kind must be hbf|nvme|link_remote")
+        if "native_tsv_utilization" in pool:
+            u = pool["native_tsv_utilization"]
+            if type(u) not in (int, float) or not 0 <= u < 1:
+                raise ParamError("native_tsv_utilization must be in [0, 1)")
         if "link" in pool and set(pool["link"]) != {"rtt_ns", "bandwidth_bytes_per_s", "shared_with_native"}:
             raise ParamError("link keys must be rtt_ns, bandwidth_bytes_per_s, shared_with_native")
     if "hbm_cache" in profile:
@@ -487,12 +508,12 @@ def dump(value: Any) -> str:
 
 def generate(out_dir: pathlib.Path, params_path: str | None = None,
              model: str = "qwen3-30b", eq1: bool = True,
-             fallback_only: bool = False) -> dict[pathlib.Path, str]:
+             fallback_only: bool = False, option: str | None = None) -> dict[pathlib.Path, str]:
     params, info = load_params(params_path, fallback_only=fallback_only)
     files: dict[pathlib.Path, str] = {}
     index = {"generator": "scripts/eval/arch/gen_profiles.py", "model": model,
              "params_source": info, "profiles": {}}
-    for arch_id in ARCH_IDS:
+    for arch_id in ((placement.PROFILES[option],) if option else ARCH_IDS):
         profile, provenance = build_profile(arch_id, params, model)
         provenance["params_source"] = info
         path = out_dir / f"{arch_id}.json"
@@ -501,10 +522,12 @@ def generate(out_dir: pathlib.Path, params_path: str | None = None,
         index["profiles"][arch_id] = {
             "file": path.name, "sha256": hashlib.sha256(files[path].encode()).hexdigest(),
             "status": provenance["status"]}
-    if eq1:
+    if eq1 and not option:
         for latency in EQ1_LATENCIES_US:
             files[out_dir / "eq1" / f"eq1-L{latency}us.json"] = dump(build_eq1_profile(latency))
-    files[out_dir / "INDEX.json"] = dump(index)
+    # A selection in the checked-in tree must not truncate the full index.
+    if not option or out_dir.resolve() != DEFAULT_OUT:
+        files[out_dir / "INDEX.json"] = dump(index)
     return files
 
 
@@ -520,10 +543,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-eq1", action="store_true")
     parser.add_argument("--check", action="store_true",
                         help="exit 1 if files on disk differ from what would be generated")
-    args = parser.parse_args(argv)
+    args = placement.parse(parser, argv)
     try:
         files = generate(args.out_dir, args.params, args.model, eq1=not args.no_eq1,
-                         fallback_only=args.fallback_only)
+                         fallback_only=args.fallback_only, option=args.placement)
     except ParamError as error:
         print(f"gen_profiles: error: {error}", file=sys.stderr)
         return 2

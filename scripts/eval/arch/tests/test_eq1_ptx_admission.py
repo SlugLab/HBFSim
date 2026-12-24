@@ -45,7 +45,11 @@ def test_eq1_target_is_one_straight_line_region(tmp_path, steps, loads):
 
 @pytest.mark.skipif(not os.environ.get("HBFSIM_BUILD_DIR"), reason="needs HBFSIM_BUILD_DIR")
 def test_future_transform_accepts_eq1_target(tmp_path):
-    lib = ctypes.CDLL(str(pathlib.Path(os.environ["HBFSIM_BUILD_DIR"]) / "libptxpass_hbf.so"))
+    build = pathlib.Path(os.environ["HBFSIM_BUILD_DIR"])
+    cache = build / "CMakeCache.txt"
+    if cache.is_file() and "HBFSIM_ENABLE_TIMING_FUTURES:BOOL=OFF" in cache.read_text().splitlines():
+        pytest.skip("this build disables timing futures")
+    lib = ctypes.CDLL(str(build / "libptxpass_hbf.so"))
     req = json.dumps({"input": {"full_ptx": build_ptx(tmp_path, 64, 4), "to_patch_kernel": "eq1_target",
                                 "transform_mode": "timing_load_future_v1"}}).encode()
     buf = ctypes.create_string_buffer(64 * 1024 * 1024)

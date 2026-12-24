@@ -34,7 +34,7 @@ def test_every_architecture_has_a_profile_with_per_pool_keys(params):
         assert ("pools" in profile) == (arch != "a0")
         assert profile["charge_filter"] in ("none", "per_launch_page")
         for pool in profile.get("pools", []):
-            assert set(pool) - {"link"} == {"id", "kind", "read_latency_ns",
+            assert set(pool) - {"link", "native_tsv_utilization"} == {"id", "kind", "read_latency_ns",
                                             "bandwidth_bytes_per_s", "stacks", "page_bytes"}
         assert provenance["records"], arch
 
@@ -50,7 +50,7 @@ def test_a0_is_native_without_pools(params):
 
 
 def test_only_cached_architectures_carry_an_hbm_cache(params):
-    cached = {"a1", "a4-pcie", "a4-nvlink", "nvme-1x20", "nvme-4x20", "nvme-1x100"}
+    cached = {"a1", "a5-hbf-pool", "a4-pcie", "a4-nvlink", "nvme-1x20", "nvme-4x20", "nvme-1x100"}
     for arch in gp.ARCH_IDS:
         profile, _ = gp.build_profile(arch, params)
         assert ("hbm_cache" in profile) == (arch in cached), arch
@@ -67,6 +67,12 @@ def test_side_by_side_budget_is_recorded_for_the_adapter(params):
     profile, _ = gp.build_profile("a2", params, model="qwen3-30b")
     assert profile["hbfsim_arch"]["hbm_budget_bytes"] == QWEN_BYTES // 2
     assert profile["hbm_cache_bytes"] == 0
+
+
+def test_hbf_only_has_no_hbm_budget(params):
+    profile, _ = gp.build_profile("a3", params)
+    arch = profile["hbfsim_arch"]
+    assert arch["hbm_budget_fraction"] == arch["hbm_budget_bytes"] == 0
 
 
 def test_legacy_single_pool_fields_approximate_link_and_pool(params):

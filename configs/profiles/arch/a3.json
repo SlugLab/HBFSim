@@ -8,7 +8,7 @@
   "dies_per_channel": 8,
   "hbfsim_arch": {
     "hbm_budget_bytes": 0,
-    "hbm_budget_fraction": 0.5,
+    "hbm_budget_fraction": 0.0,
     "id": "a3",
     "kind": "hbf_only",
     "label": "A3",

@@ -26,7 +26,7 @@
    "value": 0.00002,
    "unit": "s",
    "status": "assumed",
-   "note": "The OCP specification defers every time-dimension quantity to vendor datasheets. 20 us is the upper end of the page read latency range swept by TileLens (arXiv:2607.04031). Swept {2,10,20,50} us in EQ5a.",
+   "note": "The OCP specification defers every time-dimension quantity to vendor datasheets. 20 us is the upper end of the page read latency range swept by TileLens (arXiv:2607.04031).",
    "source": {
     "kind": "public",
     "url": "https://arxiv.org/pdf/2607.04031",
@@ -49,13 +49,13 @@
    "value": 0.5,
    "unit": "fraction of model bytes",
    "status": "scenario",
-   "note": "Default HBM budget = 0.5 of the model bytes; EQ4b sweeps 0.125..0.875."
+   "note": "Default HBM budget = 0.5 of the model bytes."
   },
   "hbf_grade_default": {
    "value": "sg2",
    "unit": "speed grade key",
    "status": "assumed",
-   "note": "Middle speed grade of Table 4; swept SG1..SG3 in EQ5b."
+   "note": "Middle speed grade of Table 4."
   },
   "hbf_bw_sg1": {
    "value": 384000000000,
@@ -98,7 +98,7 @@
    "value": 1,
    "unit": "stacks",
    "status": "assumed",
-   "note": "One HBF cube attached to the package. With SG2 one cube (1.536 TB/s) is close to the GPU's own 1.597 TB/s, so A3 isolates latency rather than a bandwidth deficit. Swept in EQ5b."
+   "note": "One HBF cube attached to the package. With SG2 one cube (1.536 TB/s) is close to the GPU's own 1.597 TB/s, so A3 isolates latency rather than a bandwidth deficit."
   },
   "gpu_mem_bw": {
    "value": 1597000000000,
@@ -169,6 +169,36 @@
    "unit": "B/s per drive",
    "status": "scenario",
    "note": "Same comparison scenario; 100 GB/s per drive is a future-drive point."
+  },
+  "interleaved_stacks": {
+   "value": 8,
+   "unit": "stacks",
+   "status": "assumed",
+   "note": "Stripe consecutive logical pages across eight integrated stacks."
+  },
+  "tsv_peak_per_stack": {
+   "value": 192000000000,
+   "unit": "B/s",
+   "status": "assumed",
+   "note": "Divide a 1.536 TB/s aggregate peak among eight stacks."
+  },
+  "native_tsv_utilization": {
+   "value": 0.5,
+   "unit": "fraction",
+   "status": "assumed",
+   "note": "Reserve half of each stack TSV peak for native HBM traffic, independently of the HBM capacity budget."
+  },
+  "pool_payload_bw": {
+   "value": 48000000000,
+   "unit": "B/s",
+   "status": "assumed",
+   "note": "At 75% payload efficiency, 64 GB/s per direction gives 48 GB/s shared across clients."
+  },
+  "pool_rtt": {
+   "value": 3e-07,
+   "unit": "s",
+   "status": "assumed",
+   "note": "Assumed shared pool round trip, excluding media service. No device measurement."
   }
  },
  "models": {
@@ -260,6 +290,17 @@
    "drive_bw": "nvme_drive_bw_100",
    "link": "pcie6_x16_bw_dir",
    "policy": "lru_cache"
+  },
+  "A4-Interleaved": {
+   "label": "A4-Interleaved",
+   "far": "hbf_interleaved",
+   "policy": "static_hot"
+  },
+  "A5-HBF-Pool": {
+   "label": "A5-HBF-Pool",
+   "far": "hbf_pool",
+   "link": "pool_payload_bw",
+   "rtt": "pool_rtt"
   }
  }
 }

@@ -3,9 +3,9 @@
   "model": "qwen3-30b",
   "params_source": {
     "fallback": "scripts/eval/arch/fallback_architectures.json",
-    "fallback_sha256": "c3f2211567d66920ba2b80b257a44ea004385f38858555ba465dadf25f6586e0",
+    "fallback_sha256": "9782b85edf58ad96835e3aebdfa08cb5bcd71f977b7194edfb23fb807067c803",
     "params": "scripts/eval/arch/params/architectures.json",
-    "params_sha256": "9db0da7b846f0c75d344d2a138ad4b891a4e575d5fdf41be22308be7daad573b",
+    "params_sha256": "3022a1bc4090e2e3e8f17257ea8686d781074272375d42f45e687d6924259f8f",
     "schema": "params_table_v1"
   },
   "profiles": {
@@ -26,7 +26,12 @@
     },
     "a3": {
       "file": "a3.json",
-      "sha256": "f9c99e436743fc42bb07bfa2c8c6435eda4866dd25343841ff4270d00633297e",
+      "sha256": "8263073eda8ff5b909ccd4997b3ad11a6d3a04c0ba6913c47308071a9d79d407",
+      "status": "assumed"
+    },
+    "a4-interleaved": {
+      "file": "a4-interleaved.json",
+      "sha256": "68e38d6038431c0d03df5316e908355cf42348dbb10406f873dcd2f790f94772",
       "status": "assumed"
     },
     "a4-nvlink": {
@@ -37,6 +42,11 @@
     "a4-pcie": {
       "file": "a4-pcie.json",
       "sha256": "619f7ebd9b6385a68442c081ebfc0a8c3f020f36f462934abdafa3fd56a3ac3c",
+      "status": "assumed"
+    },
+    "a5-hbf-pool": {
+      "file": "a5-hbf-pool.json",
+      "sha256": "a2a3bb7192e007f2aeaf1560afcf2aa27c7574e03526bed3ec863a208b14c721",
       "status": "assumed"
     },
     "nvme-1x100": {

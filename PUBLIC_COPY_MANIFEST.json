@@ -6,12 +6,12 @@
     {
       "public_path": "CONTRIBUTING.md",
       "bytes": 8789,
-      "sha256": "d74dcaee92a86752ce4448122a2dab06133e8f1b6c0d02f053b8050f24737643",
+      "sha256": "0105805d91ee75601867c91bd9dc2fbcd728654494ad618b3fee27aa0e0f9be7",
       "source_original_sha256": "6aaa0542b61693b9a5606e028df1f2f476856f804347ab2ceebcab536a3e563a",
       "kind": "path-normalized public derivative",
       "publication_update": {
-        "basis_main_commit": "76eba6f9e1627d5f2f1ce0ac39d60eced0535836",
-        "scope": "In-kernel wait, bank queues, CUDA graphs and resident space. Historical source hashes remain unchanged."
+        "basis_main_commit": "5552606ce08b06109f6c163b67e364edab97684c",
+        "scope": "Wait of each load on its own, HBM reads on interleaved stacks and launch records of recovered kernels. Historical source hashes remain unchanged."
       }
     },
     {
@@ -415,12 +415,12 @@
     {
       "public_path": "docs/build/cpu-build-and-tests.md",
       "bytes": 6895,
-      "sha256": "9708d2ccb892cef458053df44740301b7545ded191472539d2ab0fe12f42d5d6",
+      "sha256": "8aa9736963b8f3b0d0f792d5573810ae29fce8914583f7d2e8cd6b6de19eca05",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
-        "basis_main_commit": "76eba6f9e1627d5f2f1ce0ac39d60eced0535836",
-        "scope": "In-kernel wait, bank queues, CUDA graphs and resident space. Historical source hashes remain unchanged."
+        "basis_main_commit": "5552606ce08b06109f6c163b67e364edab97684c",
+        "scope": "Wait of each load on its own, HBM reads on interleaved stacks and launch records of recovered kernels. Historical source hashes remain unchanged."
       }
     },
     {
@@ -1440,13 +1440,13 @@
     },
     {
       "public_path": "docs/reference/configuration-details.md",
-      "bytes": 19472,
-      "sha256": "d862eea63dddfc49b20f4a1f8a2b10995dc18ce2964d877bd5abf22a0482a012",
+      "bytes": 20201,
+      "sha256": "3266af0bfe3dc0fe21e8a16210b315665139abf7e8aafdfd28134ba01b84fea9",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
-        "basis_main_commit": "76eba6f9e1627d5f2f1ce0ac39d60eced0535836",
-        "scope": "In-kernel wait, bank queues, CUDA graphs and resident space. Historical source hashes remain unchanged."
+        "basis_main_commit": "5552606ce08b06109f6c163b67e364edab97684c",
+        "scope": "Wait of each load on its own, HBM reads on interleaved stacks and launch records of recovered kernels. Historical source hashes remain unchanged."
       }
     },
     {

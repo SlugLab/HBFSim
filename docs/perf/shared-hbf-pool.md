@@ -1,5 +1,10 @@
 # Sharing a link to an HBF pool across FAST clients
 
+Use this guide when GPU kernels read HBF pages through the FAST path.
+For a pool that runs part of each MoE expert and returns a vector, follow
+[MoE expert commands](../../experiments/pim_pool/README.md). The command
+service has its own queues and uses explicit calls from the application.
+
 Select `hbf-pool`, profile `a5-hbf-pool`, in each participating process. Give
 both processes the same absolute file path on one Linux host by default. For
 example, run these lines in the shell that launches both clients.

@@ -7,6 +7,11 @@ model behind them, and the shared-control ABI they use. The
 HBF, HBF alone, interleaved HBM/HBF stacks and a shared HBF pool.
 NVMe profiles are separate calibration controls.
 
+The optional [MoE command model](../../experiments/pim_pool/README.md)
+reuses the FIFO and wait arithmetic in `arch_pool.hpp`. Configure the command
+model through `pim::Config` or the Python client. The placement profile and
+`HBFSIM_SHARED_POOL` apply to the page path only.
+
 A profile without a `pools` key behaves exactly as before: the device helper
 sees both table slots at zero and runs the single `fast_channel_tail_ns`
 reservation unchanged.

@@ -39,6 +39,7 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 - [Hybrid](docs/reference/hybrid.md) 可指定交给 MQSim 的计时请求比例。[FAST Capacity](docs/reference/capacity-fast.md) 在 GPU 上处理满足条件的只读文件映射命中。
 - [TMA](docs/reference/tma.md) 支持在一个 CTA 内让分块读取与独立计算重叠。原生屏障和模拟服务都完成后，使用数据的线程才能继续。
 - [HBF Pool](docs/perf/shared-hbf-pool.md) 支持不同主机上的 GPU 通过 SSH 共用一条按需读取队列。每块 GPU 保留独立缓存。
+- [MoE 专家命令](experiments/pim_pool/README.md) 支持模拟单卡或八卡主机访问远程 HBF 池。每组 GPU 每层只提交一次路由请求。池端在本地读取专家权重，返回部分计算结果。独立的 CPU 服务可加载 Qwen3-30B-A3B 权重，通过 TCP 收发实际张量。
 - [SASS 工具](scripts/sass_workflow.py) 按原始启动参数布局恢复实际调用的内核，在 GPU 上核对输出后再绑定。详见[恢复指南](docs/reference/sass-recovery.md)。
 - 独立的 [HBF-IR 原型](tools/hbfir/README.md) 可为 PTX 和 AMDGPU LLVM IR 插桩。AMD 端只验证了编译和反汇编。
 
@@ -137,6 +138,8 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 
 <a id="quickstart"></a>
 ## 快速开始
+
+在 CPU 上模拟专家命令，可直接运行[五项测试和两个 token 的示例](experiments/pim_pool/README.md#build-and-test)，无需 GPU 或模型文件。CMake 选项 `HBFSIM_ENABLE_PIM_POOL` 默认关闭。单独选择 `hbf-pool` 放置方式只会启用共享的页面传输链路。
 
 在[已装好依赖的 GPU 机器](docs/perf/deploy.md)上，可以一键编译并验证一种放置，也可以指定本地模型，逐一比对五种放置生成的 token。第一条命令列出全部可选名称，无需 GPU。
 

@@ -12,6 +12,7 @@ GPUs on different hosts connected through a private SSH tunnel.
 
 ## Current guides
 
+- [MoE expert commands](../experiments/pim_pool/README.md) for CPU replay, one or eight logical GPU ranks, a shared route broker and a Qwen tensor service.
 - [Automatic timing for serialized reads](perf/fast-timing-modes.md#serialized-page-reads),
   [Hybrid request sampling](reference/hybrid.md) and [FAST Capacity](reference/capacity-fast.md).
 - [CTA-local TMA reads](reference/tma.md) and the [runtime prefetch API](../include/hbfsim/prefetch.h).

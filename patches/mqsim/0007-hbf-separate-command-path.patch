@@ -1,0 +1,145 @@
+--- a/src/ssd/NVM_PHY_ONFI_NVDDR2.cpp
++++ b/src/ssd/NVM_PHY_ONFI_NVDDR2.cpp
+@@ -59,6 +59,7 @@
+ 
+ 	/*hack: using this style to emulate event/delegate*/
+ 	NVM_PHY_ONFI_NVDDR2* NVM_PHY_ONFI_NVDDR2::_my_instance;
++	bool NVM_PHY_ONFI_NVDDR2::HBF_Separate_Command_Path = false;
+ 
+ 	NVM_PHY_ONFI_NVDDR2::NVM_PHY_ONFI_NVDDR2(const sim_object_id_type& id, ONFI_Channel_NVDDR2** channels,
+ 		unsigned int ChannelCount, unsigned int chip_no_per_channel, unsigned int DieNoPerChip, unsigned int PlaneNoPerDie)
+@@ -191,7 +192,7 @@
+ 
+ 		/*If this is not a die-interleaved command execution, and the channel is already busy,
+ 		* then something illegarl is happening*/
+-		if (target_channel->GetStatus() == BusChannelStatus::BUSY && chipBKE->OngoingDieCMDTransfers.size() == 0) {
++		if (!HBF_Separate_Command_Path && target_channel->GetStatus() == BusChannelStatus::BUSY && chipBKE->OngoingDieCMDTransfers.size() == 0) {
+ 			PRINT_ERROR("Bus " << target_channel->ChannelID << ": starting communication on a busy flash channel!");
+ 		}
+ 
+@@ -368,7 +369,9 @@
+ 		}
+ 
+ 		observe_command(dieBKE, HBF_Command_Observation_Phase::COMMAND_ISSUED);
+-		target_channel->SetStatus(BusChannelStatus::BUSY, targetChip);
++		if (!HBF_Separate_Command_Path) {
++			target_channel->SetStatus(BusChannelStatus::BUSY, targetChip);
++		}
+ 	}
+ 
+ 	void NVM_PHY_ONFI_NVDDR2::Change_memory_status_preconditioning(const NVM::NVM_Memory_Address* address, const void* status_info)
+@@ -412,7 +415,7 @@
+ 					return;
+ 				} else {
+ 					chipBKE->Status = ChipStatus::READING;
+-					targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
++					if (!HBF_Separate_Command_Path) targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
+ 				}
+ 				break;
+ 			case NVDDR2_SimEventType::ERASE_SETUP_COMPLETED:
+@@ -429,7 +432,7 @@
+ 					return;
+ 				} else {
+ 					chipBKE->Status = ChipStatus::ERASING;
+-					targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
++					if (!HBF_Separate_Command_Path) targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
+ 				}
+ 				break;
+ 			case NVDDR2_SimEventType::PROGRAM_CMD_ADDR_DATA_TRANSFERRED:
+@@ -448,7 +451,7 @@
+ 					return;
+ 				} else {
+ 					chipBKE->Status = ChipStatus::WRITING;
+-					targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
++					if (!HBF_Separate_Command_Path) targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
+ 				}
+ 				break;
+ 			case NVDDR2_SimEventType::READ_DATA_TRANSFERRED:
+@@ -488,10 +491,16 @@
+ 					}
+ 				}
+ 				targetChannel->SetStatus(BusChannelStatus::IDLE, targetChip);
++				if (HBF_Separate_Command_Path && chipBKE->Status == ChipStatus::IDLE) {
++					broadcastChipIdleSignal(targetChip);
++				}
+ 				break;
+ 			default:
+ 				PRINT_ERROR("Unknown simulation event specified for NVM_PHY_ONFI_NVDDR2!")
+ 		}
++		if (HBF_Separate_Command_Path && (NVDDR2_SimEventType)ev->Type != NVDDR2_SimEventType::READ_DATA_TRANSFERRED) {
++			return;
++		}
+ 
+ 		/* Copyback requests are prioritized over other type of requests since they need very short transfer time.
+ 		In addition, they are just used for GC purpose. */
+@@ -547,7 +556,7 @@
+ 		}
+ 
+ 		//If the execution reaches here, then the bus channel became idle
+-		broadcastChannelIdleSignal(channel_id);
++		if (!HBF_Separate_Command_Path) broadcastChannelIdleSignal(channel_id);
+ 	}
+ 
+ 	inline void NVM_PHY_ONFI_NVDDR2::handle_ready_signal_from_chip(NVM::FlashMemory::Flash_Chip* chip, NVM::FlashMemory::Flash_Command* command)
+@@ -681,7 +690,10 @@
+ 			break;
+ 		}
+ 
+-		if (_my_instance->channels[chip->ChannelID]->GetStatus() == BusChannelStatus::IDLE)
++		if (HBF_Separate_Command_Path) {
++			if (chipBKE->Status == ChipStatus::IDLE)
++				_my_instance->broadcastChipIdleSignal(chip);
++		} else if (_my_instance->channels[chip->ChannelID]->GetStatus() == BusChannelStatus::IDLE)
+ 			_my_instance->broadcastChannelIdleSignal(chip->ChannelID);
+ 		else if (chipBKE->Status == ChipStatus::IDLE)
+ 			_my_instance->broadcastChipIdleSignal(chip);
+@@ -737,7 +749,7 @@
+ 			default:
+ 				PRINT_ERROR("NVMController_NVDDR2: Uknown flash transaction type!")
+ 		}
+-		target_channel->SetStatus(BusChannelStatus::BUSY, chip);
++		if (!HBF_Separate_Command_Path) target_channel->SetStatus(BusChannelStatus::BUSY, chip);
+ 	}
+ 
+ 	inline void NVM_PHY_ONFI_NVDDR2::send_resume_command_to_chip(NVM::FlashMemory::Flash_Chip* chip, ChipBookKeepingEntry* chipBKE)
+--- a/src/ssd/NVM_PHY_ONFI_NVDDR2.h
++++ b/src/ssd/NVM_PHY_ONFI_NVDDR2.h
+@@ -137,6 +137,10 @@
+ 		static void Set_hbf_command_observation_sink(HBF_Command_Observation_Sink sink);
+ 		static void Clear_hbf_command_observation_sink();
+ 		static bool Hbf_command_observation_failed();
++		// Commands and program data reach a chip without holding the data bus
++		// of its channel; the bus carries read data only. A chip then starts
++		// its next command as soon as it is idle.
++		static bool HBF_Separate_Command_Path;
+ 	private:
+ 		static void observe_command(DieBookKeepingEntry*, HBF_Command_Observation_Phase);
+ 		static void observe_transfer(DieBookKeepingEntry*, NVM_Transaction_Flash*, HBF_Command_Observation_Phase);
+--- a/src/ssd/TSU_Base.cpp
++++ b/src/ssd/TSU_Base.cpp
+@@ -60,7 +60,8 @@
+ 	
+ 	void TSU_Base::handle_chip_idle_signal(NVM::FlashMemory::Flash_Chip* chip)
+ 	{
+-		if (_my_instance->_NVMController->Get_channel_status(chip->ChannelID) == BusChannelStatus::IDLE) {
++		if (NVM_PHY_ONFI_NVDDR2::HBF_Separate_Command_Path ||
++			_my_instance->_NVMController->Get_channel_status(chip->ChannelID) == BusChannelStatus::IDLE) {
+ 			_my_instance->process_chip_requests(chip);
+ 		}
+ 	}
+--- a/src/ssd/TSU_OutofOrder.cpp
++++ b/src/ssd/TSU_OutofOrder.cpp
+@@ -205,6 +205,13 @@
+ 		}
+ 	}
+ 
++	if (NVM_PHY_ONFI_NVDDR2::HBF_Separate_Command_Path)
++	{
++		for (NVM_Transaction_Flash *tr : transaction_receive_slots)
++			process_chip_requests(_NVMController->Get_chip(tr->Address.ChannelID, tr->Address.ChipID));
++		return;
++	}
++
+ 	for (flash_channel_ID_type channelID = 0; channelID < channel_count; channelID++)
+ 	{
+ 		if (_NVMController->Get_channel_status(channelID) == BusChannelStatus::IDLE)

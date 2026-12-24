@@ -155,8 +155,8 @@ namespace hbfsim
 
         MqsimGeometry legacy_geometry(const Profile &profile)
         {
-            return {profile.channels, 1, profile.dies_per_channel,
-                    profile.planes_per_die};
+            return {profile.channels, profile.chips_per_channel,
+                    profile.dies_per_channel, profile.planes_per_die};
         }
 
         std::uint64_t calculate_blocks_per_plane(
@@ -275,7 +275,7 @@ namespace hbfsim
                                 {"id", "kind", "read_latency_ns",
                                  "program_latency_ns", "bandwidth_bytes_per_s",
                                  "stacks", "page_bytes", "capacity_bytes",
-                                 "hbm_cached", "link", "read_latency_provider",
+                                 "hbm_cached", "l2_cached", "repeated_read_slowdown", "link", "read_latency_provider",
                                  "bandwidth_by_request_bytes", "native_tsv_utilization"},
                                 "pool");
             const auto &id = entry.at("id");
@@ -304,6 +304,15 @@ namespace hbfsim
             pool.capacity_bytes =
                 entry.value("capacity_bytes", profile.capacity_bytes);
             pool.hbm_cached = entry.value("hbm_cached", true);
+            pool.l2_cached = entry.value("l2_cached", true);
+            if (const auto slow = entry.find("repeated_read_slowdown"); slow != entry.end())
+            {
+                pool.repeated_read_slowdown = slow->get<std::vector<double>>();
+                bool good = !pool.l2_cached && pool.repeated_read_slowdown.size() == 5;
+                for (const auto v : pool.repeated_read_slowdown) good = good && v >= 1.0 && v <= 1000.0;
+                if (!good)
+                    throw ProfileError("pool repeated_read_slowdown needs l2_cached false and five factors of 1 to 1000");
+            }
             if (const auto provider = entry.find("read_latency_provider");
                 provider != entry.end())
             {
@@ -692,6 +701,11 @@ namespace hbfsim
             {
                 throw ProfileError("hbf_l2_priority must be unchanged, normal, first or last");
             }
+            profile.chips_per_channel = document.value("chips_per_channel", std::uint32_t{1});
+            if (const auto command = document.find("read_command_ns"); command != document.end())
+                profile.read_command_ns = command->get<std::uint64_t>();
+            profile.page_buffers_per_bank =
+                document.value("page_buffers_per_bank", std::uint32_t{0});
             parse_arch_pools(document, profile);
             validate_profile(profile);
             if (shared_hbf_pool)
@@ -742,6 +756,7 @@ namespace hbfsim
             throw ProfileError("program_latency_ns must be greater than zero");
         }
         require_nonzero(profile.channels, "channels");
+        require_nonzero(profile.chips_per_channel, "chips_per_channel");
         require_nonzero(profile.dies_per_channel, "dies_per_channel");
         require_nonzero(profile.planes_per_die, "planes_per_die");
         require_nonzero(profile.pages_per_block, "pages_per_block");

@@ -68,6 +68,8 @@ public:
     std::optional<HbfCompletion> run_next_completion_until(std::uint64_t deadline_ns);
     [[nodiscard]] std::size_t pending() const noexcept;
     [[nodiscard]] std::uint64_t current_time_ns() const noexcept;
+    // Reads served from a bank's page buffers (profile page_buffers_per_bank).
+    [[nodiscard]] std::uint64_t page_buffer_hits() const noexcept;
     // Prepares staged arrivals and MQSim objects, then reports the earliest
     // queued event or modeled completion without executing an event.
     [[nodiscard]] std::optional<std::uint64_t> next_event_ns();

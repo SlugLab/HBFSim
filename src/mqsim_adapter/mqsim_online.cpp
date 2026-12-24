@@ -22,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -200,8 +201,8 @@ namespace hbfsim
               hbf_layout(std::move(requested_layout)),
               geometry(hbf_layout
                   ? ucie::hbf_mqsim_geometry(profile, *hbf_layout)
-                  : MqsimGeometry{profile.channels, 1, profile.dies_per_channel,
-                                   profile.planes_per_die}),
+                  : MqsimGeometry{profile.channels, profile.chips_per_channel,
+                                   profile.dies_per_channel, profile.planes_per_die}),
               queue_depth(std::max<std::size_t>(1, requested_profile.queue_depth))
         {
             validate_profile(profile, geometry);
@@ -225,6 +226,25 @@ namespace hbfsim
             flow.Initial_Occupancy_Percentage = 0;
             flows.push_back(&flow);
             device = std::make_unique<SSD_Device>(&parameters, &flows);
+            SSD_Components::NVM_PHY_ONFI_NVDDR2::HBF_Separate_Command_Path =
+                profile.read_command_ns.has_value();
+            if (profile.read_command_ns)
+            {
+                for (auto *base : device->Channels)
+                {
+                    auto *channel = static_cast<SSD_Components::ONFI_Channel_NVDDR2 *>(base);
+                    for (unsigned planes = 1; planes <= 4; ++planes)
+                        channel->ReadCommandTime[planes] = *profile.read_command_ns * planes;
+                }
+            }
+            if (profile.page_buffers_per_bank != 0)
+            {
+                buffers.resize(static_cast<std::size_t>(geometry.channels) *
+                               geometry.chips_per_channel * geometry.dies_per_chip *
+                               geometry.planes_per_die);
+                for (auto &bank : buffers)
+                    bank.resize(profile.page_buffers_per_bank);
+            }
             if (hbf_layout &&
                 Utils::Logical_Address_Partitioning_Unit::Get_total_device_lha_count()
                     != profile.capacity_bytes / kSectorBytes)
@@ -306,6 +326,8 @@ namespace hbfsim
             }
             observe(MqsimEventKind::Arrival, submission->descriptor,
                     static_cast<std::uint64_t>(Simulator->Time()));
+            if (!buffers.empty() && served_by_page_buffer(submission))
+                return;
             if (in_device >= queue_depth)
             {
                 admission_queue.push_back(submission);
@@ -313,6 +335,78 @@ namespace hbfsim
             }
             ++in_device;
             dispatch_to_device(submission);
+        }
+
+        // Page buffers of the bank that holds the request's page. A read of a
+        // buffered page needs no array read: it completes now, or together
+        // with the array read that is filling the buffer. Any other read
+        // takes the least recently used buffer of its bank. Returns true when
+        // the request needs no array read of its own.
+        bool served_by_page_buffer(Submission *submission)
+        {
+            const auto &request = submission->descriptor;
+            const auto page = request.logical_address / profile.page_bytes;
+            auto &bank = buffers[page % buffers.size()];
+            const auto held = std::find_if(bank.begin(), bank.end(), [page](const PageBuffer &b)
+                                           { return b.state != PageBuffer::Empty && b.page == page; });
+            if (request.operation == static_cast<std::uint32_t>(RequestOperation::Write))
+            {
+                if (held != bank.end() && held->state == PageBuffer::Filled)
+                    held->state = PageBuffer::Empty;
+                return false;
+            }
+            if (request.logical_address % profile.page_bytes + request.bytes > profile.page_bytes)
+                return false;
+            if (held == bank.end())
+            {
+                auto victim = std::min_element(bank.begin(), bank.end(), [](const PageBuffer &a, const PageBuffer &b)
+                                               { return std::pair(a.state == PageBuffer::Filling, a.used) <
+                                                        std::pair(b.state == PageBuffer::Filling, b.used); });
+                *victim = PageBuffer{page, ++buffer_clock, PageBuffer::Filling};
+                return false;
+            }
+            held->used = ++buffer_clock;
+            ++buffer_hits;
+            if (held->state == PageBuffer::Filling)
+                buffer_waiters[page].push_back(request);
+            else
+                complete(request, static_cast<std::uint64_t>(Simulator->Time()));
+            delete submission->mqsim_request;
+            delete submission;
+            return true;
+        }
+
+        void complete(const HbfRequest &request, std::uint64_t completion_ns)
+        {
+            completion_ns = std::max(completion_ns, request.arrival_ns);
+            completions.push_back(HbfCompletion{
+                .request_id = request.request_id,
+                .modeled_completion_ns = completion_ns,
+                .modeled_ns = completion_ns - request.arrival_ns,
+                .service_ns = 0,
+                .cache_frame_address = 0,
+                .page_generation = request.page_generation,
+                .status = static_cast<std::uint32_t>(RequestStatus::Ready),
+                .checksum = 0,
+                .reserved = 0,
+            });
+        }
+
+        void fill_page_buffer(const HbfRequest &request, std::uint64_t completion_ns)
+        {
+            if (buffers.empty() ||
+                request.operation == static_cast<std::uint32_t>(RequestOperation::Write))
+                return;
+            const auto page = request.logical_address / profile.page_bytes;
+            for (auto &buffer : buffers[page % buffers.size()])
+                if (buffer.state == PageBuffer::Filling && buffer.page == page)
+                    buffer.state = PageBuffer::Filled;
+            if (const auto waiting = buffer_waiters.find(page); waiting != buffer_waiters.end())
+            {
+                for (const auto &waiter : waiting->second)
+                    complete(waiter, completion_ns);
+                buffer_waiters.erase(waiting);
+            }
         }
 
         // The caller has already taken the slot in in_device.
@@ -348,6 +442,7 @@ namespace hbfsim
                         .checksum = 0,
                         .reserved = 0,
                     });
+                    fill_page_buffer(descriptor, bounded_completion);
                     --in_device;
                     observe(MqsimEventKind::Completion, descriptor,
                             static_cast<std::uint64_t>(completion_ns),
@@ -418,6 +513,17 @@ namespace hbfsim
         std::size_t queue_depth{1};
         std::size_t in_device{0};
         std::deque<Submission *> admission_queue;
+        struct PageBuffer
+        {
+            enum State { Empty, Filling, Filled };
+            std::uint64_t page{0};
+            std::uint64_t used{0};
+            State state{Empty};
+        };
+        std::vector<std::vector<PageBuffer>> buffers; // per bank
+        std::unordered_map<std::uint64_t, std::vector<HbfRequest>> buffer_waiters;
+        std::uint64_t buffer_clock{0};
+        std::uint64_t buffer_hits{0};
         bool has_submitted{false};
         bool observations_enabled{false};
         std::vector<MqsimObservation> observations;
@@ -584,6 +690,11 @@ namespace hbfsim
     std::size_t MqsimOnlineEngine::pending() const noexcept
     {
         return impl_->pending_requests;
+    }
+
+    std::uint64_t MqsimOnlineEngine::page_buffer_hits() const noexcept
+    {
+        return impl_->buffer_hits;
     }
 
     std::uint64_t MqsimOnlineEngine::current_time_ns() const noexcept

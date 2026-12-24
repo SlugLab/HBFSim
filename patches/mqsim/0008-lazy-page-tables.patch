@@ -1,0 +1,145 @@
+diff --git a/src/nvm_chip/flash_memory/Block.cpp b/src/nvm_chip/flash_memory/Block.cpp
+index 652d1ff..5fa34ad 100644
+--- a/src/nvm_chip/flash_memory/Block.cpp
++++ b/src/nvm_chip/flash_memory/Block.cpp
+@@ -4,15 +4,13 @@ namespace NVM
+ {
+ 	namespace FlashMemory
+ 	{
+-		Block::Block(unsigned int PagesNoPerBlock, flash_block_ID_type BlockID)
++		Block::Block(unsigned int PagesNoPerBlock, flash_block_ID_type BlockID) : Pages(PagesNoPerBlock)
+ 		{
+ 			ID = BlockID;
+-			Pages = new Page[PagesNoPerBlock];
+ 		}
+ 
+ 		Block::~Block()
+ 		{
+-		delete[] Pages;
+ 		}
+ 	}
+ }
+diff --git a/src/nvm_chip/flash_memory/Block.h b/src/nvm_chip/flash_memory/Block.h
+index 7b926b2..61f86fb 100644
+--- a/src/nvm_chip/flash_memory/Block.h
++++ b/src/nvm_chip/flash_memory/Block.h
+@@ -1,6 +1,8 @@
+ #ifndef BLOCK_H
+ #define BLOCK_H
+ 
++#include <memory>
++
+ #include "FlashTypes.h"
+ #include "Page.h"
+ 
+@@ -9,12 +11,29 @@ namespace NVM
+ {
+ 	namespace FlashMemory
+ 	{
++		//The pages of a block, built when the block is first used.
++		class Page_Array
++		{
++		public:
++			explicit Page_Array(unsigned int count) : count(count) {}
++			Page& operator[](flash_page_ID_type id)
++			{
++				if (!pages) {
++					pages.reset(new Page[count]);
++				}
++				return pages[id];
++			}
++		private:
++			unsigned int count;
++			std::unique_ptr<Page[]> pages;
++		};
++
+ 		class Block
+ 		{
+ 		public:
+ 			Block(unsigned int PagesNoPerBlock, flash_block_ID_type BlockID);
+ 			~Block();
+-			Page* Pages;						//Records the status of each sub-page
++			Page_Array Pages;						//Records the status of each sub-page
+ 			flash_block_ID_type ID;            //Again this variable is required in list based garbage collections
+ 			//BlockMetadata Metadata;
+ 		};
+diff --git a/src/ssd/Address_Mapping_Unit_Page_Level.cpp b/src/ssd/Address_Mapping_Unit_Page_Level.cpp
+index ea9743e..d3a2577 100644
+--- a/src/ssd/Address_Mapping_Unit_Page_Level.cpp
++++ b/src/ssd/Address_Mapping_Unit_Page_Level.cpp
+@@ -197,12 +197,7 @@ namespace SSD_Components
+ 			Plane_ids[pid] = plane_ids[pid];
+ 		}
+ 
+-		GlobalMappingTable = new GMTEntryType[Total_logical_pages_no];
+-		for (unsigned int i = 0; i < Total_logical_pages_no; i++) {
+-			GlobalMappingTable[i].PPA = NO_PPA;
+-			GlobalMappingTable[i].WrittenStateBitmap = UNWRITTEN_LOGICAL_PAGE;
+-			GlobalMappingTable[i].TimeStamp = 0;
+-		}
++		GlobalMappingTable.Resize(Total_logical_pages_no);
+ 
+ 		//If CMT is NULL, then each address mapping domain should create its own CMT
+ 		if (CMT == NULL) {
+@@ -224,7 +219,6 @@ namespace SSD_Components
+ 	AddressMappingDomain::~AddressMappingDomain()
+ 	{
+ 		delete CMT;
+-		delete[] GlobalMappingTable;
+ 		delete[] GlobalTranslationDirectory;
+ 
+ 		auto read_entry = Waiting_unmapped_read_transactions.begin();
+diff --git a/src/ssd/Address_Mapping_Unit_Page_Level.h b/src/ssd/Address_Mapping_Unit_Page_Level.h
+index de70aff..6e3121b 100644
+--- a/src/ssd/Address_Mapping_Unit_Page_Level.h
++++ b/src/ssd/Address_Mapping_Unit_Page_Level.h
+@@ -1,6 +1,8 @@
+ #ifndef ADDRESS_MAPPING_UNIT_PAGE_LEVEL
+ #define ADDRESS_MAPPING_UNIT_PAGE_LEVEL
+ 
++#include <memory>
++#include <vector>
+ #include <unordered_map>
+ #include <map>
+ #include <queue>
+@@ -40,6 +42,31 @@ namespace SSD_Components
+ 		uint64_t WrittenStateBitmap;
+ 		data_timestamp_type TimeStamp;
+ 	};
++
++	/* The global mapping table, 1,024 entries at a time, each block built when it
++	is first used: a table for 512 GiB of 4 KiB pages takes 3 GiB, of which a
++	simulation of some million requests uses little. */
++	class Global_Mapping_Table
++	{
++	public:
++		void Resize(LPA_type entries) { blocks.resize((entries + block_entries - 1) / block_entries); }
++		GMTEntryType& operator[](LPA_type lpa)
++		{
++			auto& block = blocks[lpa / block_entries];
++			if (!block) {
++				block.reset(new GMTEntryType[block_entries]);
++				for (LPA_type i = 0; i < block_entries; i++) {
++					block[i].PPA = NO_PPA;
++					block[i].WrittenStateBitmap = UNWRITTEN_LOGICAL_PAGE;
++					block[i].TimeStamp = 0;
++				}
++			}
++			return block[lpa % block_entries];
++		}
++	private:
++		static const LPA_type block_entries = 1024;
++		std::vector<std::unique_ptr<GMTEntryType[]>> blocks;
++	};
+ 	
+ 	class Cached_Mapping_Table
+ 	{
+@@ -94,7 +121,7 @@ namespace SSD_Components
+ 
+ 		/*The logical to physical address mapping of all data pages that is implemented based on the DFTL (Gupta et al., ASPLOS 2009(
+ 		* proposal. It is always stored in non-volatile flash memory.*/
+-		GMTEntryType* GlobalMappingTable;
++		Global_Mapping_Table GlobalMappingTable;
+ 		void Update_mapping_info(const bool ideal_mapping, const stream_id_type stream_id, const LPA_type lpa, const PPA_type ppa, const page_status_type page_status_bitmap);
+ 		page_status_type Get_page_status(const bool ideal_mapping, const stream_id_type stream_id, const LPA_type lpa);
+ 		PPA_type Get_ppa(const bool ideal_mapping, const stream_id_type stream_id, const LPA_type lpa);

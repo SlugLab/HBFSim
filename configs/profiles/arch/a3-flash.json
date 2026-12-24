@@ -1,0 +1,28 @@
+{
+  "aggregate_bandwidth_bytes_per_s": 1536000000000,
+  "capacity_bytes": 549755813888,
+  "channel_transfer_rate_mtps": 1000,
+  "channel_width_bits": 768,
+  "channels": 16,
+  "chips_per_channel": 512,
+  "dies_per_channel": 1,
+  "planes_per_die": 1,
+  "pages_per_block": 256,
+  "hbm_cache_bytes": 0,
+  "hbfsim_arch": {
+    "id": "a3",
+    "kind": "hbf_only",
+    "name": "HBF-only"
+  },
+  "name": "hbf-flash-20us",
+  "page_buffers_per_bank": 2,
+  "page_bytes": 4096,
+  "program_latency_ns": 500000,
+  "queue_depth": 1048576,
+  "read_command_ns": 1,
+  "read_latency_ns": 20000,
+  "reference_sample_rate": 0.01,
+  "reference_warmup_requests": 1024,
+  "time_scale": 1,
+  "timing_tolerance_ns": 10000
+}

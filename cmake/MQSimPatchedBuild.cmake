@@ -17,6 +17,12 @@ function(hbfsim_add_patched_mqsim target_name)
             "${CMAKE_CURRENT_SOURCE_DIR}/patches/mqsim/0006-rga-gc-progress-fallback.patch")
     endif()
 
+    # A separate command path for HBF banks (profile key read_command_ns).
+    list(APPEND mqsim_patches
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/mqsim/0007-hbf-separate-command-path.patch"
+        # Page tables built where they are used: 15 GB for 512 GiB without it.
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/mqsim/0008-lazy-page-tables.patch")
+
     file(REMOVE_RECURSE "${mqsim_copy}")
     file(MAKE_DIRECTORY "${mqsim_copy}")
     file(

@@ -109,6 +109,12 @@ namespace hbfsim
         std::uint32_t page_bytes{0};
         std::uint64_t capacity_bytes{0};
         bool hbm_cached{true};
+        // Whether the GPU's L2 cache keeps lines of this memory. False for host
+        // memory over PCIe: every load of a byte crosses the link again.
+        bool l2_cached{true};
+        // With l2_cached false: transfer time of a byte, relative to a single
+        // read, when a launch loads its pages 1, 2, 4, 8 and 16 times.
+        std::vector<double> repeated_read_slowdown;
         std::optional<PoolLinkProfile> link;
         // FAST settle read-latency provider of this pool as JSON text
         // (include/hbfsim/fast_latency_config.hpp); empty = fixed provider.
@@ -180,6 +186,19 @@ namespace hbfsim
         // modes; HBFSIM_HBF_L2_PRIORITY overrides): "unchanged" (default,
         // nothing emitted), "normal", "first" or "last".
         std::string hbf_l2_priority{"unchanged"};
+        // Detailed media geometry of the Comprehensive path (docs/reference/
+        // flash-geometry.md). MQSim reads one die per chip at a time, so a
+        // bank that senses independently is one chip.
+        std::uint32_t chips_per_channel{1};
+        // Set: commands travel beside the channel's data bus (the HBF core
+        // dies have their own command path) and a read command takes this
+        // long. Unset: MQSim's ONFI NV-DDR2 timing, where every command holds
+        // the bus for 290 ns.
+        std::optional<std::uint64_t> read_command_ns;
+        // Page buffers per bank (the HBF specification's cache buffers): a
+        // read of a page that is still in a buffer needs no array read.
+        // 0 keeps the previous behavior, one array read per request.
+        std::uint32_t page_buffers_per_bank{0};
     };
 
     // Host image of the device table for a validated profile with pools.

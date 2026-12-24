@@ -23,6 +23,19 @@ if(BUILD_TESTING AND HBFSIM_PYTHON3_EXECUTABLE)
     )
 endif()
 
+if(BUILD_TESTING AND HBFSIM_PYTHON3_EXECUTABLE)
+    add_test(
+        NAME bpftime_launch_routes
+        COMMAND
+            "${HBFSIM_PYTHON3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_bpftime_launch_routes.py"
+            --bpftime "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bpftime"
+            --prepare "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PreparePatchedBpftime.cmake"
+            --patch-dir "${CMAKE_CURRENT_SOURCE_DIR}/patches/bpftime"
+            --cxx "${CMAKE_CXX_COMPILER}"
+    )
+endif()
+
 # Coverage record serializer: byte-identical to the nlohmann::json record.
 add_executable(coverage_record_line_test tests/cpu/coverage_record_line_test.cpp)
 target_link_libraries(coverage_record_line_test PRIVATE hbfsim_core)

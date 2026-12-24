@@ -71,6 +71,12 @@ static std::map<std::string, CUfunction> patched_kernel_by_ptx_variant;
 static std::map<CUfunction, CUfunction> patched_kernel_by_original_function;
 static std::map<CUfunction, std::string> kernel_name_by_cufunction;
 static bool is_late_bootstrap_done() { return true; }
+// launch_routes.hpp is tested by test_bpftime_launch_routes.py.
+namespace launch_routes
+{
+static int epochs = 0;
+static void start_new_epoch() { ++epochs; }
+}
 static int gate_calls = 0;
 extern "C" int hbfsim_bind_original_cuda_function(CUfunction, CUfunction)
 {
@@ -255,6 +261,8 @@ int main(int argc, char **argv)
 	need(second.gate == 1, "second launch did not publish the binding to the gate");
 	std::cout << "switches on: second launch read 0 library bytes, 0 library hashes, "
 		     "0 raw PTX hashes\n";
+	need(launch_routes::epochs == 1,
+	     "binding the same kernel again dropped the remembered launch routes");
 
 	// Same size, new content: the cached digest must not be reused.
 	put(container, pseudo_random(4 << 20, 2));

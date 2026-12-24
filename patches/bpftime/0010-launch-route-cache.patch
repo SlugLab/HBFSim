@@ -1,0 +1,926 @@
+Remember launch routes, and enter launch hooks by a plain jump
+
+Every launch crosses the agent twice, at the CUDA runtime entry and at the
+driver entry.  Each crossing resolved the kernel through several locked maps,
+copied its name, asked for the environment and the launch gate's address, and
+ran inside a Gum invocation context.  launch_routes.hpp remembers per thread
+which kernels run unchanged and which are redirected, for as long as no map
+changes.  The launch entries are installed with gum_interceptor_replace_fast.
+
+Detach waits on one event per context (cuCtxRecordEvent) recorded when it
+starts, instead of an event created and recorded at every patched launch.
+
+A function known to have no admitted recovered variant is not looked up in the
+recovered-variants manifest again at every launch.
+
+diff --git b/attach/nv_attach_impl/launch_routes.hpp b/attach/nv_attach_impl/launch_routes.hpp
+new file mode 100644
+index 0000000..00b5d0f
+--- /dev/null
++++ b/attach/nv_attach_impl/launch_routes.hpp
+@@ -0,0 +1,221 @@
++#pragma once
++// What the agent remembers about kernels it launches, so that a launch it does
++// not redirect costs a table lookup instead of several locked maps and string
++// lookups.
++//
++// Entries are per thread. They hold for one epoch: nv_attach_impl starts a new
++// one whenever its kernel maps, the SASS state, the registered fatbins or its
++// enabled/bootstrap state change. A CUfunction entry also names the module and
++// the name pointer the driver gave for the handle, so a handle reused after an
++// unload the agent did not see is resolved again. A host stub entry names the
++// loaded object that contains the stub.
++#include <cuda.h>
++#include <dlfcn.h>
++#include <link.h>
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++
++extern "C" char **environ;
++
++// The agent is preloaded: these few variables fit in static TLS, where they are
++// read without a call to __tls_get_addr.
++#define HBFSIM_LAUNCH_TLS                                                      \
++	static thread_local __attribute__((tls_model("initial-exec")))
++
++namespace bpftime::attach::launch_routes
++{
++
++inline std::atomic<std::uint64_t> &epoch_word() noexcept
++{
++	static std::atomic<std::uint64_t> word{ 1 };
++	return word;
++}
++inline std::uint64_t current_epoch() noexcept
++{
++	return epoch_word().load(std::memory_order_acquire);
++}
++// Call after the change: a thread that resolved a kernel while the change was
++// being made then resolves it again.
++inline void start_new_epoch() noexcept
++{
++	epoch_word().fetch_add(1, std::memory_order_acq_rel);
++}
++
++// Whether HBFSIM_INSTRUMENTATION_POLICY is "strict", without calling getenv at
++// every launch: setenv, putenv and unsetenv all change the array, its last
++// entry, its terminator or the variable's own entry.
++inline bool strict_policy() noexcept
++{
++	struct watch {
++		char **entries = nullptr;
++		const char *last = nullptr;
++		const char *own = nullptr;
++		std::size_t count = 0, position = 0;
++		bool strict = false, seen = false;
++	};
++	HBFSIM_LAUNCH_TLS watch w;
++	char **entries = ::environ;
++	if (w.seen && entries == w.entries && entries != nullptr &&
++	    entries[w.count] == nullptr &&
++	    (w.count == 0 || entries[w.count - 1] == w.last) &&
++	    (w.own == nullptr || entries[w.position] == w.own))
++		return w.strict;
++	w = {};
++	w.entries = entries;
++	w.seen = entries != nullptr;
++	static constexpr char name[] = "HBFSIM_INSTRUMENTATION_POLICY=";
++	for (; entries != nullptr && entries[w.count] != nullptr; ++w.count) {
++		w.last = entries[w.count];
++		if (w.own == nullptr &&
++		    std::strncmp(w.last, name, sizeof(name) - 1) == 0) {
++			w.own = w.last;
++			w.position = w.count;
++			w.strict = std::strcmp(w.last + sizeof(name) - 1,
++					       "strict") == 0;
++		}
++	}
++	return w.strict;
++}
++
++struct function_route {
++	CUfunction function = nullptr;
++	CUmodule module = nullptr;
++	const char *name = nullptr;
++	std::uint64_t epoch = 0;
++	// The kernel launched instead; nullptr: the original.
++	CUfunction patched = nullptr;
++	// The launch gate decides at every launch between the two.
++	bool gated = false;
++};
++
++struct stub_route {
++	const void *stub = nullptr;
++	const void *link_map = nullptr;
++	const void *map_start = nullptr;
++	std::uint64_t epoch = 0;
++};
++
++struct thread_routes {
++	static constexpr std::size_t slots = 1024;
++	std::array<function_route, slots> functions{};
++	std::array<stub_route, slots> stubs{};
++	static std::size_t slot(const void *key) noexcept
++	{
++		auto bits = reinterpret_cast<std::uintptr_t>(key);
++		return ((bits >> 4) * 0x9E3779B97F4A7C15ull) >> 54;
++	}
++};
++
++// nullptr once the thread's storage is gone.
++inline thread_routes *routes() noexcept
++{
++	HBFSIM_LAUNCH_TLS thread_routes *table = nullptr;
++	HBFSIM_LAUNCH_TLS bool finished = false;
++	if (table != nullptr || finished)
++		return table;
++	struct owner {
++		~owner()
++		{
++			delete table;
++			table = nullptr;
++			finished = true;
++		}
++		void hold() const noexcept
++		{
++		}
++	};
++	HBFSIM_LAUNCH_TLS owner own;
++	own.hold();
++	table = new (std::nothrow) thread_routes;
++	return table;
++}
++
++inline bool identify(CUfunction function, function_route &out) noexcept
++{
++	return function != nullptr &&
++	       cuFuncGetModule(&out.module, function) == CUDA_SUCCESS &&
++	       cuFuncGetName(&out.name, function) == CUDA_SUCCESS &&
++	       out.module != nullptr && out.name != nullptr;
++}
++
++// The remembered route of a function, or nullptr.
++inline const function_route *find(CUfunction function) noexcept
++{
++	auto *table = routes();
++	if (table == nullptr || function == nullptr)
++		return nullptr;
++	const auto &entry = table->functions[thread_routes::slot(function)];
++	if (entry.function != function || entry.epoch != current_epoch())
++		return nullptr;
++	function_route now;
++	if (!identify(function, now) || now.module != entry.module ||
++	    now.name != entry.name)
++		return nullptr;
++	return &entry;
++}
++
++// epoch: current_epoch() before the route was resolved.
++inline void remember(CUfunction function, CUfunction patched, bool gated,
++		     std::uint64_t epoch) noexcept
++{
++	auto *table = routes();
++	function_route entry;
++	if (table == nullptr || !identify(function, entry))
++		return;
++	entry.function = function;
++	entry.patched = patched;
++	entry.gated = gated;
++	entry.epoch = epoch;
++	table->functions[thread_routes::slot(function)] = entry;
++}
++
++#if defined(__GLIBC__) &&                                                      \
++	(__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
++inline bool containing_object(const void *stub, stub_route &out) noexcept
++{
++	dl_find_object object{};
++	if (stub == nullptr ||
++	    _dl_find_object(const_cast<void *>(stub), &object) != 0)
++		return false;
++	out.link_map = object.dlfo_link_map;
++	out.map_start = object.dlfo_map_start;
++	return true;
++}
++#else
++inline bool containing_object(const void *, stub_route &) noexcept
++{
++	return false;
++}
++#endif
++
++// Whether a host stub is known to launch the original kernel.
++inline bool launches_original(const void *stub) noexcept
++{
++	auto *table = routes();
++	if (table == nullptr)
++		return false;
++	const auto &entry = table->stubs[thread_routes::slot(stub)];
++	stub_route now;
++	return entry.stub == stub && entry.epoch == current_epoch() &&
++	       containing_object(stub, now) && now.link_map == entry.link_map &&
++	       now.map_start == entry.map_start;
++}
++
++inline void remember_original(const void *stub, std::uint64_t epoch) noexcept
++{
++	auto *table = routes();
++	stub_route entry;
++	if (table == nullptr || !containing_object(stub, entry))
++		return;
++	entry.stub = stub;
++	entry.epoch = epoch;
++	table->stubs[thread_routes::slot(stub)] = entry;
++}
++
++} // namespace bpftime::attach::launch_routes
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+index 869f629..18752ed 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -1,4 +1,5 @@
+ #include "nv_attach_impl.hpp"
++#include "launch_routes.hpp"
+ #include "native_binding_digest_cache.hpp"
+ #include "native_binding_ptx_input_cache.hpp"
+ #include "cuda_runtime_api.h"
+@@ -140,6 +141,7 @@ int nv_attach_impl::detach_by_id(int id)
+ 		SPDLOG_INFO(
+ 			"nv_attach_impl: last entry detached; disabling CUDA launch replacement");
+ 		enabled.store(false, std::memory_order_release);
++		launch_routes::start_new_epoch();
+ 		// Wait for in-flight patched kernels to complete before the
+ 		// loader exits and tears down CUDA IPC buffers.
+ 		wait_for_patched_launch_events(std::chrono::seconds(2));
+@@ -193,6 +195,7 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
+ 	}
+ 	if (matched) {
+ 		enabled.store(true, std::memory_order_release);
++		launch_routes::start_new_epoch();
+ 		auto id = this->allocate_id();
+ 		nv_attach_entry entry;
+ 		entry.instuctions = data.instructions;
+@@ -387,6 +390,18 @@ nv_attach_impl::nv_attach_impl()
+ 				"Failed to attach to CUDA function");
+ 		}
+ 	};
++	// Launch entries run thousands of times per second. Their replacements
++	// use the process-wide hook state, not Gum's per-call invocation context,
++	// so they are entered by a plain jump.
++	auto install_replacement = [&](const char *name, void *addr,
++				       gpointer replacement,
++				       gpointer *original) {
++		if (std::strstr(name, "LaunchKernel") != nullptr)
++			return gum_interceptor_replace_fast(
++				interceptor, addr, replacement, original);
++		return gum_interceptor_replace(interceptor, addr, replacement,
++					       &hook_state, original);
++	};
+ 	auto replace_hook_once = [&](const char *symbol_name,
+ 				     gpointer replacement,
+ 				     std::atomic<void *> &original_slot) {
+@@ -402,9 +417,8 @@ nv_attach_impl::nv_attach_impl()
+ 			return;
+ 		}
+ 		gpointer original_tmp = nullptr;
+-		auto err = gum_interceptor_replace(interceptor, addr,
+-						   replacement, &hook_state,
+-						   (gpointer *)&original_tmp);
++		auto err = install_replacement(symbol_name, addr, replacement,
++					       &original_tmp);
+ 		if (err == GUM_REPLACE_OK) {
+ 			original_slot.store(original_tmp,
+ 					    std::memory_order_release);
+@@ -426,9 +440,8 @@ nv_attach_impl::nv_attach_impl()
+ 		SPDLOG_INFO("Strict versioned hook {} target={} dso={}", label,
+ 			    addr, info.dli_fname ? info.dli_fname : "UNKNOWN");
+ 		gpointer original_tmp = nullptr;
+-		auto err = gum_interceptor_replace(interceptor, addr, replacement,
+-						   &hook_state,
+-						   (gpointer *)&original_tmp);
++		auto err = install_replacement(label, addr, replacement,
++					       &original_tmp);
+ 		if (err != GUM_REPLACE_OK) {
+ 			SPDLOG_ERROR("Unable to replace {}: {}", label, (int)err);
+ 			return;
+@@ -839,9 +852,12 @@ void nv_attach_impl::record_patched_kernel_function(
+ {
+ 	if (kernel_name.empty() || function == nullptr)
+ 		return;
++	// Also before the change, which happens under the mutex a launching
++	// thread takes to resolve a kernel.
+ 	std::lock_guard<std::mutex> guard(cuda_symbol_map_mutex);
+ 	if (ambiguous_patched_kernel_names.contains(kernel_name))
+ 		return;
++	launch_routes::start_new_epoch();
+ 	auto itr = patched_kernel_by_name.find(kernel_name);
+ 	if (itr == patched_kernel_by_name.end()) {
+ 		patched_kernel_by_name.emplace(kernel_name, function);
+@@ -947,8 +963,10 @@ int nv_attach_impl::bind_ptx_variant(CUfunction original,
+ 				kernel_name);
+ 			return 4;
+ 		}
+-		if (existing == patched_kernel_by_original_function.end())
++		if (existing == patched_kernel_by_original_function.end()) {
+ 			patched_kernel_by_original_function.emplace(original, patched);
++			launch_routes::start_new_epoch();
++		}
+ 		kernel_name_by_cufunction[original] = kernel_name;
+ 	}
+ 	SPDLOG_INFO("Bound original CUDA function {:x} to exact PTX variant {} for {}",
+@@ -2102,8 +2120,46 @@ void nv_attach_impl::record_patched_launch(cudaStream_t stream)
+ 	record_patched_launch_event(reinterpret_cast<CUstream>(stream));
+ }
+ 
++using ctx_record_event_fn = CUresult (*)(CUcontext, CUevent);
++
++// cuCtxRecordEvent (driver 555 and later): an event that completes when all
++// work submitted to a context so far has.
++static ctx_record_event_fn ctx_record_event()
++{
++	static const auto record = []() -> ctx_record_event_fn {
++		void *driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
++		return driver == nullptr ? nullptr :
++			reinterpret_cast<ctx_record_event_fn>(
++				dlsym(driver, "cuCtxRecordEvent"));
++	}();
++	return record;
++}
++
+ void nv_attach_impl::record_patched_launch_event(CUstream stream)
+ {
++	// Detach has to wait for the patched kernels in flight. One event per
++	// context, recorded at detach, covers them all; a launch only has to
++	// say which context it goes to.
++	if (ctx_record_event() != nullptr) {
++		CUcontext context = nullptr;
++		const bool special = stream == nullptr || stream == CU_STREAM_LEGACY ||
++				     stream == CU_STREAM_PER_THREAD;
++		if ((special ? cuCtxGetCurrent(&context) :
++			       cuStreamGetCtx(stream, &context)) == CUDA_SUCCESS &&
++		    context != nullptr) {
++			HBFSIM_LAUNCH_TLS CUcontext last = nullptr;
++			HBFSIM_LAUNCH_TLS std::uint64_t last_session = 0;
++			const auto session = launch_event_session.load(
++				std::memory_order_acquire);
++			if (context == last && session == last_session)
++				return;
++			std::lock_guard<std::mutex> guard(launch_event_mutex);
++			patched_launch_contexts.insert(context);
++			last = context;
++			last_session = session;
++			return;
++		}
++	}
+ 	CUevent ev = nullptr;
+ 	if (cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS ||
+ 	    ev == nullptr) {
+@@ -2143,6 +2199,34 @@ void nv_attach_impl::wait_for_patched_launch_events(
+ 			}
+ 		}
+ 	}
++	{
++		std::set<CUcontext> contexts;
++		{
++			std::lock_guard<std::mutex> guard(launch_event_mutex);
++			contexts.swap(patched_launch_contexts);
++			// Later launches name their context again.
++			launch_event_session.fetch_add(1, std::memory_order_acq_rel);
++		}
++		for (auto context : contexts) {
++			CUevent ev = nullptr;
++			if (cuCtxPushCurrent(context) != CUDA_SUCCESS)
++				continue;  // destroyed, and its work with it
++			if (cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) ==
++			    CUDA_SUCCESS) {
++				if (ctx_record_event()(context, ev) == CUDA_SUCCESS) {
++					std::lock_guard<std::mutex> guard(
++						launch_event_mutex);
++					// The key only has to be unique.
++					pending_launch_events_by_stream.emplace(
++						reinterpret_cast<CUstream>(ev), ev);
++				} else {
++					cuEventDestroy(ev);
++				}
++			}
++			CUcontext popped = nullptr;
++			cuCtxPopCurrent(&popped);
++		}
++	}
+ 	auto deadline = std::chrono::steady_clock::now() + timeout;
+ 	for (;;) {
+ 		std::vector<std::pair<CUstream, CUevent>> batch;
+@@ -2258,6 +2342,7 @@ void nv_attach_impl::clear_patched_state_for_next_session()
+ 			pending_launch_events_by_stream.clear();
+ 		}
+ 	}
++	launch_routes::start_new_epoch();
+ 	// Let old_records destruct (cuModuleUnload) outside locks.
+ 	old_records.clear();
+ }
+@@ -2696,6 +2781,7 @@ void nv_attach_impl::bootstrap_existing_fatbins_once()
+ 	}
+ 	if (ok) {
+ 		late_bootstrap_done.store(true, std::memory_order_release);
++		launch_routes::start_new_epoch();
+ 	}
+ }
+ 
+@@ -2703,6 +2789,7 @@ void nv_attach_impl::reset_late_bootstrap_state_for_next_attach()
+ {
+ 	std::lock_guard<std::mutex> guard(late_bootstrap_mutex);
+ 	late_bootstrap_done.store(false, std::memory_order_release);
++	launch_routes::start_new_epoch();
+ 	late_bootstrap_started.store(false, std::memory_order_release);
+ 	late_bootstrap_once = std::make_unique<std::once_flag>();
+ }
+@@ -2832,6 +2919,7 @@ void nv_attach_impl::sass_note_kernel(CUlibrary library, const char *name, CUker
+ 	if (image == sass_module_sha.end())
+ 		return;
+ 	sass_kernels[kernel] = { library, name };
++	launch_routes::start_new_epoch();
+ 	if (sass_discovery)
+ 		sass_discovery->record_function(name, image->second);
+ }
+@@ -2893,6 +2981,7 @@ void nv_attach_impl::sass_forget_function_locked(CUfunction f)
+ 		dlsym(RTLD_DEFAULT, "hbfsim_unbind_original_cuda_function"));
+ 	std::lock_guard<std::mutex> symbols(cuda_symbol_map_mutex);
+ 	sass_function_identity.erase(f);
++	sass_unbindable.erase(f);
+ 	if (sass_bindings.erase(f)) {
+ 		auto alias = patched_kernel_by_original_function.find(f);
+ 		if (alias != patched_kernel_by_original_function.end()) {
+@@ -2902,6 +2991,7 @@ void nv_attach_impl::sass_forget_function_locked(CUfunction f)
+ 		}
+ 		kernel_name_by_cufunction.erase(f);
+ 	}
++	launch_routes::start_new_epoch();
+ }
+ 
+ void nv_attach_impl::sass_forget_module(const void *module)
+@@ -2923,6 +3013,7 @@ void nv_attach_impl::sass_forget_module(const void *module)
+ 		sass_forget_function_locked(it->first);
+ 		it = sass_owners.erase(it);
+ 	}
++	launch_routes::start_new_epoch();
+ }
+ 
+ void nv_attach_impl::sass_note_function(const void *module, const char *name,
+@@ -2944,20 +3035,34 @@ void nv_attach_impl::sass_note_function(const void *module, const char *name,
+ 		sha = found->second;
+ 		// A recycled CUfunction must never inherit a different
+ 		// entry's argument map, even if an unload escaped observation.
+-		if (auto old = sass_function_identity.find(function);
+-		    old != sass_function_identity.end() &&
+-		    (old->second.first != name || old->second.second != sha ||
+-		     sass_owners.at(function) != module))
+-			sass_forget_function_locked(function);
+-		sass_owners[function] = module;
+-		sass_function_identity[function] = { name, sha };
+-		if (sass_bindings.count(function) != 0)
+-			return;
++		const auto old = sass_function_identity.find(function);
++		const bool known = old != sass_function_identity.end() &&
++				   old->second.first == name &&
++				   old->second.second == sha &&
++				   sass_owners.at(function) == module;
++		if (known) {
++			// A launch through a library kernel handle comes here
++			// every time. Bound, or known to have no admitted
++			// variant: nothing to do. A binding the launch gate
++			// refused is tried again.
++			if (sass_bindings.count(function) != 0 ||
++			    sass_unbindable.count(function) != 0)
++				return;
++		} else {
++			if (old != sass_function_identity.end())
++				sass_forget_function_locked(function);
++			sass_owners[function] = module;
++			sass_function_identity[function] = { name, sha };
++			launch_routes::start_new_epoch();
++		}
+ 	}
+ 	if (sass_discovery)
+ 		sass_discovery->record_function(name, sha);
+-	if (!sass_binding_enabled)
++	if (!sass_binding_enabled) {
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		sass_unbindable.insert(function);
+ 		return;
++	}
+ 	hbfsim_sass::variant v;
+ 	hbfsim_sass::lookup_status status = hbfsim_sass::lookup_status::invalid;
+ 	try {
+@@ -2973,6 +3078,10 @@ void nv_attach_impl::sass_note_function(const void *module, const char *name,
+ 		status == hbfsim_sass::lookup_status::not_admitted ? "not_admitted" :
+ 								      "invalid_manifest";
+ 	if (status != hbfsim_sass::lookup_status::found) {
++		{
++			std::lock_guard<std::mutex> guard(sass_mutex);
++			sass_unbindable.insert(function);
++		}
+ 		if (status != hbfsim_sass::lookup_status::no_variant)
+ 			sass_log_binding(
+ 				std::string("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"not_bound\",\"kernel\":\"") +
+@@ -3047,6 +3156,7 @@ int nv_attach_impl::sass_bind(CUfunction original, const hbfsim_sass::variant &v
+ 		return result;
+ 	std::lock_guard<std::mutex> guard(sass_mutex);
+ 	sass_bindings[original] = std::make_shared<sass_binding>(v, std::move(layout));
++	launch_routes::start_new_epoch();
+ 	return 0;
+ }
+ 
+diff --git a/attach/nv_attach_impl/nv_attach_impl.hpp b/attach/nv_attach_impl/nv_attach_impl.hpp
+index 405e3a9..6fe9b86 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.hpp
++++ b/attach/nv_attach_impl/nv_attach_impl.hpp
+@@ -353,6 +353,8 @@ class nv_attach_impl final : public base_attach_impl {
+ 			std::vector<std::pair<std::size_t, std::size_t>> layout;
+ 		};
+ 		std::map<CUfunction, std::shared_ptr<const sass_binding>> sass_bindings;
++		// Known functions without an admitted recovered variant.
++		std::set<CUfunction> sass_unbindable;
+ 		void record_patched_launch_event(CUstream stream);
+ 		void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
+ 		void clear_patched_state_for_next_session();
+@@ -407,6 +409,9 @@ class nv_attach_impl final : public base_attach_impl {
+ 
+ 		mutable std::mutex launch_event_mutex;
+ 		std::unordered_map<CUstream, CUevent> pending_launch_events_by_stream;
++		// Contexts patched kernels were launched in since the last wait.
++		std::set<CUcontext> patched_launch_contexts;
++		std::atomic<std::uint64_t> launch_event_session{ 1 };
+ 	};
+ 
+ std::string add_semicolon_for_variable_lines(std::string input);
+diff --git a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+index 5c2920f..3c9fcee 100644
+--- a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+@@ -22,6 +22,7 @@
+ #include <vector>
+ #include "nv_attach_impl.hpp"
+ #include "strict_launch_policy.hpp"
++#include "launch_routes.hpp"
+ #include <stdexcept>
+ using namespace bpftime;
+ using namespace attach;
+@@ -183,8 +184,23 @@ static std::atomic<std::uint64_t> strict_runtime_next_call_id{ 1 };
+ 
+ static bool strict_launch_bridge_enabled()
+ {
+-	const char *value = std::getenv("HBFSIM_INSTRUMENTATION_POLICY");
+-	return value != nullptr && std::strcmp(value, "strict") == 0;
++	return launch_routes::strict_policy();
++}
++
++using launch_gate_approve_fn = int (*)(CUfunction, void **, void **);
++
++// The launch gate is preloaded with the agent and never unloaded, so its
++// address is looked up until it is found and then kept.
++static launch_gate_approve_fn launch_gate_approve()
++{
++	static std::atomic<launch_gate_approve_fn> known{ nullptr };
++	auto approve = known.load(std::memory_order_acquire);
++	if (approve == nullptr) {
++		approve = reinterpret_cast<launch_gate_approve_fn>(dlsym(
++			RTLD_DEFAULT, "hbfsim_approve_original_cuda_function"));
++		known.store(approve, std::memory_order_release);
++	}
++	return approve;
+ }
+ 
+ class strict_runtime_driver_scope {
+@@ -394,6 +410,12 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
+ 	if (!impl->is_enabled())
+ 		return original(func, grid_dim, block_dim, args, shared_mem,
+ 				stream);
++	// Nothing registered for this stub: the original runs, also into a graph
++	// being captured.
++	const auto epoch = launch_routes::current_epoch();
++	if (launch_routes::launches_original(func))
++		return original(func, grid_dim, block_dim, args, shared_mem,
++				stream);
+ 	if (cuda_graph_stream_is_capturing(stream))
+ 		return original(func, grid_dim, block_dim, args, shared_mem,
+ 				stream);
+@@ -567,6 +589,11 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
+ 			(uintptr_t)func);
+ 	}
+ 
++	// With a native binding manifest the candidate test above reads that
++	// file at every launch; without one only the maps decide.
++	const char *manifest = std::getenv("HBFSIM_NATIVE_BINDING_MANIFEST_PATH");
++	if (!native_public12 || manifest == nullptr || manifest[0] == '\0')
++		launch_routes::remember_original(func, epoch);
+ 	return original(func, grid_dim, block_dim, args, shared_mem, stream);
+ }
+ 
+@@ -698,6 +725,13 @@ static void try_native_auto_bind_public12(nv_attach_impl *impl,
+ 			     result);
+ }
+ 
++// Launch entries are replaced with gum_interceptor_replace_fast, which keeps no
++// invocation context; there is one hook state per process.
++static nv_attach_hook_state *launch_hook_state()
++{
++	return &nv_attach_get_hook_state();
++}
++
+ static nv_attach_hook_state *current_hook_state()
+ {
+ 	auto gum_ctx = gum_interceptor_get_current_invocation();
+@@ -759,7 +793,7 @@ extern "C" cudaError_t cuda_runtime_function__cudaLaunchKernel_12(
+ 	const void *func, dim3 grid_dim, dim3 block_dim, void **args,
+ 	size_t shared_mem, cudaStream_t stream)
+ {
+-	auto *state = current_hook_state();
++	auto *state = launch_hook_state();
+ 	return cuda_public_launch_kernel_12_common(
+ 		state->active_impl.load(std::memory_order_acquire),
+ 		state->orig_public_launch_kernel_12.load(std::memory_order_acquire),
+@@ -771,7 +805,7 @@ extern "C" cudaError_t cuda_runtime_function__cudaLaunchKernel_12(
+ 		cudaKernel_t kernel, dim3 grid_dim, dim3 block_dim, void **args,     \
+ 		size_t shared_mem, cudaStream_t stream)                              \
+ 	{                                                                         \
+-		auto *state = current_hook_state();                                  \
++		auto *state = launch_hook_state();                                  \
+ 		return cuda_private_launch_kernel_common(                            \
+ 			state->active_impl.load(std::memory_order_acquire),            \
+ 			state->slot_name.load(std::memory_order_acquire), api_name,     \
+@@ -892,6 +926,7 @@ static void example_listener_on_enter(GumInvocationListener *listener,
+ 				}
+ 			}
+ 		}
++		launch_routes::start_new_epoch();
+ 		native_registration_log(context->runtime_domain, "unregister_fatbin",
+ 			removed ? "INVALIDATED" : "UNKNOWN_HANDLE", handle,
+ 			nullptr, generation, "");
+@@ -1109,6 +1144,7 @@ static void example_listener_on_leave(GumInvocationListener *listener,
+ 			context->impl->fatbin_handle_to_record[key] =
+ 				{ pending.record, generation };
+ 		}
++		launch_routes::start_new_epoch();
+ 		native_registration_log(pending.domain, "register_fatbin",
+ 			"EXACT_HANDLE", handle, pending.wrapper, generation, "");
+ 	} else if (context->to_function ==
+@@ -1116,6 +1152,7 @@ static void example_listener_on_leave(GumInvocationListener *listener,
+ 		SPDLOG_DEBUG("Leaving __cudaUnregisterFatBinary");
+ 	} else if (context->to_function ==
+ 		   AttachedToFunction::RegisterFunction) {
++		launch_routes::start_new_epoch();
+ 		SPDLOG_DEBUG("Leaving RegisterFunction");
+ 	} else if (context->to_function ==
+ 		   AttachedToFunction::RegisterVariable) {
+@@ -1149,12 +1186,7 @@ cuda_runtime_function__cudaLaunchKernel(const void *func, dim3 grid_dim,
+ 					dim3 block_dim, void **args,
+ 					size_t shared_mem, cudaStream_t stream)
+ {
+-	auto gum_ctx = gum_interceptor_get_current_invocation();
+-	auto *state = (nv_attach_hook_state *)
+-		gum_invocation_context_get_replacement_data(gum_ctx);
+-	if (state == nullptr) {
+-		state = &nv_attach_get_hook_state();
+-	}
++	auto *state = launch_hook_state();
+ 	auto *impl = state->active_impl.load(std::memory_order_acquire);
+ 	if (impl != nullptr) {
+ 		SPDLOG_DEBUG("grid_dim: {}, {}, {}", grid_dim.x, grid_dim.y,
+@@ -1251,9 +1283,7 @@ static void strict_bridge_log(const char *api, int gate_decision,
+ static int strict_gate_decision(CUfunction func, void **kernel_params,
+ 				 void **extra)
+ {
+-	using gate_approve_fn = int (*)(CUfunction, void **, void **);
+-	auto gate_approve = reinterpret_cast<gate_approve_fn>(
+-		dlsym(RTLD_DEFAULT, "hbfsim_approve_original_cuda_function"));
++	const auto gate_approve = launch_gate_approve();
+ 	if (gate_approve == nullptr)
+ 		return 0;
+ 	const int decision = gate_approve(func, kernel_params, extra);
+@@ -1272,6 +1302,28 @@ static CUresult cu_launch_kernel_common(
+ 		SPDLOG_ERROR("Original cuLaunchKernel function is null");
+ 		return CUDA_ERROR_UNKNOWN;
+ 	}
++	const bool strict = strict_launch_bridge_enabled();
++	const auto epoch = launch_routes::current_epoch();
++	if (impl != nullptr && !strict) {
++		if (const auto *route = launch_routes::find(func)) {
++			if (route->patched != nullptr) {
++				const auto approve =
++					route->gated ? launch_gate_approve() : nullptr;
++				const int decision =
++					approve == nullptr ? 2 : approve(func, kernel_params, extra);
++				if (decision == 0)
++					return CUDA_ERROR_NOT_SUPPORTED;
++				if (decision > 1) {
++					func = route->patched;
++					impl->record_patched_launch(
++						reinterpret_cast<cudaStream_t>(stream));
++				}
++			}
++			return original(func, grid_dim_x, grid_dim_y, grid_dim_z,
++					block_dim_x, block_dim_y, block_dim_z,
++					shared_mem_bytes, stream, kernel_params, extra);
++		}
++	}
+ 	// The gate inspects the recovered function's ABI. One original
+ 	// aggregate may expand to many scalar parameters in the lifted PTX.
+ 	// Keep the native arguments intact if the gate chooses the original.
+@@ -1295,7 +1347,6 @@ static CUresult cu_launch_kernel_common(
+ 			gate_function = *recovered;
+ 		}
+ 	}
+-	const bool strict = strict_launch_bridge_enabled();
+ 	if (strict) {
+ 		const CUfunction original_func = func;
+ 		if (impl == nullptr || !impl->is_enabled() ||
+@@ -1374,9 +1425,9 @@ static CUresult cu_launch_kernel_common(
+ 	if (auto patched =
+ 		    impl->find_patched_kernel_function_for_original(func);
+ 	    patched) {
+-		using gate_approve_fn = int (*)(CUfunction, void **, void **);
+-		auto gate_approve = reinterpret_cast<gate_approve_fn>(dlsym(
+-			RTLD_DEFAULT, "hbfsim_approve_original_cuda_function"));
++		const auto gate_approve = launch_gate_approve();
++		if (!impl->sass_tracked(func))
++			launch_routes::remember(func, *patched, true, epoch);
+ 		const auto gate_decision = gate_approve == nullptr
+ 						   ? 2
+ 						   : gate_approve(gate_function, gate_params, gate_extra);
+@@ -1396,14 +1447,18 @@ static CUresult cu_launch_kernel_common(
+ 	} else {
+ 		impl->sass_note_unmodeled_launch(func);
+ 		// Never replace an unadmitted image by a same-named kernel.
+-		auto kernel_name = impl->sass_tracked(func) ? std::nullopt :
++		const bool tracked = impl->sass_tracked(func);
++		auto kernel_name = tracked ? std::nullopt :
+ 			cuda_graph_maybe_get_kernel_name_from_cufunction(*impl, func);
+ 		if (kernel_name) {
+ 			if (auto patched = impl->find_patched_kernel_function(*kernel_name);
+ 		    patched) {
++			launch_routes::remember(func, *patched, false, epoch);
+ 			func = *patched;
+ 			impl->record_patched_launch(
+ 				reinterpret_cast<cudaStream_t>(stream));
++		} else {
++			launch_routes::remember(func, nullptr, false, epoch);
+ 		}
+ 		}
+ 	}
+@@ -1573,12 +1628,7 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernel(
+ 	unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
+ 	void **kernelParams, void **extra)
+ {
+-	auto gum_ctx = gum_interceptor_get_current_invocation();
+-	auto *state = (nv_attach_hook_state *)
+-		gum_invocation_context_get_replacement_data(gum_ctx);
+-	if (state == nullptr) {
+-		state = &nv_attach_get_hook_state();
+-	}
++	auto *state = launch_hook_state();
+ 	auto *impl = state->active_impl.load(std::memory_order_acquire);
+ 	void *original =
+ 		state->orig_cu_launch_kernel.load(std::memory_order_acquire);
+@@ -1594,12 +1644,7 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernel_ptsz(
+ 	unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
+ 	void **kernelParams, void **extra)
+ {
+-	auto gum_ctx = gum_interceptor_get_current_invocation();
+-	auto *state = (nv_attach_hook_state *)
+-		gum_invocation_context_get_replacement_data(gum_ctx);
+-	if (state == nullptr) {
+-		state = &nv_attach_get_hook_state();
+-	}
++	auto *state = launch_hook_state();
+ 	auto *impl = state->active_impl.load(std::memory_order_acquire);
+ 	void *original =
+ 		state->orig_cu_launch_kernel_ptsz.load(std::memory_order_acquire);
+@@ -1653,6 +1698,26 @@ static CUresult cu_launch_kernel_ex_common(
+ 		SPDLOG_ERROR("Original cuLaunchKernelEx function is null");
+ 		return CUDA_ERROR_UNKNOWN;
+ 	}
++	const bool strict = strict_launch_bridge_enabled();
++	const auto epoch = launch_routes::current_epoch();
++	if (impl != nullptr && !strict) {
++		if (const auto *route = launch_routes::find(func)) {
++			if (route->patched != nullptr) {
++				const auto approve =
++					route->gated ? launch_gate_approve() : nullptr;
++				const int decision =
++					approve == nullptr ? 2 : approve(func, kernel_params, extra);
++				if (decision == 0)
++					return CUDA_ERROR_NOT_SUPPORTED;
++				if (decision > 1) {
++					func = route->patched;
++					impl->record_patched_launch(reinterpret_cast<cudaStream_t>(
++						config == nullptr ? nullptr : config->hStream));
++				}
++			}
++			return original(config, func, kernel_params, extra);
++		}
++	}
+ 	CUfunction gate_function = func;
+ 	void **gate_params = kernel_params, **gate_extra = extra;
+ 	std::vector<unsigned char> packed;
+@@ -1673,7 +1738,6 @@ static CUresult cu_launch_kernel_ex_common(
+ 			gate_function = *recovered;
+ 		}
+ 	}
+-	const bool strict = strict_launch_bridge_enabled();
+ 	if (strict) {
+ 		const CUfunction original_func = func;
+ 		if (impl == nullptr || !impl->is_enabled() ||
+@@ -1737,10 +1801,9 @@ static CUresult cu_launch_kernel_ex_common(
+ 		if (auto patched =
+ 			    impl->find_patched_kernel_function_for_original(func);
+ 		    patched) {
+-			using gate_approve_fn = int (*)(CUfunction, void **, void **);
+-			auto gate_approve = reinterpret_cast<gate_approve_fn>(dlsym(
+-				RTLD_DEFAULT,
+-				"hbfsim_approve_original_cuda_function"));
++			const auto gate_approve = launch_gate_approve();
++			if (!impl->sass_tracked(func))
++				launch_routes::remember(func, *patched, true, epoch);
+ 			const auto gate_decision = gate_approve == nullptr
+ 							   ? 2
+ 							   : gate_approve(gate_function, gate_params, gate_extra);
+@@ -1762,11 +1825,15 @@ static CUresult cu_launch_kernel_ex_common(
+ 			if (auto patched_by_name =
+ 				    impl->find_patched_kernel_function(*kernel_name);
+ 			    patched_by_name) {
++				launch_routes::remember(func, *patched_by_name,
++							false, epoch);
+ 				func = *patched_by_name;
+ 				impl->record_patched_launch(
+ 					reinterpret_cast<cudaStream_t>(
+ 						config == nullptr ? nullptr :
+ 							config->hStream));
++			} else {
++				launch_routes::remember(func, nullptr, false, epoch);
+ 			}
+ 		}
+ 	}
+@@ -1781,7 +1848,7 @@ static CUresult sass_driver_launch(CUfunction func, unsigned gx, unsigned gy,
+ 	unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned shared,
+ 	CUstream stream, void **params, void **extra)
+ {
+-	auto *state = current_hook_state();
++	auto *state = launch_hook_state();
+ 	auto *impl = state->active_impl.load(std::memory_order_acquire);
+ 	auto *original = state->direct_launch[PerThread].load(std::memory_order_acquire);
+ 	if (!original)
+@@ -1797,7 +1864,7 @@ template <bool PerThread>
+ static CUresult sass_driver_launch_ex(const CUlaunchConfig *config,
+ 	CUfunction func, void **params, void **extra)
+ {
+-	auto *state = current_hook_state();
++	auto *state = launch_hook_state();
+ 	auto *impl = state->active_impl.load(std::memory_order_acquire);
+ 	auto *original = state->direct_launch_ex[PerThread].load(std::memory_order_acquire);
+ 	if (!original)
+@@ -1823,11 +1890,7 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernelEx(
+ 	const CUlaunchConfig *config, CUfunction func, void **kernelParams,
+ 	void **extra)
+ {
+-	auto gum_ctx = gum_interceptor_get_current_invocation();
+-	auto *state = (nv_attach_hook_state *)
+-		gum_invocation_context_get_replacement_data(gum_ctx);
+-	if (state == nullptr)
+-		state = &nv_attach_get_hook_state();
++	auto *state = launch_hook_state();
+ 	return cu_launch_kernel_ex_common(
+ 		state->active_impl.load(std::memory_order_acquire),
+ 		state->orig_cu_launch_kernel_ex.load(std::memory_order_acquire),
+@@ -1838,11 +1901,7 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernelEx_ptsz(
+ 	const CUlaunchConfig *config, CUfunction func, void **kernelParams,
+ 	void **extra)
+ {
+-	auto gum_ctx = gum_interceptor_get_current_invocation();
+-	auto *state = (nv_attach_hook_state *)
+-		gum_invocation_context_get_replacement_data(gum_ctx);
+-	if (state == nullptr)
+-		state = &nv_attach_get_hook_state();
++	auto *state = launch_hook_state();
+ 	return cu_launch_kernel_ex_common(
+ 		state->active_impl.load(std::memory_order_acquire),
+ 		state->orig_cu_launch_kernel_ex_ptsz.load(
+@@ -1854,12 +1913,7 @@ extern "C" cudaError_t cuda_runtime_function__cudaLaunchKernel_ptsz(
+ 	const void *func, dim3 grid_dim, dim3 block_dim, void **args,
+ 	size_t shared_mem, cudaStream_t stream)
+ {
+-	auto gum_ctx = gum_interceptor_get_current_invocation();
+-	auto *state = (nv_attach_hook_state *)
+-		gum_invocation_context_get_replacement_data(gum_ctx);
+-	if (state == nullptr) {
+-		state = &nv_attach_get_hook_state();
+-	}
++	auto *state = launch_hook_state();
+ 	auto *impl = state->active_impl.load(std::memory_order_acquire);
+ 	if (impl != nullptr) {
+ 		SPDLOG_DEBUG("grid_dim: {}, {}, {}", grid_dim.x, grid_dim.y,

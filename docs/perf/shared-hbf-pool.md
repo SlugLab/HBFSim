@@ -19,30 +19,47 @@ Before switching placements, run
 `unset HBFSIM_SHARED_POOL HBFSIM_FAST_PROFILE HBFSIM_PLACEMENT`. The per-access helper has
 no shared link.
 
-At kernel exit each client submits its transfer count through a mapped
-mailbox. A host thread estimates the launch start from the host monotonic
-clock minus the kernel's elapsed time. Clients atomically advance the same
-queue tail in reservation order. The transfer occupies the link once, and
-the round trip adds latency without holding the link. The computed-stall
-and settle modes overlap this transfer with kernel execution and local
-service. Linked pools use computed stall or settle. The per-page consume-wait
-mode cannot reserve the link and traps at kernel entry.
-The zero-injected control makes no reservations. Accumulate mode reserves
-bandwidth and records the delay without sleeping.
+By default a kernel waits for each page as if the link were its client's own:
+the claims keep the link's queue on the GPU. While another client is attached
+to the same file, the last warp of a launch also submits the launch's transfer
+count through a mapped mailbox and waits for what is left. A host thread
+estimates the launch start from the host monotonic clock minus the kernel's
+elapsed time. Clients atomically advance the same queue tail in reservation
+order. The transfer occupies the link once, and the round trip adds latency
+without holding the link. A client that is alone submits nothing and pays no
+host round trip. Behind a broker (next section) every launch submits, since the
+broker does not say who else is there.
+
+The computed stall and the settle rule submit every launch at its exit and
+overlap the transfer with kernel execution and local service. The zero-injected
+control makes no reservations. Their accumulate mode reserves bandwidth and
+records the delay without sleeping.
 
 The shared state models link contention at launch granularity. GPU memory,
 HBM cache tags and media timing remain local to each context. Explicit
 prefetch does not reserve time on this shared demand queue. Concurrent
 launches are ordered by their host reservations, which may differ from
 GPU issue order. Each client uses one host thread. The host round trip
-also costs wall time outside the modeled delay.
+also costs wall time outside the modeled delay. That thread polls
+while other clients are attached, so a launch that nobody delays can end
+slightly later than alone.
+
+A launch's transfers hold the link as one block. When K clients start equal
+launches together, the k-th is done after k transfer times and the last after
+K, which is when the link has moved all bytes. A link that interleaves the
+clients' pages finishes the last one at the same time and the others later
+than this model does. Compare the slowest client, not the median one.
 
 Check `shared_link_launches` and `shared_link_queued_ns` in each client's
 `fast-settle-report.json`. The latter counts queueing before overlap, so
-the added stall can be smaller. Run
+the added stall can be smaller. A process that binds its modules itself
+instead of through a context must also set
+`WaitRun::shared` for `wait_view()`. Without it no kernel asks the host, and
+each client runs as if the link were its own: `shared_link_launches` stays 0
+with several clients attached. Run
 `ctest --test-dir build -R '^shared_pool' --output-on-failure` for the CPU
-reservation test and the two-process CUDA check. The CUDA check uses two
-contexts on one GPU and a deliberately slow link to expose contention.
+reservation test and the CUDA checks. The CUDA checks use two
+to eight contexts on one GPU and a deliberately slow link to expose contention.
 
 ## GPUs on separate hosts
 

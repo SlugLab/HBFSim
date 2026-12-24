@@ -12,11 +12,16 @@ GPUs on different hosts connected through a private SSH tunnel.
 
 ## Current guides
 
-- [Automatic timing for serialized reads](perf/fast-timing-modes.md#serialized-page-reads),
-  [Hybrid request sampling](reference/hybrid.md) and [FAST Capacity](reference/capacity-fast.md).
+- [All run-time options](reference/configuration-details.md#run-time-options) with their defaults.
+- [Where a kernel waits for a page](perf/fast-timing-modes.md#the-in-kernel-wait-default),
+  [Hybrid request sampling](reference/hybrid.md), [HBF media geometry and flash effects](reference/flash-geometry.md) and [FAST Capacity](reference/capacity-fast.md).
+- [Architecture pools](reference/arch-pools.md): stacks, links and the HBM cache in a profile.
+- [Models larger than GPU memory](reference/capacity-resident.md).
+- [CUDA graphs](reference/cuda-graphs.md): what a recorded graph fixes, launch numbers and admission.
 - [CTA-local TMA reads](reference/tma.md) and the [runtime prefetch API](../include/hbfsim/prefetch.h).
 - [SASS recovery](reference/sass-recovery.md) and the [per-entry workflow](../scripts/sass_workflow.py).
 - [HBF-IR](../tools/hbfir/README.md), a standalone PTX and AMDGPU prototype.
+- [Host cost per launch](perf/launch-overhead.md), and the coverage record queue.
 
 ## Read in this order
 
@@ -48,8 +53,10 @@ GPUs on different hosts connected through a private SSH tunnel.
 - [`eq3_thermal/`](eq3_thermal/) — the thermal and reliability model: design, verification against
   the specification, and its current status.
 - [`reference/`](reference/) — reference notes, including the CUDA architecture compatibility audit
-  the [configuration details](reference/configuration-details.md) behind the README's option table, and the
-  [thermal interface in the daemon](reference/thermal.md).
+  the [configuration details](reference/configuration-details.md) behind the README's option table, the
+  [thermal interface in the daemon](reference/thermal.md), [CUDA graphs](reference/cuda-graphs.md),
+  the [flash geometry](reference/flash-geometry.md) and
+  [models larger than GPU memory](reference/capacity-resident.md).
 - [`build/`](build/) — the recorded RTX 5090 build environment, and the
   [CPU-only build and test notes](build/cpu-build-and-tests.md) behind the README's Quick start.
 - [`ref_article/`](ref_article/) — the papers and specification captures HBFSim's claims are checked

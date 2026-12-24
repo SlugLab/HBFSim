@@ -68,6 +68,8 @@ Pool fields:
 | `native_tsv_utilization` | no | Fraction of each stack’s TSV bandwidth reserved for HBM traffic. Applies to HBF pools without a link or HBM cache | [0, 1) |
 | `page_bytes` | no | Must equal the profile `page_bytes` (the range table uses one page size per context); default: that value | equal |
 | `capacity_bytes` | no | Pool capacity, used only to bound `hbm_cache`; default: the profile `capacity_bytes` | > 0 |
+| `l2_cached` | no | Whether the GPU's L2 cache keeps lines of this memory; default true. With `false` (host memory over PCIe) every byte a launch loads is transferred, not each page once, so a weight read by several tiles of a matrix multiply is transferred several times. FAST path only, one stack, no HBM cache. The default wait charges every load as a request of its size and waits its full latency; the computed stall and the settle rule put the bytes into the transfer term and need request accounting (`--request-accounting`), without which a launch traps | — |
+| `repeated_read_slowdown` | no | With `l2_cached: false`: five factors, how much longer a byte takes when a launch loads its pages 1, 2, 4, 8 and 16 times; linear in between | — |
 | `hbm_cached` | no | Whether the HBM cache (if present) sits in front of this pool; default true | — |
 | `link` | no | Off-package or chain link: `rtt_ns` (round trip, charged once per request), `bandwidth_bytes_per_s` (> 0), `shared_with_native` (default false) | see left |
 
@@ -104,7 +106,8 @@ evaluates, in this order:
 1. **Per-launch filter** (`charge_filter: per_launch_page`). The first touch
    of a page in a kernel launch goes on to step 2; a repeat touch in the same
    launch is not charged but still waits until the first touch's ready time.
-   The launch is identified by the PTX special register `%gridid`. This is an
+   The launch is identified by its number: the PTX special register `%gridid`, or
+   the number of a [CUDA graph](cuda-graphs.md)'s replay. This is an
    approximation of the GPU L2: it assumes every repeat touch within one launch
    hits in L2, regardless of L2 capacity.
 2. **HBM cache** (reads of pools with `hbm_cached` when `hbm_cache` is set).
@@ -112,18 +115,27 @@ evaluates, in this order:
    fill completes (`ready_ns`). A hit on a filled page runs natively with no
    charge. A hit on a page whose fill is still in flight waits until
    `ready_ns`. A miss reserves the pool (step 3), installs the tag with the
-   reservation's ready time, and evicts by CLOCK or random replacement. CLOCK
-   does not evict an entry whose fill is still in flight while a filled entry
-   is available. Writes are write-through and do not allocate; dirty
-   write-back is not modeled.
+   reservation's ready time, and evicts by CLOCK or random replacement. Writes
+   are write-through and do not allocate; dirty write-back is not modeled. The
+   page directory below answers the lookup when the context keeps one.
 3. **Pool reservation.** The page goes to stack `page mod stacks`. The
    media stage reserves `ceil(page_bytes x stacks x 1e9 / bandwidth)` ns on
-   that stack's tail (first-in first-out, start = max(arrival, tail)) and is
-   ready at max(arrival + tR, transfer end), the same latency-overlaps-transfer
-   rule as the single-channel path. A pool with a `link` then reserves
-   `ceil(page_bytes x 1e9 / link bandwidth)` ns on the pool's single link
-   tail, starting at media ready, and adds `rtt_ns` once. Every duration is
-   multiplied by `time_scale`.
+   that stack's tail (first-in first-out, start = max(arrival, tail)); the
+   transfer runs tR after its place on the tail. A pool with a `link` also
+   reserves `ceil(page_bytes x 1e9 / link bandwidth)` ns on the pool's single
+   link tail, starting with the page's media transfer, ends no earlier than
+   that transfer, and adds `rtt_ns` once. Every duration is multiplied by
+   `time_scale`.
+
+**One pipelining rule.** Pages are sensed in parallel, and their transfers
+follow each other. A batch of N pages that reaches one idle stack at time t is
+ready at t + tR + N x transfer: the first page pays the sense, the others
+stream behind it. A link forwards a page while the stack sends it
+(cut-through), so a linked pool is ready at t + tR + max(media stream, link
+stream) + rtt. `pool_service` (one page), `reserve_pool` (page by page) and
+`batch_ns` (a whole launch in FAST settle) are the same rule, so a pool and
+the same pool behind an equally fast link take equal time. The single-channel
+path without `pools` keeps max(tR, transfer).
 
 The leader then waits until the resulting ready time with the same wait loop,
 timeout and liveness handling as the single-channel path; the
@@ -132,7 +144,7 @@ counter. On the timing-futures path (`HBFSIM_ENABLE_TIMING_FUTURES`) the
 same ready time becomes the future's `ready_ns` and the consumer waits for it.
 
 The unloaded service time of one request is
-max(tR, per-stack transfer) + link transfer + rtt; this is what is added to
+tR + max(per-stack transfer, link transfer) + rtt; this is what is added to
 `fast_modeled_ns` for a charged request. Cache hits and filtered repeats add
 nothing to `fast_requests` or `fast_modeled_ns`.
 
@@ -141,12 +153,38 @@ the same HBM-cache tag array for pools behind the cache: the thread that
 claims a page's first touch in a launch looks it up with the same key and
 policy; see [fast-settle.md](../perf/fast-settle.md), section "Pools behind
 the HBM cache". There the per-launch filter is the settle page-state array
-(`filter_repeats` stays 0) and the pool tails are not reserved (the launch's
-transfer term charges bandwidth).
+(`filter_repeats` stays 0). By default each claim takes its page's turn in the
+pool's queues, which the runtime keeps in the settle area
+([in-kernel wait](../perf/fast-timing-modes.md#the-in-kernel-wait-default)), and
+the kernel waits for the page's ready time. Prefetches of the same context use
+these queues too. With the computed stall and the settle rule, the settle step
+takes a cached launch's turns together, from the launch's start on; an uncached
+launch uses the same batch formula without a queue.
 
-**Interleaved stacks.** In `a4-interleaved`, the logical HBF page number
-modulo the stack count selects the stack. The FAST transfer term uses the
-largest number of pages mapped to any one stack. Effective bandwidth per
+**Page directory.** For a pool behind the HBM cache or with several stacks,
+the runtime keeps one 64-bit word per page of the registered address hull
+(`ArchPoolTable::directory`): whether the cache holds the page, whether its
+fill is complete, its CLOCK bit, its way, its stack and its logical page. The
+settle kernels read the word next to the page state. A resident page is a hit
+without a call or a tag lookup, and a page is counted for its stack in line.
+The tag array then decides replacement only. An install takes no lock: a
+`fetch_or` in the word elects the installer, a compare-and-swap of the set's
+clock word (reference bits, hand, install count) takes the way, and an
+exchange of the tag returns the evicted page, whose word is cleared. Hits,
+misses and victims are those of the locked CLOCK array, except that a fill in
+flight is protected by its reference bit only. The words cost 8 bytes per 4 KiB
+page (about 0.2 %). Ranges registered later under the same hull start keep the
+cache as it is; any other change lays the words out anew and carries the tags
+over. The claim call must stay free of loops in its usual path: ptxas adds a
+YIELD to loops, and a lane that yields inside the call releases the lanes of
+its warp that wait for it, so the warp runs in pieces from then on. The
+in-kernel wait makes the same steps without a call.
+
+**Several stacks.** The logical HBF page number modulo the stack count selects
+the stack. Each stack transfers its own pages one after another: the in-kernel
+wait keeps a queue per stack, and the transfer term of the other modes uses the
+largest number of pages mapped to any one stack. A pool with
+`native_tsv_utilization` (`a4-interleaved`) needs ranges of whole pages. Effective bandwidth per
 stack is `bandwidth_bytes_per_s / stacks × (1 - native_tsv_utilization)`.
 This fixed reservation models TSV sharing independently of HBM capacity.
 
@@ -171,11 +209,19 @@ in parallel. A hit, including a fill in flight, updates its CLOCK reference
 bit and keeps its ready time. Lane 0 processes misses and pages that share
 a set in address order, preserving replacement order and FIFO reservations.
 
-The cache stores the CLOCK reference bits and replacement sequence in one
-64-bit word. A speculative hit marks its way only if the tag still belongs
-to the observed generation. A replacement closes that generation before
-scanning the reference bits, so a concurrent hit cannot be lost or mark a
-new occupant.
+**Prefetch by rows.** `hbfsim_prefetch_rows_async` prefetches the rows that a
+device array of indices names, in one or two matrices, with one launch: both
+weight matrices of the experts a router chose. `hbfsim_prefetch_routed_async`
+is the one-matrix form. `hbfsim_prefetch_best_rows_async` takes router scores
+(BF16, tokens x rows) instead and ranks them on the device. Threads share the
+pages out; a resident page costs one read of its directory word. All pages
+that miss are requested at the time the launch started, since the hardware the
+kernel stands for issues them together.
+
+The vLLM adapter's prefetch policies (`adapters/vllm/arch_placement.py`) use
+these calls. `early` routes the hidden state that enters a layer through that
+layer's own router, before attention, and prefetches the predicted experts;
+the real router still decides what is computed.
 
 The kernel's module (`src/cuda_runtime/device/prefetch_kernel.cu`, compiled to
 PTX at build time and embedded in the gate) is loaded once per context and
@@ -192,7 +238,7 @@ The control header layout and size are unchanged (`kControlAbiVersion` stays
 
 - `SharedControlHeader::reserved_device_state[0]` (offset 368): device
   address of the `ArchPoolTable`; `reserved_device_state[1]`: its size
-  (3,200 bytes, `sizeof(hbfsim::arch::ArchPoolTable)`). Both zero means no
+  (3,264 bytes, `sizeof(hbfsim::arch::ArchPoolTable)`, table version 2). Both zero means no
   pools. Anything else that does not describe a table with the right magic,
   version, size and `generation == control_generation` makes every timing
   access `Unsupported`; it never falls back to the single-channel path.
@@ -267,7 +313,8 @@ unsafe launch.
 
 All three agree with the formulas above. Two distinct pages give two charged
 requests and 62 filtered repeats. For `a3` each request costs
-max(tR 20,000 ns, ceil(4,096 x 1e9 / 1.536e12) = 3 ns) = 20,000 ns. For `a1`
+tR 20,000 ns + ceil(4,096 x 1e9 / 1.536e12) = 3 ns, 20,003 ns (20,000 ns before
+the pipelining rule above, as in the runs recorded here). For `a1`
 the same media time plus a 3 ns link transfer at 1.536 TB/s and `rtt_ns` 0
 gives 20,003 ns per request.
 

@@ -5,25 +5,21 @@ out of the README so that the README keeps only the commands a new user runs.
 
 ## Test results with CUDA disabled
 
-With `HBFSIM_ENABLE_CUDA=OFF`, configure succeeds, the build completes, and ctest registers 90
-tests; on a 64-core host with 251 GB of memory 89 passed and `tma_ptxpass` was skipped because the
-`ptxas` CMake found there was from CUDA 12.9. [CONTRIBUTING.md](../../CONTRIBUTING.md) gives the
+With `HBFSIM_ENABLE_CUDA=OFF`, configure succeeds, the build completes, and ctest registers 114
+tests. With a `ptxas` from CUDA 13.1 all 114 passed. `tma_ptxpass` is skipped when CMake finds a
+`ptxas` older than CUDA 13.0. [CONTRIBUTING.md](../../CONTRIBUTING.md) gives the
 reason for the skip and what the CUDA-dependent tests check in this configuration.
 
-Three tests depend on the machine:
+Two tests depend on the machine:
 
-- `vmem_tuning` reads one author's calibration CSV at an absolute path. When the CSV is missing it
-  skips the byte-for-byte reproduction subtest and still passes.
-- `run_with_bpftime` requires the directory `/usr/local/cuda-12.8`; the host above has it.
-- `context_lifecycle` builds a context from the `cd8p-vmem-p50` profile (1.92 TB, 4 KiB pages).
-  The daemon's MQSim engine for that geometry peaked at 15,117,000 kB resident in the run above
-  and needs about 11 s before its first heartbeat, so the test needs a machine with clearly more
-  than 16 GB of memory.
+- `vmem_tuning` checks the calibration against its source CSV. The CSV is not in the repository. Without
+  it (and without `HBFSIM_VMEM_SOURCE_CSV`) the test skips this check and still passes.
+- `context_lifecycle` builds a context from the `cd8p-vmem-p50` profile (1.92 TB, 4 KiB pages). The MQSim
+  engine for this geometry used to need about 15 GB. MQSim now builds its page tables where requests
+  touch them (test `mqsim_memory`), and the test passes with a memory limit of 6 GB. CI still excludes it.
 
-CI runs the tests with the exclusion list `-E 'vmem_tuning|run_with_bpftime|context_lifecycle'`,
-that is 87 of the 90, because a hosted runner has 16 GB (public repository) or 8 GB (private
-repository); see the [CI configuration](../../.github/workflows/ci.yml) and
-[TODO](../../TODO.md#validation).
+CI runs all other tests; see the
+[CI configuration](../../.github/workflows/ci.yml) and [TODO](../../TODO.md).
 
 Without `-DCMAKE_BUILD_TYPE` the build is Release (optimised); `NDEBUG` is not defined in any
 configuration because the tests check with `assert()`. The counts above are from a Release build; CI

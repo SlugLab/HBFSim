@@ -116,8 +116,10 @@ with 16 frames still traps when no frame is safe to reuse.
 ## Modeled time
 
 A capacity page is charged exactly like a timing page: its first touch in a
-launch is claimed in the settle page-state array, and the settle step applies
-the placement's latency table and pool or link transfer. Whether the page was
+launch is claimed in the settle page-state array, and the kernel waits for its
+ready time (or, with the computed stall and the settle rule, the settle step
+applies the delay). The pool must have one queue: `hbf-only` and `side-by-side`,
+without an HBM cache; several stacks count as one with their total bandwidth. Whether the page was
 in a frame or had to be fetched by the host does not change the charge, and
 MQSim is not involved. The functional fill of a miss does take real time
 inside the kernel (the thread spins until the host answers); that time is in

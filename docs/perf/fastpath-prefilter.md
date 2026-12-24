@@ -18,7 +18,7 @@ The runtime keeps one 64-bit word per cell of 2^shift bytes over the hull of
 the registered ranges (2^shift = smallest page of the FAST ranges), plus one
 word for accesses outside the hull (`include/hbfsim/fast_prefilter.hpp`).
 A lane skips the call if its word holds the epoch of this launch
-(`%gridid + 1`). A lane that called the helper stores the epoch into its word
+(launch number + 1). A lane that called the helper stores the epoch into its word
 only if the helper returned Ready with `ResolveResult::reserved == 1`, which
 the helper sets only when the call's outcome is fixed for the rest of the
 launch:
@@ -72,5 +72,6 @@ evicted page charges again. A pre-filtered access does not reach the filter.
 - Registering or removing ranges while instrumented kernels of the same
   context run is not supported with the pre-filter on: the cells are rebuilt
   in place.
-- CUDA-graph replay is not tested (the epoch is `%gridid`).
+- With CUDA graphs only the numbering of the launches was changed
+  ([cuda-graphs.md](../reference/cuda-graphs.md)); the pre-filter was not run there.
 - With request accounting on, every access still calls the helper.

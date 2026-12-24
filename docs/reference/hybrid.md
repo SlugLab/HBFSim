@@ -48,6 +48,22 @@ export HBFSIM_HYBRID_SEED=42
 Read `fast_requests` and `reference_requests` with `hbfsim_get_stats`.
 Unset the ratio and seed before creating a pure Fast or Comprehensive context.
 
+## Merge repeated pages of a launch
+
+By default every warp that touches a page sends its own request. Large kernels
+read a page with many warps, so a run over whole models repeats most requests.
+
+```sh
+export HBFSIM_COMPREHENSIVE_MERGE=launch_page
+```
+
+With this setting the first warp that reads a page in a kernel launch sends the
+request, warps that need the page before it is ready wait for the same request,
+and later warps of the launch continue at once. Fast treats a page the same
+way. Hybrid then applies its ratio to the merged requests. The setting is read
+when the context is created and uses 16 MiB of GPU memory. A page whose table
+set is full, a write and a capacity range are sent separately.
+
 ## What the ratio counts
 
 The ratio applies to service requests from timing ranges after warp grouping.

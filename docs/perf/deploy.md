@@ -49,9 +49,9 @@ by default. See the [placement guide](../reference/placements.md) for the mappin
 The all-HBM baseline is the native reference. NVMe profiles are calibration
 inputs. The smoke test issues GPU loads and requires no physical HBF device.
 
-Each placement uses FAST with computed stall, the default consume policy.
-The [timing modes](fast-timing-modes.md) describe consumer waits and the
-per-access comparison path. For `hbf-pool` the smoke allocates a fresh local pool file
+Each placement uses the default FAST timing: a kernel waits where it first
+needs a page. The [timing modes](fast-timing-modes.md) describe it, the
+computed stall and the per-access comparison path. For `hbf-pool` the smoke allocates a fresh local pool file
 for each control and nominal run. This checks one client. To exercise contention,
 give the concurrent clients the same absolute `HBFSIM_SHARED_POOL` path in
 a private local directory and select `hbf-pool` in each client. Use a new file for each
@@ -86,8 +86,8 @@ The modeled and realized columns show the nominal critical wait and the time
 spent waiting on the GPU, both in nanoseconds. The final column gives the
 signed difference between nominal and zero-injected elapsed
 time in milliseconds, using CUDA events for K0 and generation time for Qwen.
-Both controls must report modeled work. Only the nominal run waits. The
-elapsed difference can be negative when cold compilation and host scheduling
+Both controls must read the expected HBF pages. Only the nominal run waits and
+reports a stall. The elapsed difference can be negative when cold compilation and host scheduling
 take longer in the zero-injected control.
 Use these runs to check functionality. Use repeated warm runs for performance
 comparisons.

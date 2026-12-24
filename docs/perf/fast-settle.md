@@ -2,8 +2,12 @@
 
 FAST settle is the default implementation of the FAST timing path for the
 profiles it models. The kernel tracks first touches of pages in
-HBF-registered ranges. In the default computed-stall mode the last warp
-computes and applies the launch delay, or records it in a zero-wait run. The per-access helper (`__hbfsim_resolve` at every
+HBF-registered ranges. By default a kernel
+[waits where it first needs a page](fast-timing-modes.md#the-in-kernel-wait-default).
+This page describes the page states all modes share and the settle step, which
+applies the delay of the computed stall and the settle rule after the kernel
+(`HBFSIM_FAST_CONSUME=slack` or `settle`, and the few cases the default does not
+cover). The per-access helper (`__hbfsim_resolve` at every
 load) remains selectable and is the fallback for everything else.
 
 ## Which implementation a run gets
@@ -56,7 +60,8 @@ Runtime switches:
 
 Where a settle module charges a page read (at the point of use, computed or
 waited, or by the settle rule after the kernel) is chosen with
-`HBFSIM_FAST_CONSUME`; the default is the computed stall at the point of use.
+`HBFSIM_FAST_CONSUME`; by default the kernel waits at the point of use until the
+page is ready.
 See [fast-timing-modes.md](fast-timing-modes.md). The rule and switches above
 describe `HBFSIM_FAST_CONSUME=settle`.
 
@@ -68,7 +73,8 @@ changes an entry kernel that has global loads in three places:
 - At the top, every thread calls `__hbfsim_settle_enter` once. One lane per
   converged group looks up the page-state view of the launch (first address
   and size of the page-state hull, the page-state array, the launch epoch
-  from `%gridid`) and shuffles it to the others.
+  from the launch's number, see [cuda-graphs.md](../reference/cuda-graphs.md))
+  and shuffles it to the others.
 - Before each `ld.global` and 16-byte `cp.async` it emits about 20 PTX
   instructions and no call: if the address lies in the hull and its page
   differs from the page this thread logged last, it loads the page's state
@@ -107,8 +113,10 @@ applies after the kernel:
 
     delay = max(L, T_transfer - T_elapsed)
     L          = sum over waves of blocks of S_w
-    T_transfer = max(ceil(P / stacks) x per-stack page transfer,
-                     linked pool: P x link page transfer + link round trip)
+    T_transfer = read latency
+                 + max(ceil(P / stacks) x per-stack page transfer,
+                       linked pool: P x link page transfer)
+                 + link round trip
 
 with every time multiplied by the profile's `time_scale`, so the modeled
 kernel time is max(T_kernel + L, T_transfer). S_w is the largest warp
@@ -116,8 +124,10 @@ latency sum among the warps of wave w that claimed a page: each thread adds,
 for every page it finds untouched in this launch, that page's service time
 from the read-latency table; a warp's sum is the largest of its threads'. A
 page's service time is `arch::pool_service` of one page with the read
-latency of the page's class (max(read latency, per-stack transfer), plus the
-link terms), the same per-page service time the helper path charges.
+latency of the page's class (read latency + page transfer, plus the link's
+round trip), the same per-page service time the helper path charges. The first
+page of the launch pays the read latency and the others stream behind it, the
+pipelining rule of every pool ([arch-pools.md](../reference/arch-pools.md)).
 T_elapsed is the kernel's own run from the entry of the first warp of block
 0 to the settle step: the native kernel already reads the bytes from GPU
 memory, so the transfer replaces that part of its run instead of being added
@@ -126,8 +136,8 @@ per launch. The launch record keeps K (`chain`, below); the area totals keep
 the sum of the launches' L (`latency_ns`). All three timing modes and their
 options are described in [fast-timing-modes.md](fast-timing-modes.md).
 
-For `interleaved`, replace `ceil(P / stacks)` with the page count of the
-busiest stack. For example, logical pages 0 and 8 both use stack 0 in
+In a pool of several stacks, `ceil(P / stacks)` is the page count of the
+busiest stack, which the claims count. For example, logical pages 0 and 8 both use stack 0 in
 an eight-stack profile. Their transfers take two page times at the
 [bandwidth available to HBF](../reference/arch-pools.md).
 
@@ -177,7 +187,8 @@ in-kernel wait in these ways:
   boundary between ranges.
 - Two instrumented launches running at the same time share the page-state
   array; a page both touch can be counted in both (over-count, never under).
-- CUDA-graph replay has not been tested (the epoch comes from `%gridid`).
+- Kernels that run from a CUDA graph count as launches of their own
+  ([cuda-graphs.md](../reference/cuda-graphs.md)).
 
 ## Read-latency provider
 
@@ -269,37 +280,40 @@ profiles (`nvme-*`) fill HBM through a link. The linked profiles support compute
 the pass can detect `hbm_cache` and enable the claim
 (`TransformRequest::fast_cache`, manifest `"fast_cache": true`).
 
-The first thread to claim a page in this launch calls
-`__hbfsim_settle_cache(address, area, latency-table entry, lookup)`. The
-device range table maps the address to a logical page using the range's
-file offset and the page offset. The cache key is the logical page number
-plus one. The fast path uses `cache_claim` in
-`include/hbfsim/fast_settle_cache.hpp`. It shares the per-access path's
-tag array, set mapping and replacement policy, including CLOCK reference
-bits and fill times. The tags persist across launches in the same context.
-A prefetch through `hbfsim_prefetch_async` can populate the same tags.
+The first thread to claim a page in this launch reads the page's directory
+word next to the page state ([arch-pools.md](../reference/arch-pools.md),
+"Page directory"). A resident page whose fill is complete and whose CLOCK bit
+is set needs nothing else: no call, no tag lookup, no write. Every other claim
+calls `__hbfsim_settle_cache`, which runs `directory_claim` of
+`include/hbfsim/fast_settle_cache.hpp`: it sets the CLOCK bit, reads the fill
+time of a page in flight, or installs a miss without a lock. The cache
+persists across launches in the same context, the per-access path uses the
+same directory, and prefetches fill it.
 
-Other threads that reach the claim for this page set `lookup`. They read
-the tag without locking, installing a page or updating the counters. The
-claim call uses no warp collective. Lanes take different branches inside
-the call, so a mask captured before the call can include lanes that have
-already left by the time a reduction runs.
+An ordinary load is issued before its claim, as without a cache. The lanes
+that issued it meet again after the claim. The time of the call is taken out
+of the stall clock and of the kernel's own run, because it is the simulator's
+time. The call uses no warp collective: lanes take different branches inside
+it, so a mask captured before the call can include lanes that have already
+left by the time a reduction runs. In an asynchronous copy, the threads that
+lost the claim of the page call with `lookup` set and only read.
 
 The thread accumulates the following amount for each outcome.
 
 | outcome | added | counts as a request (P) |
 |---|---|---|
-| miss | the page's latency-table entry: pool page service = max(read latency, per-stack transfer) + link transfer + link round trip | yes |
+| miss | the page's latency-table entry: pool page service = read latency + max(per-stack transfer, link transfer) + link round trip | yes |
 | hit, fill completed | nothing (native HBM read) | no |
 | hit, fill in flight | the time left until the fill completes | no |
 | lookup, page not yet installed | the latency-table entry (the claimer is filling it) | no |
 
 Only misses count in the launch's pages, so the transfer term of the delay
 rule, `fast_requests` and `fast_modeled_ns` cover the misses, and the
-consume variants fold only the claimer's miss or in-flight latency. A
-filled hit is found without the set lock (the reference bit is set with a
-compare-and-swap). Misses and in-flight hits take the locked lookup, which
-reads the set's ways in one pass. Each thread counts its filled hits and
+consume variants fold only the claimer's miss or in-flight latency. A launch
+waits for its own misses before it ends, so later launches find those fills
+complete. The settle step reserves the launch's transfers on the pool's queues
+from the launch's start on, behind the prefetches issued before it.
+Each thread counts its filled hits and
 the exit call adds them once per converged group. The settle step adds the
 launch's misses (its pages) to the pool counters once per launch.
 `arch-pool-report.json` gets the
@@ -310,24 +324,23 @@ array replaces the per-launch filter's tag array).
 
 Differences from the per-access path:
 
-- The fill does not reserve the pool's or the link's tail queue. The launch's
-  bandwidth term (`transfer_ns` of the misses: per-stack media transfer, link
-  transfer plus one round trip) charges bandwidth, as for `a2`/`a3`.
-- A fill is ready at claim time plus the miss entry's latency. In a
-  zero-injected or accumulate run nothing waits, so a later launch can find a
-  fill still in flight where the applied run would find it filled
-  (`cache_inflight_hits`). Under eviction pressure, the order of concurrent
-  fills and the set of evictable ways can also change the hit count.
+- A miss does not reserve the pool's or the link's queue by itself. The settle
+  step reserves the launch's misses as one batch.
+- A demand fill counts as complete for every later launch, since its own
+  launch waits for it. Zero-injected and nominal runs therefore see the same
+  hits. Under eviction pressure, the order of concurrent fills can still
+  change the hit count.
 - A cross-warp touch adds the latency of the fill it finds. It does not wait
   at its consume point (the known limit of the consume variants for pages
   shared between warps).
 - A range-table change rebuilds the page states, not the cache: the tag
-  array lives in the pool table for the context, as on the per-access path.
+  array and the page directory live for the context.
 - Claim calls lengthen the instrumented kernel. To avoid giving the transfer
   credit for time spent on instrumentation, the settle step subtracts the
   estimated claim time from the elapsed run, clamped at zero
-  (`fast_settle::elapsed_without_claims`). Each thread sums time in its own
-  claim calls. A single-wave grid uses the largest sum. A multi-wave grid
+  (`fast_settle::elapsed_without_claims`). Each thread sums the time of its
+  claims that called: from the load's issue on in the consume variants, the
+  call alone in settle mode. A single-wave grid uses the largest sum. A multi-wave grid
   sums the maxima of up to 32 wave buckets, with later waves sharing the
   last bucket. Overlapping waves can make this estimate too large and
   leave too little overlap credit.
@@ -336,14 +349,18 @@ A module built without the cache claim traps on an area whose pool is behind
 the cache (it would charge every hit). A module with the cache claim on a pool
 without a cache charges every claim (the plain settle rule).
 
-Tests: `fast_settle_cache` (CPU: miss, filled hit, in-flight hit, eviction,
-reference bit, prefetch key, lookup-only, counters), `ptx_settle_cache_transform`
-(CPU: emitted call, enter flag, page and fold predicates),
+Tests: `fast_settle_cache` (CPU: outcomes and victims equal to the locked CLOCK
+array, eight threads that claim, hit and prefetch at once, a moved directory,
+lookup-only, counters), `ptx_settle_cache_transform` (CPU: order of load, word
+and claim, the test before the call, enter flag),
 `fast_impl_choice`/`fast_impl_plugin` (cached profiles choose settle with the
 cache claim), `settle_cache_live` (GPU: cold launch = no-cache delay within
 2 %, repeat launch = all hits and no delay, 16-page cache thrashes, linked
 pool, daisy-chain shared bytes, zero-injected fills, pre-filled tags hit,
-module without the claim traps; settle and computed-stall modes).
+two streams that race on four sets, equal delays for one stack, eight stacks
+and a cold daisy chain, module without the claim traps; settle and
+computed-stall modes), `prefetch_rows_live` (GPU: rows by indices and by
+scores, one request per missing page, GPU time).
 
 ## What the runtime refuses
 

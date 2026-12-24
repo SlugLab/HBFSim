@@ -22,8 +22,8 @@ HBFSim is a platform for comprehensively evaluating High-Bandwidth Flash (**HBF*
 ## Choose an HBF placement
 
 Choose where HBF sits with `--placement`. Use a full name, a short word, or
-one letter. The default FAST path computes the stall at the first use of
-loaded data and applies the remaining delay on the GPU. Cached configurations
+one letter. By default, FAST makes a kernel wait where it first needs a page
+until the modeled ready time of that page. Cached configurations
 track fills across launches. Two clients can share a link to an HBF pool.
 
 | Placement | Aliases | How the application uses memory |
@@ -39,10 +39,14 @@ The [v1.0 release notes](docs/releases/v1.0.0.md) preserve the earlier measureme
 
 ## Changes since [v1.1](docs/releases/v1.1.0.md)
 
-- [FAST timing](docs/perf/fast-timing-modes.md#serialized-page-reads) automatically recognizes single-warp pointer chains such as C1. Check `serial_launches` to see how often the runtime selected this rule.
+- [FAST timing](docs/perf/fast-timing-modes.md#the-in-kernel-wait-default) now waits inside the kernel by default on all five placements, at the point where the kernel first needs a page. The few kernels that the in-kernel wait does not cover get the older computed stall. Set `HBFSIM_FAST_CONSUME=slack` to use the computed stall everywhere.
+- [Bank queues](docs/reference/flash-geometry.md#bank-queues) let a flash bank read one page at a time on the four in-package placements. They are on by default. Set `HBFSIM_FAST_BANKS=0` before the kernels are rewritten to turn them off.
+- [CUDA graphs](docs/reference/cuda-graphs.md): each kernel of each replay is timed as a launch of its own. Graphs with conditional nodes or file-backed capacity ranges are refused.
 - [Hybrid](docs/reference/hybrid.md) lets you choose the fraction of timing requests sent to MQSim. [FAST Capacity](docs/reference/capacity-fast.md) handles hits on eligible read-only file mappings on the GPU.
 - [TMA](docs/reference/tma.md) can overlap a tiled read with independent work in one CTA. The consumer waits for both the native barrier and modeled service.
-- [HBF Pool](docs/perf/shared-hbf-pool.md) can share one demand queue across GPUs on separate hosts over SSH. Each GPU keeps its own cache.
+- [HBF Pool](docs/perf/shared-hbf-pool.md) can share one demand queue across GPUs on separate hosts over SSH. Each GPU keeps its own cache. Several processes on one host can share the link of a pool through one file (`HBFSIM_SHARED_POOL`).
+- [Models larger than GPU memory](docs/reference/capacity-resident.md): when the caller can name the pages a kernel will read, such as the routed experts, a file of any size is read through a bounded set of GPU frames.
+- [Hybrid and Comprehensive](docs/reference/hybrid.md#merge-repeated-pages-of-a-launch) can merge repeated reads of a page in one launch with `HBFSIM_COMPREHENSIVE_MERGE=launch_page`. A FAST run starts no MQSim engine.
 - The [SASS workflow](scripts/sass_workflow.py) recovers observed entries with their original launch layouts and checks their outputs on the GPU before binding. See the [recovery guide](docs/reference/sass-recovery.md).
 - The standalone [HBF-IR prototype](tools/hbfir/README.md) instruments PTX and AMDGPU LLVM IR. AMD validation covers compilation and disassembly only.
 
@@ -51,7 +55,7 @@ The [v1.0 release notes](docs/releases/v1.0.0.md) preserve the earlier measureme
 
 ## What's new in v1.0
 
-All measurements were taken on an NVIDIA RTX PRO 6000 Blackwell with CUDA 13.0.
+All measurements were taken on an NVIDIA RTX PRO 6000 Blackwell with CUDA 13.0. This list describes v1.0. FAST now waits inside the kernel, and pools behind an HBM cache no longer use the helper path.
 
 - New default fast path for runs that name an a2/a3 architecture profile. Each instrumented load gets an inline check, the first touch of each 4 KiB page in a launch is recorded, and the launch's HBF delay is applied as a GPU-side wait at the end of the kernel. Outputs are bitwise equal to native. The older helper path stays available with `HBFSIM_FAST_IMPL=helper`, and it is still used for profiles the new path does not model: HBM cache, flash/no pool, filter off, and several pools.
 - Qwen3-30B with the expert weights of all 48 layers registered, a3 profile, instrumentation on and no injected wait: generation time is 0.1493 s against 0.0893 s native (2 input + 2 output tokens) and 0.5477 s against 0.3413 s native (32+8). The previous public release took 2.944 s and 10.081 s for the same runs.
@@ -90,7 +94,7 @@ HBFSim has the following five design goals:
 
 **1. Preserve the overlap between memory accesses and computation on the GPU**
 
-A kernel can issue a load and keep computing with data it already has. By default, Fast computes the remaining stall at first use and applies it after the kernel finishes. For [supported placements](docs/reference/placements.md), set `HBFSIM_FAST_CONSUME=wait` to make the warp wait at first use until the page is ready.
+A kernel can issue a load and keep computing with data it already has. HBFSim records when the requested page will be ready. At the first instruction that uses the data, the warp waits only for the remaining delay. The GPU schedules other warps as usual.
 
 HBFSim checks each instrumented address against the registered HBF ranges. For a supported [tiled TMA read](docs/reference/tma.md), the first dependent load from shared memory waits for both the GPU copy and the modeled HBF read.
 
@@ -137,6 +141,7 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 - **Thermal behavior and reliability (optional)**: connects junction temperature, service policy, data retention deadlines, and refresh.
 - **Coverage check before launch**: before every kernel launch, the coverage gate checks whether that execution is within the modelable scope; when a Capacity address may reach code that cannot be proven safe, the coverage gate rejects the kernel launch.
 - **Modeled time and wall-clock time reported separately**: the media benchmark and the CUDA microbenchmarks output modeled device time and wall-clock time separately, and do not count the simulator's own overhead as HBF latency.
+- **CUDA graphs** let vLLM replay a decode step with a single launch. Add [`--cuda-graphs`](adapters/vllm/README.md#decode-with-cuda-graphs) to `adapters/vllm/run_timing.sh` for Fast timing. Prefill stays eager.
 - **Integration with real inference frameworks**: adapters for vLLM and llama.cpp are provided.
 
 <a id="quickstart"></a>
@@ -287,7 +292,7 @@ The supported basic accesses include scalar and vector global loads/stores; unco
 
 After a real GPU issues a load, the GPU can keep executing instructions that do not depend on the load's result, and waits only when a consumer needs the data. If the simulator synchronously waits for the full simulated latency at the issue point of the load, the wait prevents the independent instructions after the load from executing early and changes the original overlap between computation and memory access.
 
-On the five placement profiles, the default FAST path records a modeled ready time and computes the remaining stall at first use. If an HBF read takes 10 µs and independent instructions cover 4 µs, the consumer has 6 µs left to wait. The default path accounts for those 6 µs and settles the delay at kernel exit. With `HBFSIM_FAST_CONSUME=wait`, the warp waits at first use and other warps can run. Use this mode with unlinked profiles (`side-by-side`, `hbf-only` or `interleaved`). The [timing guide](docs/perf/fast-timing-modes.md) also covers `cp.async` groups and the per-access helper.
+On all five placement profiles, the default FAST path records a modeled ready time for each page, and the kernel waits on the GPU at the point where it first needs that page. If an HBF read takes 10 µs and independent instructions cover 4 µs, the consumer has 6 µs left to wait. It waits those 6 µs inside the kernel while other warps keep running. `HBFSIM_FAST_CONSUME=slack` selects the older method, which computes the remaining stall at first use and applies it at kernel exit. The [timing guide](docs/perf/fast-timing-modes.md) also covers `cp.async` groups and the per-access helper.
 
 The separate experimental device-future path requires `HBFSIM_ENABLE_TIMING_FUTURES=ON`, CUDA 13 and `sm_120`. See the [implementation notes](docs/52-main-gpu-thermal-integration/README.md).
 
@@ -350,7 +355,7 @@ The default build provides address registration, supported PTX memory-access rew
 | `HBFSIM_ENABLE_EVAL_TOOLS` | `OFF` | Offline evaluation, prefetch-sensitivity model, and replay tools |
 | `HBFSIM_ENABLE_TIMING_FUTURES` | `OFF` | Experimental dependency-point waiting path; requires CUDA 13 and `sm_120` |
 
-For how the options are passed, how to enable SASS recovery and EQ3, the profiles, the 4 KiB study baseline, and the current implementation scope, see [Configuration details](docs/reference/configuration-details.md).
+For how the options are passed, all [run-time options](docs/reference/configuration-details.md#run-time-options) with their defaults, the profiles, and the current implementation scope, see [Configuration details](docs/reference/configuration-details.md).
 
 <a id="integration"></a>
 ## Integrating an application

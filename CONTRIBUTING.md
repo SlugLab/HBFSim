@@ -36,7 +36,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 With `HBFSIM_ENABLE_CUDA=OFF`, the configure step succeeds, the build completes, and ctest
-registers 90 tests: 89 pass, and `tma_ptxpass` reports Skipped when the `ptxas` that CMake
+registers 114 tests. All pass, except that `tma_ptxpass` reports Skipped when the `ptxas` that CMake
 found is older than CUDA 13.0 (its fixtures declare PTX version 9.0; the test prints the
 reason, and `-DHBFSIM_TMA_PTXAS=<path>` selects another `ptxas`). These counts come from a
 Linux host that has CUDA toolkits installed, configured with CUDA disabled; a host with no
@@ -53,7 +53,8 @@ Three tests depend on the machine, and CI excludes them:
   subtest that needs it.
 - `run_with_bpftime` requires the directory `/usr/local/cuda-12.8` to exist.
 - `context_lifecycle` builds a context from the empirical profile `cd8p-vmem-p50`, whose
-  MQSim engine needs about 15 GB of memory, more than a hosted CI runner has.
+  MQSim engine used to need about 15 GB of memory. MQSim now builds its page tables where
+  requests touch them. CI still excludes the test.
 
 [docs/build/cpu-build-and-tests.md](docs/build/cpu-build-and-tests.md) has the details and
 the two correctness options, `HBFSIM_FIX_MQSIM_GC_PROGRESS` and

@@ -68,10 +68,10 @@ Interleaved settle requires 4 KiB-aligned bases and whole pages. Use
 
 `daisy-chain` and `hbf-pool` keep HBM cache tags across launches.
 A completed fill can serve another access immediately. An access during a
-fill waits for the remaining time. [Computed stall](../perf/fast-timing-modes.md)
-is the default for all five placements. `HBFSIM_FAST_CONSUME=settle` also
-works for all five. Use `HBFSIM_FAST_CONSUME=wait` only with `side-by-side`,
-`hbf-only` or `interleaved`. It cannot reserve a link and a linked launch will trap.
+fill waits for the remaining time. In every placement a kernel waits
+[where it first needs a page](../perf/fast-timing-modes.md#the-in-kernel-wait-default)
+until the page is ready. `HBFSIM_FAST_CONSUME=slack` (computed stall) and
+`settle` apply the delay after the kernel instead.
 
 ## Bandwidth and latency
 

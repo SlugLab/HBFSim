@@ -73,6 +73,33 @@ remain distinct and are bound by `(original CUfunction, PTX SHA256, name)`.
 The timing wrapper uses a dedicated one-program fused-MoE BPF object so the
 late bootstrap sees its complete attach set before traversing PTX variants.
 
+### Decode with CUDA graphs
+
+The launcher defaults to eager execution. Add `--cuda-graphs` to
+`run.py --mode baseline` and to `run_timing.sh --placement hbf-only
+--hbf-timing-model fast` with the same request options. For example, use
+`--num-prompts 1 --input-len 32 --output-len 8` in both runs. vLLM captures
+decode for that concurrency only, with torch compilation disabled. Prefill
+stays eager. Request at least two output tokens and keep the prompt count
+within `--max-num-batched-tokens`. The per-module `--eval-delay-ns` control
+requires eager execution.
+
+`result.json` records the requested mode in `cuda_graphs`. With
+`--warmup-native`, the launcher recaptures decode after binding the rewritten
+kernels and records the count in `recaptured_decode_graphs` (vLLM 0.15.1).
+Check the [coverage file](../../docs/reference/cuda-graphs.md#coverage-records)
+for actual replays with `graph=launch` and positive `graph_modeled`. Compare
+output token IDs and page counts with the same eager run. When comparing
+session totals, use native warmup in both timing runs to exclude profiling
+and warmup reads.
+
+For both eager and graph runs, FAST settle requires a fresh
+`fast-settle-report.json` from the timing session. The launcher moves any
+previous report and `result.json` into a `previous-*` subdirectory. A
+missing or invalid report or a nonzero timeout count sets
+`scientific_status` to `INCOMPLETE` and exits with code 70. The FAST
+per-access helper does not require a settle report.
+
 With `--warmup-native` (partial instrumentation policy only; the default of
 `scripts/eval/arch/run_matrix.py` under `--instrumentation-policy partial`) the
 loader registers the HBF ranges only after the warm-up requests. Until then no
@@ -84,6 +111,18 @@ session exists); a kernel still refused stops the run. The first instrumented
 launches then happen in the measured request, which on Qwen3-30B (2 + 2 tokens,
 all expert layers) made its generation about 50 ms (1.6 %) longer than after an
 instrumented warm-up.
+
+After the last registration the loader fills the free GPU memory between registered
+weights (at most 256 MB, released when the session closes). Tensors of a request that
+PyTorch puts there make the rewritten kernels slower
+([why](../../docs/perf/fast-timing-modes.md)). `HBFSIM_OCCUPY_GAPS=0` leaves the
+gaps free.
+
+With partial instrumentation and HBF only, the launch filter checks pointer
+arguments against the registered ranges. If a kernel receives the start of
+a tensor and indexes into a registered slice, the launch can run natively.
+Pass the slice address directly or use strict instrumentation. Check page
+counts as well as outputs when registering part of a tensor.
 
 The wrapper exits `70` if the workload completes but produces no modeled
 instrumented access. This is an evidence gate, not a workload failure. The
@@ -153,3 +192,18 @@ With eight IDs per token, 32 skips single-token decoding. Use 1 to prefetch
 at every step, or set the policy to `none` for demand reads. Check
 `prefetch_calls` in `arch-runtime.json` and page counts in
 `arch-pool-report.json`.
+
+## Prefetch both matrices before routing
+
+`"prefetch": {"policy": "early"}` starts one attention earlier. The hidden
+state that enters a layer is multiplied by the layer's router weight, the
+experts with the best scores are prefetched (W13 and W2 in one kernel), and the
+real router then fetches the W2 rows that were missed; W13 rows that were
+missed are demand reads. The model computes with the real router's experts, so
+its output does not change.
+
+| option | default | meaning |
+|---|---|---|
+| `lookahead` | 0 | 0 predicts a layer from its own input, 1 from the input of the layer before |
+| `routed_w2` | true | fetch the missed W2 rows after routing |
+| `measure_recall` | false | count predicted routes per layer, for prefill and decode, under `prefetch.recall` in `arch-runtime.json`; adds GPU work, so leave it off for timing |

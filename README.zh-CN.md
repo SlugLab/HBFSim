@@ -21,7 +21,7 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 
 ## 选择 HBF 放置方式
 
-用 `--placement` 选择 HBF 的放置方式，可以输入全名、短名或单个字母。默认快速路径在首次使用数据时计算还需等待多久，在 GPU 上补足延迟。启用缓存时，缓存状态跨内核保留。两个进程还可以共享通往 HBF 池的链路。
+用 `--placement` 选择 HBF 的放置方式，可以输入全名、短名或单个字母。快速路径默认让内核在首次需要某一页时等待，直到该页的模拟就绪时间。启用缓存时，缓存状态跨内核保留。两个进程还可以共享通往 HBF 池的链路。
 
 | 放置方式 | 短名 | 数据如何存放 |
 |---|---|---|
@@ -35,10 +35,14 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 
 ## [v1.1](docs/releases/v1.1.0.md) 之后的更新
 
-- [FAST 计时](docs/perf/fast-timing-modes.md#serialized-page-reads)自动识别 C1 这类单 warp 指针追逐循环。`serial_launches` 记录实际采用串行计时的启动次数。
+- [FAST 计时](docs/perf/fast-timing-modes.md#the-in-kernel-wait-default)现在在全部五种放置方式上默认在内核里等待，等待发生在内核首次需要某一页的位置。少数内核内等待覆盖不到的内核使用旧的计算停顿方法。设置 `HBFSIM_FAST_CONSUME=slack` 可全部改用计算停顿。
+- [Bank 队列](docs/reference/flash-geometry.md#bank-queues)：在四种封装内放置方式中，一个闪存 bank 一次只读一页。这一项默认开启，在改写内核之前设置 `HBFSIM_FAST_BANKS=0` 可以关掉。
+- [CUDA graph](docs/reference/cuda-graphs.md)：每次重放中的每个内核都按一次单独的启动计时。含条件节点或文件承载容量区间的 graph 会被拒绝。
 - [Hybrid](docs/reference/hybrid.md) 可指定交给 MQSim 的计时请求比例。[FAST Capacity](docs/reference/capacity-fast.md) 在 GPU 上处理满足条件的只读文件映射命中。
 - [TMA](docs/reference/tma.md) 支持在一个 CTA 内让分块读取与独立计算重叠。原生屏障和模拟服务都完成后，使用数据的线程才能继续。
-- [HBF Pool](docs/perf/shared-hbf-pool.md) 支持不同主机上的 GPU 通过 SSH 共用一条按需读取队列。每块 GPU 保留独立缓存。
+- [HBF Pool](docs/perf/shared-hbf-pool.md) 支持不同主机上的 GPU 通过 SSH 共用一条按需读取队列。每块 GPU 保留独立缓存。同一台主机上的多个进程可以通过一个文件（`HBFSIM_SHARED_POOL`）共享池的链路。
+- [超出显存的模型](docs/reference/capacity-resident.md)：调用方能指出内核将读取哪些页时（例如被路由到的专家），任意大小的文件都可以通过一组数量有限的 GPU 页框读取。
+- [Hybrid 与 Comprehensive](docs/reference/hybrid.md#merge-repeated-pages-of-a-launch) 可以用 `HBFSIM_COMPREHENSIVE_MERGE=launch_page` 合并一次启动内对同一页的重复读取。FAST 运行不启动 MQSim 引擎。
 - [SASS 工具](scripts/sass_workflow.py) 按原始启动参数布局恢复实际调用的内核，在 GPU 上核对输出后再绑定。详见[恢复指南](docs/reference/sass-recovery.md)。
 - 独立的 [HBF-IR 原型](tools/hbfir/README.md) 可为 PTX 和 AMDGPU LLVM IR 插桩。AMD 端只验证了编译和反汇编。
 
@@ -47,7 +51,7 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 
 ## v1.0 新增内容
 
-以下数字都是在 NVIDIA RTX PRO 6000 Blackwell、CUDA 13.0 上测得。
+以下数字都是在 NVIDIA RTX PRO 6000 Blackwell、CUDA 13.0 上测得。这份列表描述的是 v1.0。现在 FAST 默认在内核里等待，HBM 缓存后面的池也不再使用 helper 路径。
 
 - 新的默认快速路径:运行指定 a2/a3 架构配置时默认启用。每条被插桩的读取都做一次内联检查,记录一次启动中每个 4 KiB 页的首次访问,并在 kernel 末尾以 GPU 端等待的形式施加这次启动的 HBF 延迟。输出与原生运行逐位相同。旧的 helper 路径仍可用 `HBFSIM_FAST_IMPL=helper` 选择,新路径不建模的配置(HBM 缓存、flash/无池、关闭过滤、多个池)仍走 helper 路径。
 - Qwen3-30B,注册全部 48 层的专家权重,a3 配置,开插桩、不注入等待:生成时间 0.1493 s,原生 0.0893 s(2 个输入 + 2 个输出 token);0.5477 s,原生 0.3413 s(32+8)。上一个公开版本同样两次运行耗时 2.944 s 与 10.081 s。
@@ -86,7 +90,7 @@ HBFSim 的设计目标有下面五条：
 
 **1. 保留 GPU 上访存与计算的重叠**
 
-内核发出读请求后，还能用已有的数据继续计算。Fast 默认在首次使用数据时算出还需等待多久，等内核执行完再补上这段延迟。对[支持的放置方式](docs/reference/placements.md)，设置 `HBFSIM_FAST_CONSUME=wait` 可让 warp 在首次使用数据时等到页面就绪。
+内核发出读请求后，还能用已有的数据继续计算。HBFSim 记录所请求页面的就绪时间。执行到第一条使用这份数据的指令时，warp 只需等待剩余的时间。GPU 仍按原来的方式调度其他 warp。
 
 HBFSim 检查插桩处的访问地址是否落在已注册的 HBF 区间内。对于支持的 [TMA 分块读取](docs/reference/tma.md)，首次从共享内存读取这批数据的指令要等 GPU 复制和模拟的 HBF 读取都完成。
 
@@ -133,6 +137,7 @@ HBFSim 用来在真实 LLM 负载上评估各种问题，例如：
 - **热学与可靠性（可选）**：把结温、服务策略、数据保持期限与刷新连接起来。
 - **启动前的覆盖检查**：coverage gate 在每次 kernel 启动前检查该次执行是否处于可建模范围；Capacity 地址可能进入无法证明安全的代码时，拒绝 kernel 启动。
 - **建模时间与墙上时间分开报告**：介质基准与 CUDA 微基准分别输出建模的器件时间和墙上时间，不把模拟器自身的开销算成 HBF 延迟。
+- **CUDA graph** 让 vLLM 一次启动就能重放一个解码步。使用 Fast 计时时，给 `adapters/vllm/run_timing.sh` 加上 [`--cuda-graphs`](adapters/vllm/README.md#decode-with-cuda-graphs)。预填充仍按 eager 模式运行。
 - **接入真实推理框架**：提供 vLLM 与 llama.cpp 适配器。
 
 <a id="quickstart"></a>
@@ -270,7 +275,7 @@ HBFSim 使用派生自 **bpftime / eGPU** 的拦截路径，自动改写受支�
 
 真实 GPU 发出 load 后，可以继续执行不依赖该结果的指令，直到消费者需要数据时才等待。若在 load 发射点同步等完整段模拟延迟，就会阻止这些独立指令提前执行，改变原本的计算与访存重叠。
 
-在五种放置中，默认快速路径记录数据的预计就绪时间，在首次使用时计算剩余停顿。假设一次 HBF 读取需要 10 µs，独立计算已用掉 4 µs，首次使用时还差 6 µs。默认路径记下这 6 µs，在内核退出时结算。对不经过外部或串接链路的 `side-by-side`、`hbf-only` 和 `interleaved`，还可以设置 `HBFSIM_FAST_CONSUME=wait`，让当前 warp 在首次使用时等待，其他 warp 继续执行。`cp.async` 分组和逐次访存路径见[计时指南](docs/perf/fast-timing-modes.md)。
+在全部五种放置中，默认快速路径记录每个页的预计就绪时间，内核在首次需要该页数据的位置于 GPU 上等待。假设一次 HBF 读取需要 10 µs，独立计算已用掉 4 µs，首次使用时还差 6 µs。当前 warp 在内核里等满这 6 µs，其他 warp 继续执行。设置 `HBFSIM_FAST_CONSUME=slack` 可改用旧方法：在首次使用时计算剩余停顿，在内核退出时结算。`cp.async` 分组和逐次访存路径见[计时指南](docs/perf/fast-timing-modes.md)。
 
 另有一条使用 device future 的实验路径，需要 `HBFSIM_ENABLE_TIMING_FUTURES=ON`、CUDA 13 和 `sm_120`。详见[实现说明](docs/52-main-gpu-thermal-integration/README.md)。
 
@@ -331,7 +336,7 @@ EQ3 记录服务与维护相关统计，并在成功擦除时累加磨损计数�
 | `HBFSIM_ENABLE_EVAL_TOOLS` | `OFF` | 离线评估、预取敏感性模型与回放工具 |
 | `HBFSIM_ENABLE_TIMING_FUTURES` | `OFF` | 依赖点等待实验路径，要求 CUDA 13 与 `sm_120` |
 
-选项的传递方式、SASS 恢复与 EQ3 的启用、profile、4 KiB 研究基准与当前实现范围，见[配置细节](docs/reference/configuration-details.md)。
+选项的传递方式、全部[运行时选项](docs/reference/configuration-details.md#run-time-options)及其默认值、profile 与当前实现范围，见[配置细节](docs/reference/configuration-details.md)。
 
 <a id="integration"></a>
 ## 接入应用

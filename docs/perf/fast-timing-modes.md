@@ -117,6 +117,12 @@ How it is built (`src/ptxpass_hbf/wait_emit.cpp`, `wait_pages_emit.cpp`):
   blocked where it natively would go on, in a run with waits as in one
   without, so its deadlines move by that time. Otherwise the bookkeeping would
   hide part of the wait.
+- Behind the copies of a pool with one queue nothing moves: the native latency of the
+  copies is taken to hide the claims. Where the claims take longer, `native + (nominal -
+  zero-injected)` comes out too short by up to that time in a step that waits.
+  `HBFSIM_FAST_COPY_CLAIMS=exposed` moves the group's deadline by all of it, which
+  gives too long a time by up to the native latency of the copies. The two bracket the
+  modeled time.
 - The host writes what the kernel has to know about the run into constant
   memory (`__hbfsim_wait_view`, `fast_settle::WaitView`) when it publishes the
   run's control block. The rewritten kernel calls no function and loads
@@ -158,6 +164,36 @@ largest sum of waits of any warp slot of the GPU. Counting the accesses costs an
 instruction or two per load, so the pass leaves it out unless
 `HBFSIM_FAST_ACCESS_COUNT=1`; `adapters/vllm/run_timing.sh` sets it for
 `--request-accounting`.
+
+#### Ordinary loads: together or each on its own
+
+A basic block can have several ordinary loads on their way. Each is waited for at
+the first use of its own value. The first use of one claims the pages of all pending
+loads with one turn in the queue, because other warps may be waiting for the ready
+times. It then sleeps for its own load only. The deadlines of the others stay in the
+registers that held their page numbers. Before a forward branch or its label the open
+loads are claimed, and their latest deadline goes on in one register to the first use
+on either path. A loop, call, barrier, fence, wait for copies or return waits for
+everything. Copies are not affected: every commit group has a deadline of its own.
+
+`HBFSIM_FAST_LOAD_WAIT=together` gives the pending loads one deadline, the latest of
+their pages'. The first instruction that names any of their registers waits for it, and
+so does a label, branch, call, barrier, fence, `cp.async.wait_group` or return. If load
+A is ready early and used first while load B is still being read, the use of A waits
+for B. A load behind a branch starts only after the loads before the branch have
+arrived. The rule costs one wait per block, and it never lets a value through early,
+but it hides overlap that hardware has: cuVS CAGRA reads up to eight vector rows
+between branches.
+
+The two rules differ in a kernel only if a use has a pending load that it does not
+name, or a forward branch finds one. The pass writes every other kernel exactly as
+under `together`.
+
+The manifest names the rule in `fast_load_wait` (`each` or `together`). Compared with
+`together`, a changed kernel with forward branches has one 32-bit register more in the
+PTX. ptxas can allocate more registers for it. The GPU tests `wait_live` and
+`wait_live_together` read two pages with different latencies and check when each value
+reaches its user under either rule.
 
 ### The computed stall and the settle rule
 

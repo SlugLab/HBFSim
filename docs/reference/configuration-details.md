@@ -48,6 +48,8 @@ Triton PTX, a module cache) keeps the settings of that time.
 |---|---|---|---|
 | `HBFSIM_FAST_IMPL` | unset (`auto`) | `auto`: settle modules if the profile allows them, else the helper. `settle` forces them. `helper` or `per-access` selects the older call per access | [settle](../perf/fast-settle.md) |
 | `HBFSIM_FAST_CONSUME` | unset | Unset: wait in the kernel at the first use of a page; what this does not cover gets the computed stall. `wait` or `1`: the same, with the consume-point wait as fallback. `slack`: computed stall after the kernel. `settle` or `0`: settle rule after the kernel | [timing modes](../perf/fast-timing-modes.md) |
+| `HBFSIM_FAST_LOAD_WAIT` | `each` | `each`: the first use of an ordinary load waits for that load, and a forward branch waits for none. `together`: the first use of any pending load, or a branch, waits for all of them | [timing modes](../perf/fast-timing-modes.md#ordinary-loads-together-or-each-on-its-own) |
+| `HBFSIM_FAST_COPY_CLAIMS` | unset | `exposed`: on a pool with one queue, the deadline of a `cp.async` group moves by the time its page claims hold the warp back, as on other pools | [timing modes](../perf/fast-timing-modes.md#the-in-kernel-wait-default) |
 | `HBFSIM_FAST_BANKS` | on | `0`: no bank queues. They exist for a single pool of kind `hbf` that the L2 caches | [flash](flash-geometry.md) |
 | `HBFSIM_FAST_FLASH` | off | `1`: build kernels for the flash effects set with `hbfsim_flash_configure`; replaces the bank queues | [flash](flash-geometry.md) |
 | `HBFSIM_FAST_LATENCY_PROVIDER` | from the configuration, else `fixed` | `fixed` or `model`: one read latency, or one per page class | [settle](../perf/fast-settle.md) |
@@ -106,6 +108,7 @@ Triton PTX, a module cache) keeps the settings of that time.
 | `HBFSIM_ENABLE_SASS_LIFTER` | 0; `run_with_sass_research.sh`: 1 | `1`: bind the recovered kernels of the manifest | [SASS](sass-recovery.md) |
 | `HBFSIM_SASS_RECOVERED_MANIFEST` | unset; required with the switch above | Absolute path of `recovered-variants.json` | [SASS](sass-recovery.md) |
 | `HBFSIM_SASS_DISCOVERY_DIR` | unset | Absolute directory in which the agent saves modules without PTX | [SASS](sass-recovery.md) |
+| `HBFSIM_SASS_RECORD_LAUNCHES` | off | `1`: also write `launches.jsonl` there, one line per launch of a kernel from such a module | [SASS](sass-recovery.md) |
 | `HBFSIM_SASS_LIFTER` | lifter in the build directory | Lifter program for the recovery tools | [lifter](../../sass/lifter/README.md) |
 | `HBFSIM_SASS_LIFTER_STRICT` | off | `1`: accept exact recoveries only | [lifter](../../sass/lifter/README.md) |
 

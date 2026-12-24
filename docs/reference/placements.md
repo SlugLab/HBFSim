@@ -63,6 +63,11 @@ The model reserves half for HBM traffic (`pools[0].native_tsv_utilization`),
 leaving 96 GB/s per stack for HBF. This reservation is independent of the
 fraction of weights kept in HBM. The busiest stack determines transfer time.
 The default media read latency is 20 µs.
+By default HBM reads run at the GPU's own speed and only HBF is held to its
+share. With `pools[0].native_traffic` and the resident weights registered as
+native storage, HBM pages also take turns on their stack: in a queue of their
+own (`reserve`) or in one queue with HBF (`borrow`). They have no flash
+latency. These modes need the in-kernel wait. See [pool fields](arch-pools.md).
 Interleaved settle requires 4 KiB-aligned bases and whole pages. Use
 `HBFSIM_FAST_IMPL=helper` for partial registrations.
 

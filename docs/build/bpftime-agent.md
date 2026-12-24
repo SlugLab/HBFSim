@@ -47,6 +47,7 @@ order; a patch that does not apply stops the build. Current series:
 | `0008-retry-short-pass-output.patch` | retries a PTX transform when its serialized response needs a larger buffer |
 | `0009-cuda-library-kernel-binding.patch` | binds recovered kernels launched through CUDA Library handles, and drops the binding when the library is unloaded |
 | `0010-launch-route-cache.patch` | remembers per thread which kernels run unchanged and which are redirected, enters the launch hooks by a plain jump, and waits on one event per context at detach; see [host cost per launch](../perf/launch-overhead.md) |
+| `0011-sass-launch-records-and-domains.patch` | records launches of kernels without PTX (`HBFSIM_SASS_RECORD_LAUNCHES`), lets a launch differ from the admitted one in parameter bytes nobody reads, runs the original outside the domain under the partial policy, and leaves launches of recovered kernels to the agent; see [SASS recovery](../reference/sass-recovery.md) |
 
 When the serialized result exceeds the initial 1 MiB, the pass returns
 `-ENOSPC`. The agent doubles the response buffer up to 64 MiB. A failed

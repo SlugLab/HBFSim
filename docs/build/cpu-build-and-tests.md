@@ -5,8 +5,8 @@ out of the README so that the README keeps only the commands a new user runs.
 
 ## Test results with CUDA disabled
 
-With `HBFSIM_ENABLE_CUDA=OFF`, configure succeeds, the build completes, and ctest registers 114
-tests. With a `ptxas` from CUDA 13.1 all 114 passed. `tma_ptxpass` is skipped when CMake finds a
+With `HBFSIM_ENABLE_CUDA=OFF`, configure succeeds, the build completes, and ctest registers 115
+tests. With a `ptxas` from CUDA 13.1 all 115 passed. `tma_ptxpass` is skipped when CMake finds a
 `ptxas` older than CUDA 13.0. [CONTRIBUTING.md](../../CONTRIBUTING.md) gives the
 reason for the skip and what the CUDA-dependent tests check in this configuration.
 

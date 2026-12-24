@@ -151,9 +151,12 @@ def annotate_variant(runtime, variant, cases):
         bases = {b['name']: (index + 1) << 40 for index, b in enumerate(case['buffers'])}
         _, moved = admission.relocate(bytes.fromhex(case['parameters_hex']), case['buffers'], bases)
         offsets |= {m['offset'] for m in moved}
+    source = runtime / variant['recovered_ptx']
+    if offsets:  # an unused struct field can hold a stale pointer
+        loaded = param_map.loaded_bytes(source.read_text(), variant['kernel'])
+        offsets = {o for o in offsets if loaded.intersection(range(o, o + 8))}
     if not offsets:
         return variant
-    source = runtime / variant['recovered_ptx']
     text = param_map.annotate_pointers(source.read_text(), variant['kernel'], offsets)
     if text == source.read_text():
         return variant

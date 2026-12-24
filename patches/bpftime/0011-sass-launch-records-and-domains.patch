@@ -1,0 +1,739 @@
+Bind recovered kernels inside a running framework, and record launches
+
+Four things kept the recovered kernels of cuBLAS, PyTorch and vLLM out of a
+vLLM process that also uses prepatched Triton PTX:
+
+- An admitted domain compared every parameter byte except the pointers.  A
+  kernel that takes a struct by value also receives its padding and unused
+  fields, which hold whatever was on the caller's stack, so the domain never
+  matched in another process.  A domain can now list the bytes that the
+  admission test proved unread (ignored_ranges).
+- BPFTIME_CUDA_LATE_PTX_PREPATCHED=1 was applied to recovered PTX, which then
+  loaded without going through the pass.
+- The trampoline's header replaced the .version of the rewritten module, and
+  every attached kernel ran one more pass over a module that defines another
+  kernel.
+- Kernels are looked up while weights load, before a timing session exists.
+  The launch gate refuses such bindings, and only library kernels were tried
+  again.  Loaded kernels now wait and are offered at each launch.
+
+The agent tells the gate which originals have a recovered kernel
+(hbfsim_defer_recovered_cuda_function_v1), because only the agent can repack
+their arguments.
+
+HBFSIM_SASS_RECORD_LAUNCHES=1 with a discovery directory writes launches.jsonl:
+one line per launch with its shape, its parameter block and the kernel that
+ran.  Admission cases are built from these lines.
+
+With HBFSIM_INSTRUMENTATION_POLICY=partial and no Capacity ranges, a launch of
+a bound kernel outside the admitted domains runs the original kernel and is
+recorded.  Every other policy still refuses it.
+
+diff --git a/attach/nv_attach_impl/nv_attach_fatbin_record.cpp b/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
+index 1327f12..cc848b2 100644
+--- a/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
++++ b/attach/nv_attach_impl/nv_attach_fatbin_record.cpp
+@@ -375,10 +375,9 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
+ 	}
+ 	SPDLOG_INFO("Loading & patching current fatbin..");
+ 
+-	const char *prepatched_env =
+-		getenv("BPFTIME_CUDA_LATE_PTX_PREPATCHED");
+-	const bool prepatched = prepatched_env != nullptr &&
+-		prepatched_env[0] == '1' && prepatched_env[1] == '\0';
++	const bool prepatched = hbfsim_sass::ptx_is_prepatched(
++		getenv("BPFTIME_CUDA_LATE_PTX_PREPATCHED"),
++		hbfsim_sass::internal_load_depth());
+ 	std::map<std::string, std::tuple<std::string, bool>> patched_ptx;
+ 	if (prepatched) {
+ 		SPDLOG_INFO("Using prepatched external PTX ({} file(s))",
+diff --git a/attach/nv_attach_impl/nv_attach_impl.cpp b/attach/nv_attach_impl/nv_attach_impl.cpp
+index 18752ed..07bd096 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl.cpp
+@@ -1614,6 +1614,11 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
+ 			for (const auto &[_, hook_entry] : hook_entries_snapshot) {
+ 				const auto &kernels = hook_entry.kernels;
+ 				for (const auto &kernel : kernels) {
++					// A recovered module is not the place of the
++					// other attached kernels: one pass for its own.
++					if (hbfsim_sass::internal_load_depth() > 0 &&
++					    !hbfsim_sass::defines_entry(original_ptx, kernel))
++						continue;
+ 					std::vector<uint64_t> ebpf_inst_words;
+ 					ebpf_inst_words.assign(
+ 						(uint64_t *)(uintptr_t)hook_entry
+@@ -1755,10 +1760,11 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
+ 				}
+ 			}
+ 			if (should_add_trampoline) {
+-				current_ptx =
++				current_ptx = hbfsim_sass::with_ptx_version_of(
++					current_ptx,
+ 					ptxpass::filter_out_version_headers_ptx(
+ 						wrap_ptx_with_trampoline(
+-							current_ptx));
++							current_ptx)));
+ 			}
+ 			std::lock_guard<std::mutex> _guard(map_mutex);
+ 			ptx_out["patched." + file_name] = std::make_tuple(
+@@ -2982,6 +2988,8 @@ void nv_attach_impl::sass_forget_function_locked(CUfunction f)
+ 	std::lock_guard<std::mutex> symbols(cuda_symbol_map_mutex);
+ 	sass_function_identity.erase(f);
+ 	sass_unbindable.erase(f);
++	if (sass_pending.erase(f) && unbind)
++		unbind(f, nullptr);
+ 	if (sass_bindings.erase(f)) {
+ 		auto alias = patched_kernel_by_original_function.find(f);
+ 		if (alias != patched_kernel_by_original_function.end()) {
+@@ -3043,10 +3051,11 @@ void nv_attach_impl::sass_note_function(const void *module, const char *name,
+ 		if (known) {
+ 			// A launch through a library kernel handle comes here
+ 			// every time. Bound, or known to have no admitted
+-			// variant: nothing to do. A binding the launch gate
+-			// refused is tried again.
++			// variant, or refused by the launch gate and offered
++			// again by sass_prepare_launch: nothing to do.
+ 			if (sass_bindings.count(function) != 0 ||
+-			    sass_unbindable.count(function) != 0)
++			    sass_unbindable.count(function) != 0 ||
++			    sass_pending.count(function) != 0)
+ 				return;
+ 		} else {
+ 			if (old != sass_function_identity.end())
+@@ -3098,6 +3107,44 @@ void nv_attach_impl::sass_note_function(const void *module, const char *name,
+ 		"\",\"source\":\"sass_recovered\",\"result\":" + std::to_string(result) + "}");
+ }
+ 
++// The packed parameter block of a launch; nullopt when the call has none.
++static std::optional<std::vector<unsigned char>>
++sass_packed_arguments(void **kernel_params, void **extra,
++		      const std::vector<std::pair<std::size_t, std::size_t>> &layout)
++{
++	if (kernel_params != nullptr)
++		return hbfsim_sass::pack_parameters(kernel_params, layout);
++	if (extra == nullptr)
++		return std::nullopt;
++	const void *buffer = nullptr;
++	std::size_t size = 0;
++	for (void **cursor = extra; *cursor != CU_LAUNCH_PARAM_END; cursor += 2) {
++		if (*cursor == CU_LAUNCH_PARAM_BUFFER_POINTER)
++			buffer = cursor[1];
++		else if (*cursor == CU_LAUNCH_PARAM_BUFFER_SIZE)
++			size = *static_cast<std::size_t *>(cursor[1]);
++	}
++	if (buffer == nullptr)
++		return std::nullopt;
++	return std::vector<unsigned char>(static_cast<const unsigned char *>(buffer),
++					  static_cast<const unsigned char *>(buffer) + size);
++}
++
++static std::optional<std::vector<std::pair<std::size_t, std::size_t>>>
++sass_parameter_layout(CUfunction function)
++{
++	std::vector<std::pair<std::size_t, std::size_t>> layout;
++	for (std::size_t index = 0;; ++index) {
++		std::size_t offset = 0, size = 0;
++		const auto rc = cuFuncGetParamInfo(function, index, &offset, &size);
++		if (rc == CUDA_ERROR_INVALID_VALUE)
++			return layout;
++		if (rc != CUDA_SUCCESS || index > 4096)
++			return std::nullopt;
++		layout.emplace_back(offset, size);
++	}
++}
++
+ // Loads the recovered PTX through the same path as native PTX (HBF pass,
+ // compile, provenance-scoped load), then publishes the exact original ->
+ // recovered alias through bind_ptx_variant and the launch gate.
+@@ -3109,16 +3156,9 @@ int nv_attach_impl::sass_bind(CUfunction original, const hbfsim_sass::variant &v
+ 	std::string text((std::istreambuf_iterator<char>(in)), {});
+ 	if (sha256(text.data(), text.size()) != v.recovered_ptx_sha256)
+ 		return -11;
+-	std::vector<std::pair<std::size_t, std::size_t>> layout;
+-	for (size_t index = 0;; ++index) {
+-		size_t offset = 0, size = 0;
+-		const auto rc = cuFuncGetParamInfo(original, index, &offset, &size);
+-		if (rc == CUDA_ERROR_INVALID_VALUE)
+-			break;
+-		if (rc != CUDA_SUCCESS || index > 4096)
+-			return -12;
+-		layout.emplace_back(offset, size);
+-	}
++	auto layout = sass_parameter_layout(original);
++	if (!layout)
++		return -12;
+ 	{
+ 		hbfsim_sass::internal_load_scope internal_load;
+ 		try {
+@@ -3152,12 +3192,48 @@ int nv_attach_impl::sass_bind(CUfunction original, const hbfsim_sass::variant &v
+ 	}
+ 	const int result =
+ 		bind_ptx_variant(original, text.data(), text.size(), v.kernel.c_str());
+-	if (result != 0)
+-		return result;
++	auto binding = std::make_shared<const sass_binding>(sass_binding{ v, std::move(*layout) });
++	// The gate's runtime entries see only the original's arguments.
++	if (result == 0 || result == 4)
++		if (auto defer = reinterpret_cast<int (*)(CUfunction)>(
++			    dlsym(RTLD_DEFAULT, "hbfsim_defer_recovered_cuda_function_v1")))
++			defer(original);
+ 	std::lock_guard<std::mutex> guard(sass_mutex);
+-	sass_bindings[original] = std::make_shared<sass_binding>(v, std::move(layout));
+-	launch_routes::start_new_epoch();
+-	return 0;
++	if (result == 0) {
++		sass_bindings[original] = std::move(binding);
++		launch_routes::start_new_epoch();
++	} else if (result == 4) {
++		sass_pending[original] = { std::move(binding), std::move(text) };
++	}
++	return result;
++}
++
++// A kernel is usually looked up while the weights load, before the timing
++// session that lets the launch gate accept its recovered kernel.
++void nv_attach_impl::sass_retry_binding(CUfunction original)
++{
++	std::lock_guard<std::mutex> transaction(sass_bind_mutex);
++	sass_pending_binding pending;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		auto found = sass_pending.find(original);
++		if (found == sass_pending.end())
++			return;
++		pending = found->second;
++	}
++	const auto &v = pending.binding->v;
++	if (bind_ptx_variant(original, pending.ptx.data(), pending.ptx.size(), v.kernel.c_str()) != 0)
++		return;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		sass_bindings[original] = pending.binding;
++		sass_pending.erase(original);
++		launch_routes::start_new_epoch();
++	}
++	sass_log_binding("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"bound\",\"kernel\":\"" +
++			 hbfsim_sass::json_escape(v.kernel) + "\",\"image_sha256\":\"" + v.image_sha256 +
++			 "\",\"recovered_ptx_sha256\":\"" + v.recovered_ptx_sha256 +
++			 "\",\"source\":\"sass_recovered\",\"result\":0}");
+ }
+ 
+ bool nv_attach_impl::sass_bound(CUfunction original)
+@@ -3184,57 +3260,87 @@ void nv_attach_impl::sass_note_unmodeled_launch(CUfunction function)
+ 	sass_discovery->record_unmodeled_launch(identity.first, identity.second);
+ }
+ 
+-bool nv_attach_impl::sass_prepare_launch(CUfunction original,
+-					 const unsigned grid[3],
+-					 const unsigned block[3],
+-					 unsigned shared_bytes,
+-					 void **&kernel_params, void **&extra,
+-					 std::vector<unsigned char> &packed,
+-					 std::vector<void *> &params,
+-					 bool &replaced)
++// HBFSIM_SASS_RECORD_LAUNCHES=1 with a discovery directory: one line per
++// launch of a kernel from an image with binary code. The global interposer and the
++// driver hook can both see one launch; only the outer one records it.
++void nv_attach_impl::sass_record_launch(CUfunction function, const unsigned grid[3],
++					const unsigned block[3], unsigned shared_bytes,
++					const std::vector<unsigned char> *packed,
++					void **kernel_params, void **extra,
++					const char *path)
++{
++	static const bool wanted = [] {
++		const char *value = std::getenv("HBFSIM_SASS_RECORD_LAUNCHES");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	if (!wanted || !sass_discovery || sass_launch_scope::depth() > 1)
++		return;
++	std::pair<std::string, std::string> identity;
++	{
++		std::lock_guard<std::mutex> guard(sass_mutex);
++		auto found = sass_function_identity.find(function);
++		if (found == sass_function_identity.end())
++			return;
++		identity = found->second;
++	}
++	std::vector<unsigned char> own;
++	if (packed == nullptr) {
++		if (auto layout = sass_parameter_layout(function))
++			if (auto bytes = sass_packed_arguments(kernel_params, extra, *layout))
++				own = std::move(*bytes);
++		packed = &own;
++	}
++	if (!sass_discovery->record_launch(identity.first, identity.second, grid, block,
++					   shared_bytes, *packed, path))
++		SPDLOG_ERROR("cannot record a launch of {}", identity.first);
++}
++
++nv_attach_impl::sass_launch
++nv_attach_impl::sass_prepare_launch(CUfunction original, const unsigned grid[3],
++				    const unsigned block[3], unsigned shared_bytes,
++				    void **&kernel_params, void **&extra,
++				    std::vector<unsigned char> &packed,
++				    std::vector<void *> &params)
+ {
+-	replaced = false;
+ 	if (!sass_active.load(std::memory_order_acquire))
+-		return true;
+-	std::shared_ptr<const sass_binding> binding;
+-	{
++		return sass_launch::unbound;
++	auto find = [&](bool &pending) -> std::shared_ptr<const sass_binding> {
+ 		std::lock_guard<std::mutex> guard(sass_mutex);
++		pending = sass_pending.count(original) != 0;
+ 		auto found = sass_bindings.find(original);
+-		if (found == sass_bindings.end())
+-			return true;
+-		binding = found->second;
+-	}
+-	if (kernel_params != nullptr) {
+-		packed = hbfsim_sass::pack_parameters(kernel_params, binding->layout);
+-	} else if (extra != nullptr) {
+-		const void *buffer = nullptr;
+-		std::size_t size = 0;
+-		for (void **cursor = extra; *cursor != CU_LAUNCH_PARAM_END; cursor += 2) {
+-			if (*cursor == CU_LAUNCH_PARAM_BUFFER_POINTER)
+-				buffer = cursor[1];
+-			else if (*cursor == CU_LAUNCH_PARAM_BUFFER_SIZE)
+-				size = *static_cast<std::size_t *>(cursor[1]);
+-		}
+-		if (buffer == nullptr)
+-			return false;
+-		packed.assign(static_cast<const unsigned char *>(buffer),
+-			      static_cast<const unsigned char *>(buffer) + size);
+-	} else {
+-		return false;
+-	}
++		return found == sass_bindings.end() ? nullptr : found->second;
++	};
++	bool pending = false;
++	auto binding = find(pending);
++	if (!binding && pending) {
++		sass_retry_binding(original);
++		binding = find(pending);
++	}
++	if (!binding)
++		return sass_launch::unbound;
++	auto bytes = sass_packed_arguments(kernel_params, extra, binding->layout);
++	if (!bytes)
++		return sass_launch::refused;
++	packed = std::move(*bytes);
+ 	if (!hbfsim_sass::in_domain(binding->v, grid, block, shared_bytes, packed)) {
+-		sass_log_binding(
+-			std::string("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"refused_outside_domain\",\"kernel\":\"") +
+-			hbfsim_sass::json_escape(binding->v.kernel) + "\",\"image_sha256\":\"" +
+-			binding->v.image_sha256 + "\"}");
+-		return false;
++		const bool native = hbfsim_sass::native_outside_domain(
++			std::getenv("HBFSIM_INSTRUMENTATION_POLICY"),
++			std::getenv("HBFSIM_CAPACITY"));
++		sass_record_launch(original, grid, block, shared_bytes, &packed,
++				   nullptr, nullptr, native ? "outside_domain" : "refused");
++		if (sass_launch_scope::depth() <= 1)
++			sass_log_binding(
++				std::string("{\"schema\":\"hbfsim.sass_binding.v1\",\"event\":\"") +
++				(native ? "native_outside_domain" : "refused_outside_domain") +
++				"\",\"kernel\":\"" + hbfsim_sass::json_escape(binding->v.kernel) +
++				"\",\"image_sha256\":\"" + binding->v.image_sha256 + "\"}");
++		return native ? sass_launch::native : sass_launch::refused;
+ 	}
+ 	if (!hbfsim_sass::recovered_parameters(packed, binding->v, params))
+-		return false;
++		return sass_launch::refused;
+ 	kernel_params = params.data();
+ 	extra = nullptr;
+-	replaced = true;
+-	return true;
++	return sass_launch::recovered;
+ }
+ 
+ } // namespace bpftime::attach
+diff --git a/attach/nv_attach_impl/nv_attach_impl.hpp b/attach/nv_attach_impl/nv_attach_impl.hpp
+index 6fe9b86..4ead38a 100644
+--- a/attach/nv_attach_impl/nv_attach_impl.hpp
++++ b/attach/nv_attach_impl/nv_attach_impl.hpp
+@@ -249,16 +249,35 @@ class nv_attach_impl final : public base_attach_impl {
+ 	void sass_note_resolved(CUkernel kernel, CUfunction function);
+ 	CUfunction sass_resolve_launch(CUfunction handle, CUstream stream);
+ 	bool sass_tracked(CUfunction function);
++	void sass_retry_binding(CUfunction original);
+ 	// Unmodeled launch of a discovered kernel: recorded once.
+ 	void sass_note_unmodeled_launch(CUfunction function);
+-	// Parameters for the recovered kernel bound to original. Returns false
+-	// when the launch must be refused (outside the admitted domain); sets
+-	// replaced when kernel_params/extra were rewritten.
+-	bool sass_prepare_launch(CUfunction original, const unsigned grid[3],
+-				 const unsigned block[3], unsigned shared_bytes,
+-				 void **&kernel_params, void **&extra,
+-				 std::vector<unsigned char> &packed,
+-				 std::vector<void *> &params, bool &replaced);
++	// What a launch of original runs. unbound: no recovered kernel is bound
++	// to it. recovered: kernel_params/extra were rewritten for the recovered
++	// kernel. native and refused: outside the admitted domains; the original
++	// runs, or the launch fails (native_outside_domain).
++	enum class sass_launch { unbound, recovered, native, refused };
++	sass_launch sass_prepare_launch(CUfunction original, const unsigned grid[3],
++					const unsigned block[3], unsigned shared_bytes,
++					void **&kernel_params, void **&extra,
++					std::vector<unsigned char> &packed,
++					std::vector<void *> &params);
++	void sass_record_launch(CUfunction function, const unsigned grid[3],
++				const unsigned block[3], unsigned shared_bytes,
++				const std::vector<unsigned char> *packed,
++				void **kernel_params, void **extra, const char *path);
++	// Nesting of the launch hooks on this thread.
++	struct sass_launch_scope {
++		static int &depth()
++		{
++			static thread_local int value = 0;
++			return value;
++		}
++		sass_launch_scope() { ++depth(); }
++		~sass_launch_scope() { --depth(); }
++		sass_launch_scope(const sass_launch_scope &) = delete;
++		sass_launch_scope &operator=(const sass_launch_scope &) = delete;
++	};
+ 	bool sass_bound(CUfunction original);
+ 	std::optional<std::string>
+ 	find_original_kernel_name(CUfunction function) const;
+@@ -353,6 +372,13 @@ class nv_attach_impl final : public base_attach_impl {
+ 			std::vector<std::pair<std::size_t, std::size_t>> layout;
+ 		};
+ 		std::map<CUfunction, std::shared_ptr<const sass_binding>> sass_bindings;
++		// Loaded, but refused by the launch gate: it takes bindings only
++		// while a timing session is open. Offered again at each launch.
++		struct sass_pending_binding {
++			std::shared_ptr<const sass_binding> binding;
++			std::string ptx;
++		};
++		std::map<CUfunction, sass_pending_binding> sass_pending;
+ 		// Known functions without an admitted recovered variant.
+ 		std::set<CUfunction> sass_unbindable;
+ 		void record_patched_launch_event(CUstream stream);
+diff --git a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+index 3c9fcee..2212566 100644
+--- a/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
++++ b/attach/nv_attach_impl/nv_attach_impl_frida_setup.cpp
+@@ -1327,24 +1327,40 @@ static CUresult cu_launch_kernel_common(
+ 	// The gate inspects the recovered function's ABI. One original
+ 	// aggregate may expand to many scalar parameters in the lifted PTX.
+ 	// Keep the native arguments intact if the gate chooses the original.
++	nv_attach_impl::sass_launch_scope scope;
+ 	CUfunction gate_function = func;
+ 	void **gate_params = kernel_params, **gate_extra = extra;
+ 	std::vector<unsigned char> packed;
+ 	std::vector<void *> params;
++	// Which kernel ran, for the launch records of discovery.
++	bool recovered_launch = false;
++	auto record = [&](CUfunction of, const char *path) {
++		if (impl == nullptr)
++			return;
++		const unsigned grid[] = { grid_dim_x, grid_dim_y, grid_dim_z };
++		const unsigned block[] = { block_dim_x, block_dim_y, block_dim_z };
++		impl->sass_record_launch(of, grid, block, shared_mem_bytes,
++					 recovered_launch ? &packed : nullptr, kernel_params, extra, path);
++	};
+ 	if (impl && impl->is_enabled() && impl->is_late_bootstrap_done()) {
+ 		func = impl->sass_resolve_launch(func, stream);
+ 		const unsigned grid[] = { grid_dim_x, grid_dim_y, grid_dim_z };
+ 		const unsigned block[] = { block_dim_x, block_dim_y, block_dim_z };
+-		bool replaced = false;
+-		if (!impl->sass_prepare_launch(func, grid, block, shared_mem_bytes,
+-					       gate_params, gate_extra, packed, params, replaced))
++		const auto launch = impl->sass_prepare_launch(
++			func, grid, block, shared_mem_bytes, gate_params, gate_extra, packed, params);
++		if (launch == nv_attach_impl::sass_launch::refused)
+ 			return CUDA_ERROR_NOT_SUPPORTED;
++		if (launch == nv_attach_impl::sass_launch::native)
++			return original(func, grid_dim_x, grid_dim_y, grid_dim_z,
++					block_dim_x, block_dim_y, block_dim_z,
++					shared_mem_bytes, stream, kernel_params, extra);
+ 		gate_function = func;
+-		if (replaced) {
++		if (launch == nv_attach_impl::sass_launch::recovered) {
+ 			auto recovered = impl->find_patched_kernel_function_for_original(func);
+ 			if (!recovered)
+ 				return CUDA_ERROR_NOT_SUPPORTED;
+ 			gate_function = *recovered;
++			recovered_launch = true;
+ 		}
+ 	}
+ 	if (strict) {
+@@ -1372,6 +1388,7 @@ static CUresult cu_launch_kernel_common(
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+ 		if (no_alias_action == strict_launch_action::original) {
++			record(func, impl->find_patched_kernel_function_for_original(func) ? "original" : "unbound");
+ 			impl->sass_note_unmodeled_launch(original_func);
+ 			const CUresult result =
+ 				original(func, grid_dim_x, grid_dim_y, grid_dim_z,
+@@ -1395,6 +1412,7 @@ static CUresult cu_launch_kernel_common(
+ 					  CUDA_ERROR_NOT_SUPPORTED);
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
++		record(func, recovered_launch ? "recovered" : "ptx");
+ 		kernel_params = gate_params;
+ 		extra = gate_extra;
+ 		func = *patched;
+@@ -1431,6 +1449,8 @@ static CUresult cu_launch_kernel_common(
+ 		const auto gate_decision = gate_approve == nullptr
+ 						   ? 2
+ 						   : gate_approve(gate_function, gate_params, gate_extra);
++		record(func, gate_decision == 0 ? "refused" : gate_decision == 1 ? "original" :
++			     recovered_launch ? "recovered" : "ptx");
+ 		if (gate_decision == 0)
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		if (gate_decision > 1) {
+@@ -1445,6 +1465,7 @@ static CUresult cu_launch_kernel_common(
+ 		}
+ 		impl->sass_note_unmodeled_launch(func);
+ 	} else {
++		record(func, "unbound");
+ 		impl->sass_note_unmodeled_launch(func);
+ 		// Never replace an unadmitted image by a same-named kernel.
+ 		const bool tracked = impl->sass_tracked(func);
+@@ -1718,24 +1739,38 @@ static CUresult cu_launch_kernel_ex_common(
+ 			return original(config, func, kernel_params, extra);
+ 		}
+ 	}
++	nv_attach_impl::sass_launch_scope scope;
+ 	CUfunction gate_function = func;
+ 	void **gate_params = kernel_params, **gate_extra = extra;
+ 	std::vector<unsigned char> packed;
+ 	std::vector<void *> params;
++	// Which kernel ran, for the launch records of discovery.
++	bool recovered_launch = false;
++	auto record = [&](CUfunction of, const char *path) {
++		if (impl == nullptr || config == nullptr)
++			return;
++		const unsigned grid[] = { config->gridDimX, config->gridDimY, config->gridDimZ };
++		const unsigned block[] = { config->blockDimX, config->blockDimY, config->blockDimZ };
++		impl->sass_record_launch(of, grid, block, config->sharedMemBytes,
++					 recovered_launch ? &packed : nullptr, kernel_params, extra, path);
++	};
+ 	if (impl && config && impl->is_enabled() && impl->is_late_bootstrap_done()) {
+ 		func = impl->sass_resolve_launch(func, config->hStream);
+ 		const unsigned grid[] = { config->gridDimX, config->gridDimY, config->gridDimZ };
+ 		const unsigned block[] = { config->blockDimX, config->blockDimY, config->blockDimZ };
+-		bool replaced = false;
+-		if (!impl->sass_prepare_launch(func, grid, block, config->sharedMemBytes,
+-					       gate_params, gate_extra, packed, params, replaced))
++		const auto launch = impl->sass_prepare_launch(
++			func, grid, block, config->sharedMemBytes, gate_params, gate_extra, packed, params);
++		if (launch == nv_attach_impl::sass_launch::refused)
+ 			return CUDA_ERROR_NOT_SUPPORTED;
++		if (launch == nv_attach_impl::sass_launch::native)
++			return original(config, func, kernel_params, extra);
+ 		gate_function = func;
+-		if (replaced) {
++		if (launch == nv_attach_impl::sass_launch::recovered) {
+ 			auto recovered = impl->find_patched_kernel_function_for_original(func);
+ 			if (!recovered)
+ 				return CUDA_ERROR_NOT_SUPPORTED;
+ 			gate_function = *recovered;
++			recovered_launch = true;
+ 		}
+ 	}
+ 	if (strict) {
+@@ -1763,6 +1798,7 @@ static CUresult cu_launch_kernel_ex_common(
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
+ 		if (no_alias_action == strict_launch_action::original) {
++			record(func, impl->find_patched_kernel_function_for_original(func) ? "original" : "unbound");
+ 			impl->sass_note_unmodeled_launch(func);
+ 			const CUresult result =
+ 				original(config, func, kernel_params, extra);
+@@ -1784,6 +1820,7 @@ static CUresult cu_launch_kernel_ex_common(
+ 					  CUDA_ERROR_NOT_SUPPORTED);
+ 			return CUDA_ERROR_NOT_SUPPORTED;
+ 		}
++		record(func, recovered_launch ? "recovered" : "ptx");
+ 		kernel_params = gate_params;
+ 		extra = gate_extra;
+ 		func = *patched;
+@@ -1807,6 +1844,8 @@ static CUresult cu_launch_kernel_ex_common(
+ 			const auto gate_decision = gate_approve == nullptr
+ 							   ? 2
+ 							   : gate_approve(gate_function, gate_params, gate_extra);
++			record(func, gate_decision == 0 ? "refused" : gate_decision == 1 ? "original" :
++				     recovered_launch ? "recovered" : "ptx");
+ 			if (gate_decision == 0)
+ 				return CUDA_ERROR_NOT_SUPPORTED;
+ 			if (gate_decision > 1) {
+@@ -1817,6 +1856,7 @@ static CUresult cu_launch_kernel_ex_common(
+ 					config == nullptr ? nullptr : config->hStream));
+ 			}
+ 		} else if (impl->sass_tracked(func)) {
++			record(func, "unbound");
+ 			impl->sass_note_unmodeled_launch(func);
+ 		} else if (auto kernel_name =
+ 				   cuda_graph_maybe_get_kernel_name_from_cufunction(
+diff --git a/attach/nv_attach_impl/sass_recovered_binding.hpp b/attach/nv_attach_impl/sass_recovered_binding.hpp
+index 9058727..1d1d735 100644
+--- a/attach/nv_attach_impl/sass_recovered_binding.hpp
++++ b/attach/nv_attach_impl/sass_recovered_binding.hpp
+@@ -237,6 +237,38 @@ class discovery {
+ 		return once("unmodeled_launch", kernel, sha);
+ 	}
+ 
++	// One line per launch, in launch order: the shape, the packed parameter
++	// block and what ran: "ptx" or "recovered" for an instrumented kernel,
++	// "original" when the launch gate kept the original of such a kernel,
++	// "outside_domain" for the original outside the admitted domains,
++	// "unbound" for a kernel without PTX, "refused" for a failed launch. The
++	// admission cases of a program are built from these lines.
++	bool record_launch(const std::string &kernel, const std::string &sha,
++			   const unsigned grid[3], const unsigned block[3],
++			   unsigned shared_bytes, const std::vector<unsigned char> &packed,
++			   const char *path)
++	{
++		static const char digits[] = "0123456789abcdef";
++		std::string hex;
++		hex.reserve(packed.size() * 2);
++		for (unsigned char byte : packed) {
++			hex += digits[byte >> 4];
++			hex += digits[byte & 15];
++		}
++		auto triple = [](const unsigned v[3]) {
++			return "[" + std::to_string(v[0]) + "," + std::to_string(v[1]) + "," +
++			       std::to_string(v[2]) + "]";
++		};
++		std::lock_guard<std::mutex> guard(mutex_);
++		return append_line(dir_ / "launches.jsonl",
++				   "{\"schema\":\"hbfsim.sass_launch.v1\",\"sequence\":" +
++					   std::to_string(++launches_) + ",\"kernel\":\"" +
++					   json_escape(kernel) + "\",\"image_sha256\":\"" + sha +
++					   "\",\"grid\":" + triple(grid) + ",\"block\":" + triple(block) +
++					   ",\"shared_bytes\":" + std::to_string(shared_bytes) +
++					   ",\"path\":\"" + path + "\",\"parameters_hex\":\"" + hex + "\"}");
++	}
++
+     private:
+ 	bool once(const char *event, const std::string &kernel, const std::string &sha)
+ 	{
+@@ -254,6 +286,7 @@ class discovery {
+ 	std::mutex mutex_;
+ 	std::set<std::string> saved_;
+ 	std::set<std::pair<std::string, std::string>> logged_;
++	std::uint64_t launches_ = 0;
+ };
+ 
+ struct byte_range {
+@@ -267,6 +300,10 @@ struct launch_domain {
+ 	unsigned shared_bytes = 0;
+ 	std::vector<unsigned char> parameters; // pointer slots zeroed
+ 	std::vector<std::size_t> pointer_offsets;
++	// Bytes that neither kernel reads (padding, unused struct fields), as
++	// established by the admission test. They hold whatever the caller's
++	// stack held, so they say nothing about the launch.
++	std::vector<byte_range> ignored;
+ };
+ 
+ struct variant {
+@@ -343,6 +380,17 @@ inline lookup_status find_variant(const Json &manifest, const std::filesystem::p
+ 			domain.parameters = from_hex(d.value("parameters_hex", ""));
+ 			for (const auto &o : d["pointer_offsets"])
+ 				domain.pointer_offsets.push_back(o.template get<std::size_t>());
++			if (d.contains("ignored_ranges"))
++				for (const auto &r : d["ignored_ranges"]) {
++					const byte_range range{ r[0].template get<std::size_t>(),
++								r[1].template get<std::size_t>() };
++					if (range.source_offset > domain.parameters.size() ||
++					    range.bytes > domain.parameters.size() - range.source_offset)
++						return lookup_status::invalid;
++					std::fill_n(domain.parameters.begin() + range.source_offset,
++						    range.bytes, 0);
++					domain.ignored.push_back(range);
++				}
+ 			v.domains.push_back(std::move(domain));
+ 		}
+ 		if (v.recovered_ptx_sha256.size() != 64 || v.byte_map.empty())
+@@ -381,12 +429,86 @@ inline bool in_domain(const variant &v, const unsigned grid[3], const unsigned b
+ 		for (auto offset : d.pointer_offsets)
+ 			if (offset + 8 <= masked.size())
+ 				std::memset(masked.data() + offset, 0, 8);
++		for (const auto &range : d.ignored) // checked by find_variant
++			std::memset(masked.data() + range.source_offset, 0, range.bytes);
+ 		if (masked == d.parameters)
+ 			return true;
+ 	}
+ 	return false;
+ }
+ 
++// BPFTIME_CUDA_LATE_PTX_PREPATCHED=1 says that the staged PTX was rewritten
++// before the process started. A recovered kernel (internal load) never was, so
++// it goes through the pass in the same process.
++inline bool ptx_is_prepatched(const char *value, int internal_loads)
++{
++	return value != nullptr && std::strcmp(value, "1") == 0 && internal_loads == 0;
++}
++
++// Whether a PTX module defines this kernel.
++inline bool defines_entry(const std::string &ptx, const std::string &kernel)
++{
++	auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
++	static const std::string directive = ".entry";
++	for (auto at = ptx.find(directive); at != std::string::npos;
++	     at = ptx.find(directive, at + 1)) {
++		auto name = at + directive.size();
++		const auto after = name;
++		while (name < ptx.size() && space(ptx[name]))
++			++name;
++		if (name == after || ptx.compare(name, kernel.size(), kernel) != 0)
++			continue;
++		const auto end = name + kernel.size();
++		if (end == ptx.size() || space(ptx[end]) || ptx[end] == '(')
++			return true;
++	}
++	return false;
++}
++
++// output with the .version of source if that is the newer one. bpftime's
++// trampoline brings a header of its own.
++inline std::string with_ptx_version_of(const std::string &source, std::string output)
++{
++	struct directive {
++		std::size_t begin = std::string::npos, end = 0;
++		std::pair<int, int> value{ 0, 0 };
++	};
++	auto find = [](const std::string &text) {
++		directive found;
++		for (std::size_t line = 0; line < text.size();) {
++			auto next = text.find('\n', line);
++			if (next == std::string::npos)
++				next = text.size();
++			int major = 0, minor = 0, used = 0;
++			const auto row = text.substr(line, next - line);
++			if (std::sscanf(row.c_str(), " .version %d.%d%n", &major, &minor, &used) == 2) {
++				found = { line + row.find(".version"), line + std::size_t(used), { major, minor } };
++				break;
++			}
++			line = next + 1;
++		}
++		return found;
++	};
++	const auto wanted = find(source), present = find(output);
++	if (present.begin != std::string::npos && wanted.value > present.value)
++		output.replace(present.begin, present.end - present.begin,
++			       ".version " + std::to_string(wanted.value.first) + "." +
++				       std::to_string(wanted.value.second));
++	return output;
++}
++
++// What to do with a launch of a bound kernel outside every admitted domain.
++// It is refused, unless the user asked for partial instrumentation
++// (HBFSIM_INSTRUMENTATION_POLICY=partial): then the original kernel runs and
++// the launch is recorded as not modeled. A process with Capacity ranges
++// (HBFSIM_CAPACITY=1) always refuses, since the original would read an address
++// that is not mapped.
++inline bool native_outside_domain(const char *policy, const char *capacity)
++{
++	return policy != nullptr && std::strcmp(policy, "partial") == 0 &&
++	       (capacity == nullptr || std::strcmp(capacity, "1") != 0);
++}
++
+ // kernelParams for the recovered kernel: pointers into the packed block.
+ inline bool recovered_parameters(std::vector<unsigned char> &packed, const variant &v,
+ 				 std::vector<void *> &out)

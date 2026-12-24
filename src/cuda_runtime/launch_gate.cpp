@@ -341,10 +341,27 @@ std::mutex& function_alias_mutex()
     return mutex;
 }
 
+// This table and the next are never destroyed: at exit CUDA unloads its images after this library's static objects are
+// gone, and the agent then takes their functions out.
 std::map<CUfunction, CUfunction>& function_aliases()
 {
-    static std::map<CUfunction, CUfunction> aliases;
-    return aliases;
+    static auto* aliases = new std::map<CUfunction, CUfunction>;
+    return *aliases;
+}
+
+// Originals whose recovered kernel the bpftime agent launches (hbfsim_defer_recovered_cuda_function_v1).
+std::set<CUfunction>& recovered_originals()
+{
+    static auto* functions = new std::set<CUfunction>;
+    return *functions;
+}
+std::atomic<std::size_t> recovered_count{0};
+
+bool deferred_to_agent(CUfunction function)
+{
+    if (recovered_count.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard lock(function_alias_mutex());
+    return recovered_originals().count(function) != 0;
 }
 
 CUfunction canonical_function(CUfunction function)
@@ -3972,6 +3989,10 @@ cudaError_t runtime_launch(RuntimeDomain domain, const char* symbol,
         : std::nullopt;
     const CUfunction resolved_function =
         align_proof.has_value() ? nullptr : symbol_function(domain, function);
+    if (!strict && deferred_to_agent(resolved_function)) {
+        launch_guard.unlock();
+        return finish(original(function, grid, block, arguments, shared_memory, stream));
+    }
     const auto inspection = align_proof.has_value()
         ? LaunchInspection(hbfsim::GateDecision{.allowed = true,
               .module_id = align_proof->module_id,
@@ -4132,6 +4153,10 @@ cudaError_t kernel_launch(RuntimeDomain domain, const char* symbol,
     FutureGeometryScope geometry(
         {{grid.x, grid.y, grid.z}, {block.x, block.y, block.z}});
     const CUfunction resolved_function = kernel_function(kernel);
+    if (!strict_instrumentation_requested() && deferred_to_agent(resolved_function)) {
+        launch_guard.unlock();
+        return finish(original(kernel, grid, block, arguments, shared_memory, stream));
+    }
     const auto inspection =
         LaunchInspection::of_kernel(kernel, resolved_function, arguments);
     const auto& decision = inspection.decision();
@@ -4966,6 +4991,10 @@ cudaError_t runtime_ex_launch(RuntimeDomain domain, const char* symbol,
     }
     auto guard = runtime_gate().launch_guard();
     const CUfunction resolved_function = symbol_function(domain, function);
+    if (!strict_instrumentation_requested() && deferred_to_agent(resolved_function)) {
+        guard.unlock();
+        return original(config, function, arguments);
+    }
     const auto inspection =
         LaunchInspection::of_symbol(resolved_function, arguments);
     const auto& decision = inspection.decision();
@@ -5778,12 +5807,27 @@ extern "C" void hbfsim_unbind_original_cuda_function(
     CUfunction original, CUfunction patched) noexcept
 {
     std::lock_guard lock(function_alias_mutex());
+    if (recovered_originals().erase(original) != 0)
+        recovered_count.store(recovered_originals().size(), std::memory_order_release);
     auto& aliases = function_aliases();
     const auto found = aliases.find(original);
     if (found != aliases.end() && found->second == patched) {
         aliases.erase(found);
         hbfsim::launch_plan::start_new_epoch();
     }
+}
+
+// original has a kernel recovered from machine code, bound or waiting for a timing session. Its parameter list can differ
+// from the original's (one struct becomes many scalars), so only the bpftime
+// agent, which has the byte map, can tell the gate its arguments. The CUDA
+// runtime entries leave the decision on such a launch to the agent's driver hook.
+extern "C" int hbfsim_defer_recovered_cuda_function_v1(CUfunction original) noexcept
+{
+    std::lock_guard lock(function_alias_mutex());
+    if (original == nullptr) return -1;
+    recovered_originals().insert(original);
+    recovered_count.store(recovered_originals().size(), std::memory_order_release);
+    return 0;
 }
 
 extern "C" int hbfsim_approve_original_cuda_function(

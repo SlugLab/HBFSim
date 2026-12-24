@@ -52,6 +52,60 @@ class Domain(unittest.TestCase):
         self.assertEqual((domain['grid'], domain['block'], domain['shared_bytes']), ([8, 1, 1], [256, 1, 1], 0))
 
 
+class UnreadBytes(unittest.TestCase):
+    """A struct passed by value brings its padding and unused fields along."""
+    PTX = '''.visible .entry k(
+    .param .u64 out,
+    .param .u64 in,
+    .param .u32 param2,
+    .param .u64 param3,
+    .param .u64 param4
+)
+{
+    ld.param.u64 %rd1, [out];
+    ld.param.u32 %r1, [in+4];
+    @%p1 ld.param.u32 %r2, [param2];
+    ld.param.u64 %rd2, [param4];
+    ret;
+}
+'''
+
+    def loaded(self, ptx=None):
+        import param_map
+        return param_map.loaded_bytes(ptx or self.PTX, 'k')
+
+    def test_loaded_bytes_are_source_offsets_of_the_original_block(self):
+        self.assertEqual(sorted(self.loaded()), [*range(0, 8), *range(12, 16), *range(16, 20), *range(32, 40)])
+
+    def test_vector_loads_count_every_element(self):
+        ptx = self.PTX.replace('ld.param.u32 %r1, [in+4]', 'ld.param.v2.u32 {%r1, %r3}, [in]')
+        self.assertLessEqual(set(range(8, 16)), self.loaded(ptx))
+
+    def test_any_other_use_of_a_parameter_counts_as_reading_all_of_it(self):
+        ptx = self.PTX.replace('    ret;', '    mov.b64 %rd9, param3;\n    ret;')
+        self.assertLessEqual(set(range(24, 32)), self.loaded(ptx))
+
+    def test_ignored_ranges_leave_out_read_bytes_and_pointers(self):
+        # 40 bytes; the word at 20 and the slot at 24 are read by nobody, 8..12 is half of a read slot
+        self.assertEqual(admission.unread_ranges([(0, 40)], self.loaded(), []), [[8, 4], [20, 12]])
+        self.assertEqual(admission.unread_ranges([(0, 40)], self.loaded(), [24]), [[8, 4], [20, 4]])
+
+    def test_holes_between_parameters_are_not_part_of_a_launch(self):
+        self.assertEqual(admission.unread_ranges([(0, 8), (12, 4), (16, 4), (24, 8), (32, 8)], self.loaded(), []), [[24, 8]])
+
+    def test_scramble_changes_every_ignored_byte_and_no_other(self):
+        packed = bytes(range(40))
+        changed = admission.scramble(packed, [[8, 4], [20, 12]], 3)
+        differs = {i for i in range(40) if changed[i] != packed[i]}
+        self.assertEqual(differs, {*range(8, 12), *range(20, 32)})
+
+    def test_domain_lists_the_ignored_bytes_and_zeroes_them(self):
+        domain = admission.launch_domain(words(0x7000, 0x77d8 << 32 | 5), [], [1, 1, 1], [1, 1, 1], 0, [[12, 4]])
+        self.assertEqual(domain['ignored_ranges'], [[12, 4]])
+        self.assertEqual(bytes.fromhex(domain['parameters_hex']), words(0x7000, 5))
+        self.assertNotIn('ignored_ranges', admission.launch_domain(words(1), [], [1, 1, 1], [1, 1, 1], 0))
+
+
 class Decision(unittest.TestCase):
     def test_accepted_lift_with_equal_bytes_is_admitted(self):
         self.assertEqual(admission.decide(0, [], 'passed'), (True, 'lifter accepted; byte-equal'))

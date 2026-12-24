@@ -63,6 +63,39 @@ def arguments(packed, rows):
         out.append(packed[start:start + size])
     return out
 
+
+def loaded_bytes(ptx, kernel):
+    """Source offsets, in the original parameter block, of every byte the entry can read.
+
+    Parameters are read by ld.param with a constant offset. Any other mention
+    of a parameter (its address, for example) counts as reading all of it.
+    """
+    match = next((m for m in ENTRY.finditer(ptx) if m[1] == kernel), None)
+    if match is None:
+        raise ValueError(f'no entry {kernel} in the PTX')
+    rows = {p[4]: r for p, r in zip(PARAM.finditer(match[2]), byte_map(ptx, kernel))}
+    following = ENTRY.search(ptx, match.end())
+    body = re.sub(r'//[^\n]*|/\*.*?\*/', '', ptx[match.end():following.start() if following else None], flags=re.S)
+    loaded = set()
+
+    def take(load):
+        row = rows.get(load[4])
+        if row is None:
+            return load[0]
+        start, size = int(load[5] or 0), int(load[2] or 1) * int(load[3]) // 8
+        if start + size > row['bytes']:
+            raise ValueError(f'{load[0]} reads past the parameter')
+        loaded.update(range(row['source_offset'] + start, row['source_offset'] + start + size))
+        return ''
+
+    rest = re.sub(r'ld\.param(\.align\s+\d+)?(?:\.v([24]))?\.[busf](\d+)\s+[^;\[]*\[\s*([A-Za-z_$%][\w$]*)'
+                  r'\s*(?:\+\s*(\d+))?\s*\]', take, body)
+    for name in set(re.findall(r'[A-Za-z_$%][\w$]*', rest)) & rows.keys():
+        row = rows[name]
+        loaded.update(range(row['source_offset'], row['source_offset'] + row['bytes']))
+    return loaded
+
+
 def annotate_pointers(ptx, kernel, pointer_offsets):
     """Mark the parameters whose source bytes held a device pointer as .ptr .global.
 

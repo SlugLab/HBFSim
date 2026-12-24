@@ -88,20 +88,49 @@ def relocate(template, buffers, new_bases):
     return bytes(data), relocations
 
 
-def launch_domain(template, relocations, grid, block, shared):
+def unread_ranges(layout, loaded, pointer_offsets):
+    """[[offset, bytes], ...]: parameter bytes the recovered kernel cannot read and that hold no pointer."""
+    kept = set(loaded).union(*(range(o, o + 8) for o in pointer_offsets))
+    ranges = []
+    for byte in sorted({b for offset, size in layout for b in range(offset, offset + size)} - kept):
+        if ranges and sum(ranges[-1]) == byte:
+            ranges[-1][1] += 1
+        else:
+            ranges.append([byte, 1])
+    return ranges
+
+
+def scramble(packed, ranges, seed):
+    """packed with every byte of the ranges replaced by a different value."""
+    data = bytearray(packed)
+    noise = hashlib.shake_256(f'{seed}:unread'.encode()).digest(len(data))
+    for offset, size in ranges:
+        for i in range(offset, offset + size):
+            data[i] ^= noise[i] or 0xFF
+    return bytes(data)
+
+
+def launch_domain(template, relocations, grid, block, shared, ignored=()):
     """The launch an admission result holds for.
 
     Recovered kernels can be correct only for the launch shape they were
     checked with (the lifter marks such kernels DOMAIN_RESTRICTED_REQUIRED).
     The domain is the grid, block and dynamic shared size, and every parameter
-    byte except the pointer slots, which differ from launch to launch.
+    byte except the pointer slots, which differ from launch to launch, and
+    the ignored ranges: padding and unused fields of structs passed by value,
+    which neither kernel reads.
     """
     data = bytearray(template)
     offsets = sorted(r['offset'] for r in relocations)
     for offset in offsets:
         data[offset:offset + 8] = bytes(8)
-    return {'grid': list(grid), 'block': list(block), 'shared_bytes': shared,
-            'pointer_offsets': offsets, 'parameters_hex': bytes(data).hex()}
+    for offset, size in ignored:
+        data[offset:offset + size] = bytes(size)
+    domain = {'grid': list(grid), 'block': list(block), 'shared_bytes': shared,
+              'pointer_offsets': offsets, 'parameters_hex': bytes(data).hex()}
+    if ignored:
+        domain['ignored_ranges'] = [list(r) for r in ignored]
+    return domain
 
 
 # Lifter reasons that the admission test answers: the lifter lowered every
@@ -450,7 +479,9 @@ def run_case(case, image_path, ptx_path, ptxas, arch='sm_120', only_sets=None):
         return result
     result['parameter_byte_map'] = byte_map
     grid, block, shared = case['grid'], case['block'], case.get('shared_bytes', 0)
+    loaded = param_map.loaded_bytes(ptx.decode(), case['kernel'])
     all_passed = True
+    unread_holds = True
     for spec in input_sets(case):
         if only_sets and spec['name'] not in only_sets:
             continue
@@ -462,7 +493,11 @@ def run_case(case, image_path, ptx_path, ptxas, arch='sm_120', only_sets=None):
             bases[buf['name']] = cuda.map_buffer(int(buf['bytes']), bool(wants))
         packed, relocations = relocate(packed_template, case['buffers'], bases)
         record['relocations'] = len(relocations)
-        result['domain'] = launch_domain(packed_template, relocations, grid, block, shared)
+        # A stale pointer in an unused field is not an argument.
+        relocations = [r for r in relocations if loaded.intersection(range(r['offset'], r['offset'] + 8))]
+        ignored = unread_ranges(original_layout, loaded, [r['offset'] for r in relocations])
+        result['domain'] = launch_domain(packed_template, relocations, grid, block, shared, ignored)
+        strict_domain = launch_domain(packed_template, relocations, grid, block, shared)
         record['straddles'] = sorted(n for n, b in bases.items()
                                      if (b // FOUR_GIB) != ((b + int(next(x['bytes'] for x in case['buffers'] if x['name'] == n)) - 1) // FOUR_GIB))
         contents = {buf['name']: fill_bytes(buf.get('init'), spec['seed'], buf['name'], int(buf['bytes']))
@@ -487,6 +522,11 @@ def run_case(case, image_path, ptx_path, ptxas, arch='sm_120', only_sets=None):
             reset()
             cuda.launch(original, grid, block, shared, slice_arguments(packed, original_layout))
             second = snapshot()
+            if ignored:
+                reset()
+                cuda.launch(original, grid, block, shared,
+                            slice_arguments(scramble(packed, ignored, spec['seed']), original_layout))
+                record['original_ignores_unread_bytes'] = snapshot() == first
         except CudaError as error:
             record.update(status='error', reason=f'original kernel: {error}')
             result['input_sets'].append(record)
@@ -497,6 +537,11 @@ def run_case(case, image_path, ptx_path, ptxas, arch='sm_120', only_sets=None):
             result['input_sets'].append(record)
             all_passed = False
             continue
+        # If the original reacts to a byte the recovered kernel cannot read, the
+        # results agree only for the recorded value of that byte.
+        unread_holds = unread_holds and record.get('original_ignores_unread_bytes', True)
+        if not unread_holds:
+            result['domain'] = strict_domain
         record['changed_buffers'] = sorted(n for n in first
                                            if first[n][GUARD_BYTES:-GUARD_BYTES] != contents[n])
         try:

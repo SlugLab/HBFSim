@@ -167,6 +167,64 @@ int main(int argc, char **argv) {
     block[0] = 256; grid[0] = 4;
     need(!in_domain(v, grid, block, 0, pack_parameters(params, layout)), "another grid leaves the domain");
     std::cout << "binding: parameters follow the byte map; launches outside the admitted domain are refused\n";
+
+    // A by-value struct has padding and unused fields that hold whatever was on the caller's stack. The admission
+    // test lists the bytes that neither kernel reads; only those may differ from the admitted launch.
+    grid[0] = 8;
+    auto strict_domain = manifest;
+    manifest["variants"][0]["admission"]["domains"][0]["ignored_ranges"] = {{20, 4}};
+    variant loose;
+    need(find_variant(manifest, "/r", "k", *s1, loose) == lookup_status::found, "variant with ignored bytes found");
+    n = 0x77d8;
+    need(in_domain(loose, grid, block, 0, pack_parameters(params, layout)), "bytes no kernel reads do not leave the domain");
+    need(!in_domain(v, grid, block, 0, pack_parameters(params, layout)), "without the list every byte counts");
+    hidden = 1024;
+    need(!in_domain(loose, grid, block, 0, pack_parameters(params, layout)), "a byte next to the ignored ones still counts");
+    hidden = 2048; n = 8;
+    for (auto bad : {json::array({json::array({20, 8})}), json::array({json::array({24, 1})})}) {
+        strict_domain["variants"][0]["admission"]["domains"][0]["ignored_ranges"] = bad;
+        need(find_variant(strict_domain, "/r", "k", *s1, w) == lookup_status::invalid, "ignored bytes outside the parameters are invalid");
+    }
+    std::cout << "binding: only bytes that the admission test proved unread are ignored\n";
+
+    // Outside the domain the original kernel may run only when partial instrumentation was asked for and no address can
+    // be a Capacity address.
+    need(!native_outside_domain(nullptr, nullptr) && !native_outside_domain("strict", nullptr) &&
+         !native_outside_domain("auto", "0"), "refused by default");
+    need(native_outside_domain("partial", nullptr) && native_outside_domain("partial", "0"), "partial runs the original");
+    need(!native_outside_domain("partial", "1"), "never with Capacity ranges");
+
+    // vLLM's Triton kernels arrive already rewritten (BPFTIME_CUDA_LATE_PTX_PREPATCHED=1); a recovered kernel never does.
+    need(ptx_is_prepatched("1", 0) && !ptx_is_prepatched("1", 1), "recovered PTX goes through the pass next to prepatched PTX");
+    need(!ptx_is_prepatched(nullptr, 0) && !ptx_is_prepatched("0", 0) && !ptx_is_prepatched("10", 0), "prepatched only when asked for");
+
+    // Wrapping a rewritten module into bpftime's trampoline replaces its header; the rewritten code may need a newer
+    // PTX version than the trampoline's (.pragma "frequency": 9.0).
+    const std::string trampoline = "// head\n.version 8.1\n.target sm_120\n.entry k() { }\n";
+    need(with_ptx_version_of(".version 9.0\n.target sm_120\n", trampoline) ==
+         "// head\n.version 9.0\n.target sm_120\n.entry k() { }\n", "the newer version survives the trampoline");
+    need(with_ptx_version_of(".version 8.0\n.target sm_120\n", trampoline) == trampoline, "an older one does not lower it");
+    need(with_ptx_version_of(".version 10.0\n", ".version 9.2\n") == ".version 10.0\n", "versions compare as numbers");
+
+    // Each attached kernel is one pass over the module. A recovered module has one kernel; a pass for another would
+    // number the labels of the already rewritten code again.
+    need(defines_entry(".visible .entry k(\n.param .u64 a)\n{ }", "k") && defines_entry(".entry  k\n()", "k"), "its own kernel");
+    need(!defines_entry(".visible .entry k2(", "k") && !defines_entry(".entry ak(", "k") && !defines_entry(".func k(", "k"),
+         "no other kernel");
+
+    // Every launch with its shape and parameter bytes, in order: the input of the admission cases.
+    need(d.record_launch("k", *s1, grid, block, 64, packed, "unbound") &&
+         d.record_launch("k", *s1, grid, block, 64, packed, "recovered"), "launch lines are not merged");
+    {
+        std::ifstream in(dir / "launches.jsonl"); std::string l; std::vector<json> rows;
+        while (std::getline(in, l)) rows.push_back(json::parse(l));
+        need(rows.size() == 2 && rows[0]["sequence"] == 1 && rows[1]["sequence"] == 2, "launches are numbered");
+        need(rows[0]["schema"] == "hbfsim.sass_launch.v1" && rows[0]["kernel"] == "k" && rows[0]["image_sha256"] == *s1 &&
+             rows[0]["grid"] == json({8, 1, 1}) && rows[0]["block"] == json({256, 1, 1}) && rows[0]["shared_bytes"] == 64 &&
+             rows[0]["path"] == "unbound" && rows[1]["path"] == "recovered", "launch fields");
+        need(rows[0]["parameters_hex"] == "00700000000000000080000000000000" "0008000008000000", "launch parameter bytes");
+    }
+    std::cout << "discovery: every launch is recorded with its parameters and the kernel that ran\n";
     return 0;
 }
 '''

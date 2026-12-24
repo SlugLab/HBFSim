@@ -65,7 +65,8 @@ class PointerParameters(unittest.TestCase):
         sys.path.insert(0, str(ROOT / 'scripts'))
         import sass_workflow
         ptx = (".version 8.7\n.target sm_120\n.address_size 64\n"
-               ".visible .entry k(\n    .param .u64 out,\n    .param .u64 in,\n    .param .u32 param2\n)\n{\n    ret;\n}\n")
+               ".visible .entry k(\n    .param .u64 out,\n    .param .u64 in,\n    .param .u32 param2\n)\n{\n"
+               "    ld.param.u64 %rd1, [out];\n    ld.param.u32 %r1, [in];\n    ld.param.u32 %r2, [in+4];\n    ret;\n}\n")
         digest = hashlib.sha256(ptx.encode()).hexdigest()
         case = {'kernel': 'k', 'parameters_hex': (0x7000).to_bytes(8, 'little').hex()
                 + (0x9000).to_bytes(8, 'little').hex() + (5).to_bytes(4, 'little').hex(),

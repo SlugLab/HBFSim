@@ -8,6 +8,13 @@ if(BUILD_TESTING AND HBFSIM_PYTHON3_EXECUTABLE AND TARGET hbfsim_launch_gate)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_gate_runtime_launch_cost.py"
             --gate "$<TARGET_FILE:hbfsim_launch_gate>"
     )
+    add_test(
+        NAME gate_recovered_launch
+        COMMAND
+            "${HBFSIM_PYTHON3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_gate_recovered_launch.py"
+            --gate "$<TARGET_FILE:hbfsim_launch_gate>"
+    )
 endif()
 
 if(BUILD_TESTING AND HBFSIM_PYTHON3_EXECUTABLE)

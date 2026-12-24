@@ -373,6 +373,179 @@ void check_queues()
 
 }  // namespace
 
+#if defined(HBFSIM_TEST_DEVICE_HELPER_PTX)
+// Two independent loads, a before b. With fast_wait_each_load a use waits for
+// its own load only; what the other one still has to wait is kept in its site's
+// page register. Before a label or branch every pending load is settled.
+void check_each_load()
+{
+    const std::string head = R"(.version 9.0
+.target sm_120
+.address_size 64
+
+.visible .entry pair_kernel(
+	.param .u64 pair_kernel_param_0,
+	.param .u64 pair_kernel_param_1
+)
+{
+	.reg .b32 	%r<40>;
+	.reg .b64 	%rd<20>;
+
+	ld.param.u64 	%rd1, [pair_kernel_param_0];
+	ld.param.u64 	%rd2, [pair_kernel_param_1];
+	ld.global.u32 	%r1, [%rd1];
+	ld.global.u32 	%r2, [%rd2];
+)";
+    const std::string tail = "\tst.global.u32 \t[%rd2+4], %r5;\n\tret;\n}\n";
+    const std::string use_a = "\tadd.s32 \t%r3, %r1, 7;\n", use_b = "\tadd.s32 \t%r4, %r2, 9;\n",
+                      both = "\tadd.s32 \t%r5, %r3, %r4;\n", use = "// HBFSim FAST wait: use ";
+    for (const bool reverse : {false, true}) {
+        const auto &first = reverse ? use_b : use_a, &second = reverse ? use_a : use_b;
+        auto request = request_for(head + first + second + both + tail);
+        const auto together = hbfsim::ptx::transform_ptx(request);
+        CHECK(count(together.output_ptx, use) == 1);
+        CHECK(together.load_waits.uses == 1 && together.load_waits.early == 1 && together.load_waits.boundaries == 0);
+        request.fast_wait_each_load = true;
+        const auto each = hbfsim::ptx::transform_ptx(request);
+        CHECK(each.wait_mode == "wait");
+        const auto body = entry_of(each.output_ptx, "pair_kernel");
+        CHECK(count(body, use) == 2);
+        const auto one = body.find(use), two = body.find(use, one + 1);
+        CHECK(one < body.find(first) && body.find(first) < two && two < body.find(second));
+        // One claim and one turn in the queue for both pages.
+        CHECK(count(body, "atom.relaxed.gpu.global.add.u64 %hwx_y") == count(entry_of(together.output_ptx, "pair_kernel"),
+                                                                              "atom.relaxed.gpu.global.add.u64 %hwx_y"));
+        // No further register outlives a wait: %hwx_ and %hgl_ names are scratch of one block.
+        const auto declared = [](const std::string& text) {
+            return count(text, ".reg .b32 %hwl_") + count(text, ".reg .b64 %hwl_") +
+                   count(text, ".reg .b32 %hbfsim_") + count(text, ".reg .b64 %hbfsim_");
+        };
+        CHECK(declared(body) == declared(entry_of(together.output_ptx, "pair_kernel")));
+        for (const std::string edge : {"$join:\n", "\tbra $join;\n$join:\n"}) {
+            auto split = request;
+            split.full_ptx = head + edge + first + second + both + tail;
+            split.fast_wait_each_load = false;
+            const auto out = hbfsim::ptx::transform_ptx(split);
+            const auto text = entry_of(out.output_ptx, "pair_kernel");
+            CHECK(count(text, use) == 1);
+            CHECK(text.find(use) < text.find(edge.substr(0, edge.find('\n'))));
+            CHECK(out.load_waits.uses == 0 && out.load_waits.boundaries == 1);
+            // Carried loads share one deadline: one wait, at the first use of either.
+            split.fast_wait_each_load = true;
+            const auto carried = entry_of(hbfsim::ptx::transform_ptx(split).output_ptx, "pair_kernel");
+            CHECK(count(carried, use) == 1 && carried.find("$join:") < carried.find(use) &&
+                  carried.find(use) < carried.find(first));
+        }
+        // A forward branch does not need the values: their deadline goes with the
+        // lanes, over the branch and the label, to the first use on either side.
+        {
+            auto over = request;
+            over.full_ptx = replaced(head, "\t.reg .b64", "\t.reg .pred \t%p<4>;\n\t.reg .b64") +
+                            "\tsetp.eq.u64 \t%p1, %rd1, 0;\n\t@%p1 bra \t$skip;\n\tld.global.u32 \t%r9, [%rd1+8192];\n" + first +
+                            "\tst.global.u32 \t[%rd2+8], %r9;\n$skip:\n" + second + both + tail;
+            const auto body = entry_of(hbfsim::ptx::transform_ptx(over).output_ptx, "pair_kernel");
+            const auto branch = body.find("@%p1 bra"), skip = body.find("$skip:");
+            CHECK(body.find(use) > branch);
+            CHECK(count(body.substr(0, branch), "// HBFSim FAST wait: carry") == 1);
+            // Taken: the first two loads are still open at the label. Not taken: the
+            // use in between has waited for them.
+            CHECK(body.find(use, skip) < body.find(second, skip));
+            CHECK(body.find(use, branch) < body.find(first, branch));
+#if defined(HBFSIM_TEST_PTXAS)
+            const std::string name = std::string("wait_carry") + (reverse ? "r" : "");
+            std::ofstream(name + ".ptx") << hbfsim::ptx::transform_ptx(over).output_ptx;
+            const auto command = std::string(HBFSIM_TEST_PTXAS) + " -arch=sm_120 " + name + ".ptx -o " + name + ".cubin";
+            CHECK(std::system(command.c_str()) == 0);
+#endif
+            over.fast_wait_each_load = false;
+            const auto now = entry_of(hbfsim::ptx::transform_ptx(over).output_ptx, "pair_kernel");
+            CHECK(now.find(use) < now.find("@%p1 bra"));
+        }
+        // Labels in braces are not visible outside: the wait goes before, for what is
+        // used inside, or for all loads if the block ends inside.
+        for (const bool apart : {false, true}) {
+            auto scoped = request;
+            scoped.fast_wait_each_load = apart;
+            scoped.full_ptx = head + "\t{\n\t.reg .b32 %in;\n\tadd.s32 \t%in, " + (reverse ? "%r2" : "%r1") + ", 1;\n\tmov.b32 \t%r5, %in;\n\t}\n" +
+                              first + second + both + tail;
+            const auto body = entry_of(hbfsim::ptx::transform_ptx(scoped).output_ptx, "pair_kernel");
+            CHECK(body.find(use) < body.find(".reg .b32 %in;") && count(body, use) == (apart ? 2 : 1));
+#if defined(HBFSIM_TEST_PTXAS)
+            std::ofstream("wait_scope.ptx") << hbfsim::ptx::transform_ptx(scoped).output_ptx;
+            CHECK(std::system((std::string(HBFSIM_TEST_PTXAS) + " -arch=sm_120 wait_scope.ptx -o wait_scope.cubin").c_str()) == 0);
+#endif
+        }
+        {
+            auto call = request;
+            call.full_ptx = replaced(head, ".visible .entry", ".func sink(.param .b32 sink_param_0)\n{\n\tret;\n}\n.visible .entry") +
+                            "$join:\n\t{ // callseq 0, 0\n\t.param .b32 param0;\n\tst.param.b32 \t[param0], " + (reverse ? "%r2" : "%r1") +
+                            ";\n\tcall sink, (param0);\n\t} // callseq 0\n" + first + second + both + tail;
+            const auto body = entry_of(hbfsim::ptx::transform_ptx(call).output_ptx, "pair_kernel");
+            CHECK(count(body, use) == 1 && body.find("$join:") < body.find(use) && body.find(use) < body.find("callseq"));
+        }
+        // Writing over the other register waits for that load, too.
+        auto over = request;
+        over.full_ptx = head + first + "\tmov.b32 \t" + (reverse ? "%r1" : "%r2") + ", 5;\n" + second + both + tail;
+        const auto text = entry_of(hbfsim::ptx::transform_ptx(over).output_ptx, "pair_kernel");
+        const auto again = text.find(use, text.find(use) + 1);
+        CHECK(count(text, use) == 2 && again < text.find(", 5;"));
+#if defined(HBFSIM_TEST_PTXAS)
+        for (int kind = 0; kind < 6; ++kind) {
+            auto pool = request;
+            pool.fast_block_frequency = kind == 1;
+            pool.fast_banks = kind == 2 || kind == 4;
+            pool.fast_cache = kind == 3 || kind == 4;
+            pool.fast_uncached = kind == 5;
+            const auto name = "wait_each_" + std::to_string(kind) + (reverse ? "r" : "");
+            const auto made = hbfsim::ptx::transform_ptx(pool);
+            CHECK(made.wait_mode == "wait" && count(entry_of(made.output_ptx, "pair_kernel"), use) == 2);
+            std::ofstream(name + ".ptx") << made.output_ptx;
+            const auto command = std::string(HBFSIM_TEST_PTXAS) + " -arch=sm_120 " + name + ".ptx -o " + name + ".cubin";
+            CHECK(std::system(command.c_str()) == 0);
+        }
+#endif
+    }
+    // The two rules write the same code where they do the same: every use names all
+    // pending loads and no forward branch finds one. The label here has a load behind it only.
+    {
+        const std::string quiet = replaced(replaced(head, "pair_kernel", "quiet_kernel"), "\t.reg .b64", "\t.reg .pred \t%p<4>;\n\t.reg .b64") + both +
+                                  "\tadd.s32 \t%r5, %r1, %r2;\n\tsetp.eq.s32 \t%p1, %r5, 0;\n\t@%p1 bra \t$skip;\n" +
+                                  "\tst.global.u32 \t[%rd2+8], %r5;\n$skip:\n" + tail;
+        auto alone = request_for(quiet);
+        alone.fast_uncached = true;
+        for (int i = 0; i < 2; ++i, alone.fast_uncached = false) {
+            alone.fast_wait_each_load = false;
+            const auto together = hbfsim::ptx::transform_ptx(alone);
+            CHECK(together.load_waits.uses == 1 && together.load_waits.early == 0 && together.load_waits.boundaries == 0);
+            alone.fast_wait_each_load = true;
+            CHECK(hbfsim::ptx::transform_ptx(alone).output_ptx == together.output_ptx);
+        }
+        // Decided for each kernel of a module.
+        const auto body = head + use_a + use_b + both + tail;
+        auto two = request_for(body + quiet.substr(quiet.find(".visible .entry")));
+        two.fast_wait_each_load = true;
+        const auto made = hbfsim::ptx::transform_ptx(two).output_ptx;
+        CHECK(count(entry_of(made, "pair_kernel"), use) == 2 && count(entry_of(made, "quiet_kernel"), use) == 1);
+        CHECK(count(entry_of(made, "quiet_kernel"), "%hbfsim_w_k") == 0);
+    }
+    // The first use inside a loop, and a run of loads that moves together:
+    // its registers wait for both pages the run can touch.
+    std::string loop = head + "$again:\n";
+    for (int i = 0; i < 4; ++i)
+        loop += "\tld.global.u32 \t%r" + std::to_string(10 + i) + ", [%rd1+" + std::to_string(256 * i) + "];\n";
+    loop += "\tld.global.u32 \t%r20, [%rd2];\n\tadd.s32 \t%r21, %r11, 1;\n\tadd.s32 \t%r22, %r20, %r21;\n"
+            "\tadd.s64 \t%rd1, %rd1, 1024;\n\tsetp.lt.s32 \t%p1, %r22, 100;\n\t@%p1 bra \t$again;\n" + tail;
+    loop = replaced(loop, "\t.reg .b64", "\t.reg .pred \t%p<4>;\n\t.reg .b64");
+    auto request = request_for(loop);
+    auto shared = hbfsim::ptx::transform_ptx(request).load_waits;
+    CHECK(shared.uses_in_loop == 1 && shared.early_in_loop == 1 && shared.boundaries == 1);
+    request.fast_wait_each_load = true;
+    shared = hbfsim::ptx::transform_ptx(request).load_waits;
+    // The one boundary is the loop's label, with the loads in front of it.
+    CHECK(shared.uses_in_loop == 2 && shared.boundaries == 1);
+}
+#endif
+
 int main()
 {
     check_view();
@@ -387,6 +560,25 @@ int main()
     std::puts("ptx_wait_transform: no device helper in this build; emission not checked");
     return 0;
 #else
+    check_each_load();
+    {
+        // The claims of a copy group hold the warp back: their time moves the group's
+        // deadline if asked for. Pools that go page by page do it anyway.
+        const std::string moved = "add.u32 %hwx_u, %hwx_nd, %hwx_ex;", spent = "// bookkeeping of the group";
+        auto request = request_for(kPipeline);
+        CHECK(count(entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "pipe_kernel"), moved) == 1);  // the load
+        request.fast_wait_exposed_copies = true;
+        const auto exposed = entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "pipe_kernel");
+        CHECK(count(exposed, moved) == 3 && count(exposed, spent) == 2);
+        request.fast_cache = true;
+        const auto cached = hbfsim::ptx::transform_ptx(request).output_ptx;
+        request.fast_wait_exposed_copies = false;
+        CHECK(cached == hbfsim::ptx::transform_ptx(request).output_ptx);
+#if defined(HBFSIM_TEST_PTXAS)
+        std::ofstream("wait_exposed.ptx") << hbfsim::ptx::transform_ptx([] { auto r = request_for(kPipeline); r.fast_wait_exposed_copies = true; return r; }()).output_ptx;
+        CHECK(std::system((std::string(HBFSIM_TEST_PTXAS) + " -arch=sm_120 wait_exposed.ptx -o wait_exposed.cubin").c_str()) == 0);
+#endif
+    }
     const auto result = hbfsim::ptx::transform_ptx(request_for(kPipeline));
     CHECK(result.modified && result.wait_mode == "wait" && result.consume_refusal.empty());
     CHECK(result.coverage.rewritten_instructions == 4);

@@ -33,6 +33,14 @@
 // therefore fetches what this pass and the next one read of it into the L2 cache
 // while it waits.
 //
+// Loads apart (Options::each_load). The first use of one of several pending loads
+// claims the pages of all of them at once, as without the option: other warps may
+// be waiting for their ready times. It sleeps only for the loads that the use
+// names. The others' deadlines stay in the registers that held their page numbers,
+// until their own first use. Over a forward branch or its label the loads that are
+// still open go on with one deadline (%hbfsim_w_k): the later code does not know
+// which way a lane came. A loop, call, barrier or return still waits for all.
+//
 // Zero-injected runs. HBFSim reports native + (run with waits - run without).
 // Behind an ordinary load, the first warp that reads a page takes the page's
 // turn, and the warps after it look for the ready time it writes, while the
@@ -52,7 +60,9 @@
 // would go on (behind a load: after the data has arrived), the warp's deadlines
 // move by its time. Otherwise the wait would absorb it and the difference of the
 // two runs would come out too small. Behind a copy the data's own latency hides
-// the bookkeeping of a plain pool, and nothing is moved.
+// the bookkeeping of a plain pool, and nothing is moved. That latency is a few hundred
+// ns, the claims of a group can take more. Options::exposed_copies moves the group's
+// deadline by all of their time, as if the native kernel went on at once.
 //
 // Pools (Options). A pool behind a link needs nothing of its own: the queue
 // serves the slower of the stacks and the link, and the round trip is part of
@@ -92,6 +102,9 @@ struct Plan {
     std::uint32_t depth{1};       // commit groups the kernel's waits tell apart (0: it has no copies)
     std::uint32_t copies{0};      // copies in the largest commit group
     std::set<std::size_t> loops;  // lines inside a loop
+    // Branches to a later line and the labels that only such branches reach: a
+    // pending load can stay open over them (Options::each_load).
+    std::set<std::size_t> forward;
     // The kernel's own registers of 32 and 64 bits and the lines between which
     // each holds a value (about right: see Emitter::keep()).
     struct Register {
@@ -111,6 +124,13 @@ struct Plan {
         Place place{Alone};      // Alone: not on neighboring lines, or of more than two pages
     };
     std::map<std::size_t, Stream> streams;
+    // Braces inside the kernel, by the line that opens them. The code of a wait has a
+    // label that the kernel's end jumps back to, which must not stand inside.
+    struct Scope {
+        std::set<std::string> registers;
+        bool ends{false};  // a basic block ends inside
+    };
+    std::map<std::size_t, Scope> scopes;
     bool copies_before_loops{false};
     bool split{false};            // a copy and its commit in different basic blocks
     std::string refusal;          // why the kernel needs another mode
@@ -141,6 +161,8 @@ struct Options {
     bool banks{false};
     bool shared_link{false};  // other clients may use the pool's link
     bool frequency{false};    // the compiler knows .pragma "frequency"
+    bool exposed_copies{false};  // see "Clock" above
+    bool each_load{false};    // the first use of a load waits for that load only
     std::uint32_t keep{0};    // bytes of the kernel's registers that a claim of new pages keeps in local memory
     [[nodiscard]] bool directory() const { return stacks || cache; }
     [[nodiscard]] bool by_page() const { return directory() || flash; }
@@ -171,9 +193,17 @@ public:
     // Before a line that ends_block().
     std::string close_block(std::uint64_t id);
     std::string wait_group(const std::string& native, std::uint32_t newest, bool all, std::uint64_t id);
-    // Before a line that ends the straight-line region or uses a loaded value.
-    std::string settle_loads(std::uint64_t id);
+    // Before a line that ends the straight-line region (no names) or uses the
+    // loaded registers 'used'.
+    std::string settle_loads(std::uint64_t id, const std::set<std::string>& used = {});
     const std::set<std::string>& loaded() const { return loaded_; }
+    // Options::each_load, before a line of Plan::forward: the pending loads' latest
+    // deadline goes on in one register. Then branch_to() for a branch, join() for a label.
+    std::string carry(std::uint64_t id);
+    void branch_to(const std::string& label, bool always);
+    void join(const std::string& label);
+    // Whether a use of 'used' leaves a pending load that it does not need.
+    bool needs_part(const std::set<std::string>& used) const;
     // Before the threads return.
     std::string leave(std::uint64_t id);
     // Before the kernel's closing brace.
@@ -184,14 +214,21 @@ private:
         // the page, what the claim's atomic returned, the page's directory word
         std::string page, state, word;
     };
-    std::string claim(const std::vector<Site>& sites, const std::string& start, bool copies);
+    // apart: sites whose deadlines do not count for the group's, but go into
+    // their page registers (0: none).
+    std::string claim(const std::vector<Site>& sites, const std::string& start, bool copies,
+                      const std::set<std::size_t>& apart = {});
     std::string turn_and_ready(const std::vector<Site>& sites, const std::string& start, bool copies) const;
     std::string page_by_page(const std::vector<Site>& sites, const std::string& start, bool loads) const;
     std::string next_turn(const std::vector<Site>& sites, const std::string& pages, const std::string& start,
                           const std::string& all = {}) const;
+    bool carries() const { return options_.each_load && !plan_.forward.empty(); }
     bool counts_words() const { return plan_.copies != 0 || options_.reads; }
     std::string claim_inputs() const;
-    std::string deadline(bool blocked) const;
+    std::string deadline(bool blocked, const std::vector<std::string>& also = {}) const;
+    std::string wait_held(std::uint64_t id, const std::set<std::string>& used);
+    std::string claim_region(const std::set<std::size_t>& apart, bool data);
+    void close_region();
     std::string account(const std::vector<std::string>& counts) const;
     std::string bank_requests(const std::vector<Site>& sites, std::size_t from, const std::string& start) const;
     std::string bank_ready(const std::vector<Site>& sites, std::size_t k, const std::string& start) const;
@@ -229,6 +266,21 @@ private:
     std::string region_;             // id of the open region of ordinary loads
     std::vector<Site> region_sites_;
     std::set<std::string> loaded_;
+    // The region's sites behind each loaded register, the tests of their values
+    // (as data_), and the first site and registers of a run of loads.
+    std::map<std::string, std::set<std::size_t>> sites_of_;
+    std::vector<std::string> site_data_;
+    std::size_t run_first_{0};
+    std::set<std::string> run_registers_;
+    // Settled loads that no use has waited for yet (Options::each_load).
+    struct Held {
+        std::string deadline, region;
+        std::set<std::string> registers;
+    };
+    std::vector<Held> held_;
+    // Registers whose loads %hbfsim_w_k has the deadline of, here and at labels ahead.
+    std::set<std::string> carried_;
+    std::map<std::string, std::set<std::string>> ahead_;
     std::string data_;               // tests the value of the region's last load (clock_after)
     std::string cold_;
 };

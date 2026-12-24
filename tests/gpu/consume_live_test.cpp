@@ -288,6 +288,39 @@ int main(int argc, char** argv)
             // waves): only the first wave waits, one service in all.
             run_case(f, {"reread", slow, "consume_reread", 4096, 256, ~0u, 0, 16}, L);
             if (ready_mode) {
+                // Two independent loads of pages with different latencies.
+                // Every use waits for its own load. With
+                // HBFSIM_FAST_LOAD_WAIT=together the first use of either waits
+                // for both, and a branch between the loads puts one read
+                // behind the other.
+                const bool each = hbfsim::fast_impl::each_load_from_environment();
+                const auto stamps = [&](const char* kernel, std::vector<std::uint64_t> latency, std::vector<void*> args) {
+                    (void)f.configure({1'000'000, 1'536'000'000'000ULL}, false, fs::Mode::Apply, {{0, kDataPages}},
+                                      LatencyTable{0, std::move(latency)});
+                    (void)f.launch(RunMode::Apply, kernel, 1, 32, args);
+                    const auto l = f.launch(RunMode::Apply, kernel, 1, 32, args);
+                    expect(l.record.pages == 2, std::string(kernel) + ": two pages");
+                    std::printf("%s: first use %u ns, second %u ns\n", kernel, l.out[0], l.out[31]);
+                    return std::pair{l.out[0] / 1000.0, l.out[31] / 1000.0};
+                };
+                std::vector<void*> args{&f.data, &f.out};
+                for (const bool reverse : {false, true}) {
+                    const auto* kernel = reverse ? "consume_two_reverse" : "consume_two";
+                    const std::vector<std::uint64_t> quick_first = reverse ? std::vector<std::uint64_t>{300'000, 50'000}
+                                                                           : std::vector<std::uint64_t>{50'000, 300'000};
+                    auto [first, second] = stamps(kernel, quick_first, args);
+                    expect(each ? first >= 48 && first <= 80 : first >= 295, std::string(kernel) + ": the first use waits for " +
+                               (each ? "its own load" : "both loads"));
+                    expect(second >= 295 && second <= 330, std::string(kernel) + ": the second use waits for the slow load");
+                    std::tie(first, second) = stamps(kernel, {quick_first[1], quick_first[0]}, args);
+                    expect(first >= 295 && second <= 330, std::string(kernel) + ": the slow load first");
+                }
+                unsigned both = 1;
+                const auto [first, second] = stamps("consume_two_branch", {200'000, 200'000}, {&f.data, &both, &f.out});
+                expect(first >= 195 && (each ? second >= 195 && second <= 230 : second >= 395),
+                       each ? "a branch leaves the reads side by side" : "a branch waits for the read before it");
+            }
+            if (ready_mode) {
                 // Warps whose lanes wait for different claims must not lose
                 // each other (a warp that does hangs the launch).
                 unsigned steps = 64;

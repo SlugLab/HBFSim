@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,6 +58,14 @@ struct TransformRequest {
     // access accounting. It costs an instruction or two per load, so a run that
     // does not ask for the accounting leaves it out.
     bool fast_access_count{false};
+    // With fast_wait: an ordinary load is waited for at the first use of its
+    // own registers, and a forward branch waits for none. A run sets it unless
+    // HBFSIM_FAST_LOAD_WAIT=together. Off: the first use of any pending load
+    // waits for all of them, and so does every label and branch.
+    bool fast_wait_each_load{false};
+    // With fast_wait, on a pool with one queue: the deadline of a commit group moves
+    // by the time that its claims hold the warp back, as with every other pool.
+    bool fast_wait_exposed_copies{false};
     // Optional launch metadata for to_patch_kernel, from the Triton cache.
     std::uint32_t triton_shared_bytes{0};
     // Default mode only. Explicit timing choices never take the automatic path.
@@ -145,6 +154,18 @@ struct TransformResult {
     // Calls replaced by the body of a function that reads global memory
     // (src/ptxpass_hbf/inline_calls.hpp).
     std::size_t inlined_calls{0};
+    // fast_wait: the points that settle ordinary loads. uses: at the first use
+    // of a loaded register; early: those with a pending load that the use does
+    // not name; boundaries: before a label, branch, barrier or return. The
+    // *_in_loop numbers count the ones inside a loop.
+    struct LoadWaits {
+        std::size_t uses{0}, early{0}, boundaries{0};
+        std::size_t uses_in_loop{0}, early_in_loop{0}, boundaries_in_loop{0};
+    } load_waits;
+    // Kernels in which fast_wait_each_load changes a wait: a use has a pending load
+    // that it does not name, or a forward branch or its label finds one. The others
+    // are written as without the option.
+    std::set<std::string> waits_apart;
 };
 
 TransformResult transform_ptx(const TransformRequest& request);

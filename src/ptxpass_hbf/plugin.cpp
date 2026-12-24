@@ -457,6 +457,8 @@ extern "C" int process_input(const char* input, int length, char* output)
             request.fast_wait_or_slack=consume.automatic;
             if (request.fast_wait) request.fast_page_shift=hbfsim::fast_impl::page_shift_from_environment();
             request.fast_access_count=request.fast_wait && hbfsim::fast_impl::access_count_from_environment();
+            request.fast_wait_each_load=request.fast_wait && hbfsim::fast_impl::each_load_from_environment();
+            request.fast_wait_exposed_copies=request.fast_wait && hbfsim::fast_impl::exposed_copies_from_environment();
             if (request.fast_wait) {
                 request.triton_shared_bytes = request_json.value("triton_shared_bytes", 0U);
             }
@@ -660,6 +662,8 @@ extern "C" int process_input(const char* input, int length, char* output)
             }
         }
         if (!transformed.wait_mode.empty()) manifest["fast_wait"]=transformed.wait_mode;
+        if (transformed.wait_mode=="wait") manifest["fast_load_wait"]=request.fast_wait_each_load ? "each" : "together";
+        if (request.fast_wait_exposed_copies && transformed.wait_mode=="wait") manifest["fast_copy_claims"]="exposed";
         if (!transformed.consume_refusal.empty()) manifest["fast_wait_reason"]=transformed.consume_refusal;
         if (transformed.inlined_calls != 0) manifest["fast_inlined_calls"]=transformed.inlined_calls;
         manifest.update(future_fields);

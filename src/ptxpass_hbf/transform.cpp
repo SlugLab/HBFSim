@@ -890,12 +890,19 @@ bool names_register(const std::string& line, const std::string& reg)
     return false;
 }
 
-// Whether pending ordinary loads must be waited for before this line.
-bool consume_flushes(const std::string& line, const std::set<std::string>& pending)
+// A line behind which nothing is known about pending ordinary loads: a label,
+// branch, call, barrier, fence or a wait for copies.
+bool ends_loads(const std::string& line)
 {
     static const std::regex boundary(
         R"(^\s*[$A-Za-z_][A-Za-z0-9_$]*:|(^|[\s;}])(@!?%[A-Za-z0-9_$]+\s+)?(bra|ret|exit|call|bar|barrier|membar|fence|cp\.async\.wait_group|cp\.async\.wait_all)\b)");
-    if (std::regex_search(line, boundary)) return true;
+    return std::regex_search(line, boundary);
+}
+
+// Whether pending ordinary loads must be waited for before this line.
+bool consume_flushes(const std::string& line, const std::set<std::string>& pending)
+{
+    if (ends_loads(line)) return true;
     for (const auto& reg : pending) {
         if (names_register(line, reg)) return true;
     }
@@ -1867,6 +1874,14 @@ TransformResult transform_ptx(const TransformRequest& request)
             return transform_ptx(other);
         }
     }
+    std::set<std::string> waits_apart;
+    if (request.fast_wait && request.fast_wait_each_load) {
+        auto other = request;
+        other.fast_wait_each_load = false;
+        auto together = transform_ptx(other);
+        if (together.waits_apart.empty()) return together;
+        waits_apart = std::move(together.waits_apart);
+    }
     if (request.fast_consume) {
         // Copies whose completion the pass cannot place a wait at (mbarrier
         // completion, bulk copies, predicated commit/wait): plain settle.
@@ -2016,8 +2031,42 @@ TransformResult transform_ptx(const TransformRequest& request)
                 static const std::regex every(R"(^\s*cp\.async\.wait_all\s*;)");
                 waiter.at_line(source_line);
                 if (wait::ends_block(line)) output << waiter.close_block(++scratch_id);
-                if (!waiter.loaded().empty() && consume_flushes(line, waiter.loaded())) {
-                    output << waiter.settle_loads(++scratch_id);
+                static const std::regex way(R"(^\s*(@\S+\s+)?(?:bra(?:\.uni)?\s+([$A-Za-z_][\w$]*)\s*;|([$A-Za-z_][\w$]*):)\s*$)");
+                std::smatch forward;
+                const bool carries = wait_plans[function_name].forward.contains(source_line) && std::regex_search(line, forward, way);
+                if (carries && !waiter.loaded().empty()) result.waits_apart.insert(function_name);
+                if (carries && waits_apart.contains(function_name)) {
+                    output << waiter.carry(++scratch_id);
+                    if (forward[3].matched) waiter.join(forward[3]);
+                    else waiter.branch_to(forward[2], !forward[1].matched);
+                } else if (std::set<std::string> used; !waiter.loaded().empty() && [&] {
+                               const auto& scopes = wait_plans[function_name].scopes;
+                               if (const auto scope = scopes.find(source_line); scope != scopes.end()) {
+                                   if (scope->second.ends) return true;
+                                   for (const auto& reg : waiter.loaded())
+                                       if (scope->second.registers.contains(reg)) used.insert(reg);
+                                   return !used.empty();
+                               }
+                               if (!consume_flushes(line, waiter.loaded())) return false;
+                               if (ends_loads(line)) return true;
+                               for (const auto& reg : waiter.loaded())
+                                   if (names_register(line, reg)) used.insert(reg);
+                               return true;
+                           }()) {
+                    auto& n = result.load_waits;
+                    const std::size_t looped = wait_plans[function_name].loops.contains(source_line) ? 1 : 0;
+                    if (used.empty()) {
+                        ++n.boundaries;
+                        n.boundaries_in_loop += looped;
+                    } else {
+                        const std::size_t part = waiter.needs_part(used) ? 1 : 0;
+                        if (part != 0) result.waits_apart.insert(function_name);
+                        ++n.uses;
+                        n.uses_in_loop += looped;
+                        n.early += part;
+                        n.early_in_loop += part * looped;
+                    }
+                    output << waiter.settle_loads(++scratch_id, used);
                 }
                 std::smatch match;
                 if (std::regex_search(line, commit)) {
@@ -2550,6 +2599,8 @@ TransformResult transform_ptx(const TransformRequest& request)
                                         .banks = request.fast_banks && !request.fast_flash && !request.fast_uncached,
                                         .shared_link = request.fast_shared_link || request.fast_cache,
                                         .frequency = request.fast_block_frequency,
+                                        .exposed_copies = request.fast_wait_exposed_copies,
+                                        .each_load = waits_apart.contains(function_name),
                                         // More of them cost short launches more
                                         // than they save the long ones.
                                         .keep = entry_is_tight ? 32U : 0U});

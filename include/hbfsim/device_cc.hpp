@@ -117,4 +117,20 @@ inline bool block_frequency_from_environment()
     return std::getline(file, line) && compiles_block_frequency(line);
 }
 
+// An ordinary load is waited for at the first use of its own value
+// (TransformRequest::fast_wait_each_load). HBFSIM_FAST_LOAD_WAIT=together: the
+// first use of any pending load waits for all of them, and so does a branch.
+inline bool each_load_from_environment()
+{
+    const char* value = std::getenv("HBFSIM_FAST_LOAD_WAIT");
+    return value == nullptr || std::string_view{value} != "together";
+}
+
+// HBFSIM_FAST_COPY_CLAIMS=exposed: TransformRequest::fast_wait_exposed_copies.
+inline bool exposed_copies_from_environment()
+{
+    const char* value = std::getenv("HBFSIM_FAST_COPY_CLAIMS");
+    return value != nullptr && std::string_view{value} == "exposed";
+}
+
 }  // namespace hbfsim::fast_impl

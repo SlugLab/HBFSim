@@ -385,6 +385,9 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
     std::map<std::string, std::size_t> labels;
     std::vector<std::size_t> loads, copy_lines;
     std::vector<std::pair<std::size_t, std::size_t>> spans;  // loops: first and last line
+    std::vector<std::pair<std::size_t, std::string>> branches;
+    bool indexed = false;                                    // a branch over a table of labels
+    std::size_t scope = 0;                                   // the line that opened a brace inside the kernel
     std::map<std::string, std::uint32_t> families;           // register name prefix: bytes
     std::map<std::string, Plan::Register> values;
     std::map<std::string, bool> used_first;
@@ -421,6 +424,8 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
             loads.clear();
             copy_lines.clear();
             spans.clear();
+            branches.clear();
+            indexed = false;
             families.clear();
             values.clear();
             used_first.clear();
@@ -471,12 +476,21 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
                     value.lines.push_back(number);
                 }
             }
+            static const std::regex brace(R"(^\s*\{)"), sync(R"((^|[\s;}])(bar|barrier|membar|fence)\b|cp\.async\.wait_)");
+            if (depth == 1) scope = std::regex_search(line, brace) ? number : 0;
+            if (scope != 0) {
+                auto& inside = plan.scopes[scope];
+                for (const auto& name : registers(line)) inside.registers.insert(name);
+                inside.ends = inside.ends || ends_block(line) || std::regex_search(line, sync);
+            }
             if (copies != 0 && ends_block(line)) {
                 plan.split = true;
                 copies = 0;
             }
             if (ends_block(line)) close_run(plan);
+            indexed = indexed || line.find("brx") != std::string::npos;
             if (std::regex_search(line, m, branch)) {
+                branches.emplace_back(number, m[1]);
                 if (const auto to = labels.find(m[1]); to != labels.end()) {
                     for (auto i = to->second; i <= number; ++i) plan.loops.insert(i);
                     spans.emplace_back(to->second, number);
@@ -491,6 +505,16 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
                 if (entry) {
                     auto& plan = plans[name];
                     if (plan.copies == 0) plan.depth = 0;
+                    if (!indexed) {
+                        const auto head = [&](std::size_t l) {
+                            return std::any_of(spans.begin(), spans.end(), [&](const auto& s) { return s.first == l; });
+                        };
+                        for (const auto& [text, line] : labels) if (!head(line)) plan.forward.insert(line);
+                        for (const auto& [at, to] : branches) {
+                            const auto target = labels.find(to);
+                            if (target != labels.end() && target->second > at && !head(target->second)) plan.forward.insert(at);
+                        }
+                    }
                     for (const auto& [text, line] : labels) {
                         std::set<std::size_t> heads;  // a loop with several ways back is one
                         for (const auto& [first, last] : spans) {
@@ -602,6 +626,7 @@ std::string Emitter::prologue()
     }
     if (plan_.split) code += ".reg .b32 %hbfsim_w_o;\nmov.b32 %hbfsim_w_o, 0;\n";
     if (plan_.loop_loads) code += ".reg .b32 %hbfsim_w_l;\nmov.b32 %hbfsim_w_l, -1;\n";
+    if (carries()) code += ".reg .b32 %hbfsim_w_k;\nmov.b32 %hbfsim_w_k, 0;\n";
     for (std::uint32_t i = 0; i < plan_.depth; ++i) code += "mov.b32 " + queue(i) + ", 0;\n";
     for (std::uint32_t i = 0; i < plan_.copies; ++i) code += "mov.b32 %hbfsim_w_p" + text(i) + ", -1;\nmov.b32 %hbfsim_w_d" + text(i) + ", 0;\n";
     if (options_.keep != 0) code += ".local .align 8 .b8 __hbfsim_kept[" + text(options_.keep) + "];\n";
@@ -646,6 +671,11 @@ std::string Emitter::prologue()
     region_.clear();
     region_sites_.clear();
     loaded_.clear();
+    sites_of_.clear();
+    site_data_.clear();
+    held_.clear();
+    carried_.clear();
+    ahead_.clear();
     cold_.clear();
     return body(code, "0");
 }
@@ -736,7 +766,8 @@ std::string Emitter::first_copy(const PtxMemoryOp& op) const
 // in ready units and start is worked out when the queue needs it. copies: the
 // sites are those of a commit group. %hwx_ex adds up how long bookkeeping that runs without
 // waits, too, has blocked the warp (see the header).
-std::string Emitter::claim(const std::vector<Site>& sites, const std::string& start, bool copies)
+std::string Emitter::claim(const std::vector<Site>& sites, const std::string& start, bool copies,
+                           const std::set<std::size_t>& apart)
 {
     const auto lo = [](std::size_t k) { return "%hwx_lo" + text(k); };
     const auto hi = [](std::size_t k) { return "%hwx_hi" + text(k); };
@@ -828,16 +859,35 @@ std::string Emitter::claim(const std::vector<Site>& sites, const std::string& st
                 "sub.u32 %hwx_u, " + lo(k) + ", %hwx_now;\n"
                 "shl.b32 %hwx_u, %hwx_u, 1;\n"
                 "shr.s32 %hwx_u, %hwx_u, 1;\n"
-                "setp.lt.and.s32 %hwx_p, " + lo(k) + ", 0, %hwx_h;\n"
-                "@%hwx_p max.s32 %hwx_r, %hwx_r, %hwx_u;\n";
+                "setp.lt.and.s32 %hwx_p, " + lo(k) + ", 0, %hwx_h;\n";
+        if (!apart.contains(k)) {
+            code += "@%hwx_p max.s32 %hwx_r, %hwx_r, %hwx_u;\n";
+            continue;
+        }
+        // Its page number is not needed any more.
+        code += "mov.u32 %hwx_w, 0;\n"
+                "@%hwx_p max.s32 %hwx_w, %hwx_w, %hwx_u;\n"
+                "redux.sync.max.s32 %hwx_w, %hwx_w, %hwx_am;\n"
+                "setp.gt.s32 %hwx_p, %hwx_w, 0;\n"
+                "add.u32 %hwx_u, %hwx_now, %hwx_w;\n"
+                "or.b32 %hwx_u, %hwx_u, " + text(fs::kReadyFlag) + ";\n"
+                "selp.b32 " + sites[k].page + ", %hwx_u, 0, %hwx_p;\n";
     }
-    return code + deadline(options_.by_page() || !copies) + (copies ? "" : "$L__hbfsim_wze_@n@:\n");
+    std::vector<std::string> pages;
+    for (const auto k : apart) pages.push_back(sites[k].page);
+    const bool exposed = options_.exposed_copies && copies && !options_.by_page();
+    if (exposed) code += "// bookkeeping of the group\n" + clock("%hwx_ex") + "sub.u32 %hwx_ex, %hwx_ex, %hwx_now;\n";
+    code += deadline(options_.by_page() || !copies || exposed, pages) + (copies ? "" : "$L__hbfsim_wze_@n@:\n");
+    // A run without waits left the claims out.
+    for (const auto& page : pages) code += "@%hwx_zr mov.u32 " + page + ", 0;\n";
+    return code;
 }
 
 // %hwx_nd = the deadline %hwx_r ready units after %hwx_now (0 or less: none).
 // The warp's lanes go on together: they share the latest ready time.
-// blocked: the warp's deadlines move by %hwx_ex (see the header).
-std::string Emitter::deadline(bool blocked) const
+// blocked: the warp's deadlines move by %hwx_ex (see the header). also: more
+// registers with deadlines.
+std::string Emitter::deadline(bool blocked, const std::vector<std::string>& also) const
 {
     std::string code = "redux.sync.max.s32 %hwx_r, %hwx_r, %hwx_am;\n" +
                        view("u32", "%hwx_u", offsetof(fs::WaitView, zero_injected)) +
@@ -851,6 +901,11 @@ std::string Emitter::deadline(bool blocked) const
     std::vector<std::string> open{"%hwx_nd"};
     for (std::uint32_t i = 0; i < plan_.depth; ++i) open.push_back(queue(i));
     if (plan_.split) open.push_back("%hbfsim_w_o");
+    open.insert(open.end(), also.begin(), also.end());
+    // Where the region of a held load had nothing to wait for, its register is
+    // not a deadline and wait_held() does not look at it.
+    for (const auto& held : held_) open.push_back(held.deadline);
+    if (carries()) open.push_back("%hbfsim_w_k");
     for (const auto& deadline : open) {
         code += "setp.ne.u32 %hwx_p, " + deadline + ", 0;\n"
                 "add.u32 %hwx_u, " + deadline + ", %hwx_ex;\n"
@@ -1440,6 +1495,7 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
     if (stream.place == Plan::Stream::Inside && !options_.reads) {
         // Its page is the first or the last load's.
         loaded_.insert(destinations.begin(), destinations.end());
+        run_registers_.insert(destinations.begin(), destinations.end());
         return native + "\n" +
                (count_ ? "{\n.reg .b64 %hwx_t;\n.reg .b32 %hwx_n;\n" + page_of(op, "%hwx_n", shift_) +
                              count_access(op, "%hwx_n") + "}\n"
@@ -1463,7 +1519,10 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
                              "setp.lt.u32 %hwx_c, " + site.page + ", %hbfsim_w_pages;\n" + guard(op, "%hwx_c") +
                              (in_loop && !options_.reads
                                   ? "setp.ne.and.u32 %hwx_c, " + site.page + ", %hbfsim_w_l, %hwx_c;\n"
-                                  : std::string{});
+                                  : std::string{}) +
+                             // From here on: whether the lane's load is a request.
+                             (options_.reads && options_.each_load ? "@!%hwx_c mov.u32 " + site.page + ", 0;\n"
+                                                                   : std::string{});
     std::string code = in_loop && !options_.reads ? "mov.u32 %hbfsim_w_l, " + site.page + ";\n" : std::string{};
     // %hwl_t: when the region's first page was read (ready units; 0: none).
     code += "setp.ne.u32 %hwx_p, %hwl_t" + region_ + ", 0;\n"
@@ -1472,7 +1531,8 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
             "@!%hwx_p cvt.u32.u64 %hwl_t" + region_ + ", %hwx_x;\n"
             "or.b32 %hwl_t" + region_ + ", %hwl_t" + region_ + ", 1;\n"
             "activemask.b32 %hwx_am;\n" + claim_inputs() +
-            (options_.reads ? request(op, site.page, "%hwl_b" + region_)
+            (options_.reads ? request(op, site.page, "%hwl_b" + region_) +
+                                  (options_.each_load ? "selp.b32 " + site.page + ", 1, 0, %hwx_h;\n" : std::string{})
                             : "setp.eq.u32 %hwx_h, %hwx_u, %hwx_u;\n" + issue(site.page, site.state) +
                                   (in_loop ? read_ahead(op, stream.bytes) : std::string{}));
     if (!before) out += native + "\n";
@@ -1481,6 +1541,17 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
     if (before) out += native + "\n";
     region_sites_.push_back(site);
     loaded_.insert(destinations.begin(), destinations.end());
+    const auto index = region_sites_.size() - 1;
+    for (const auto& reg : destinations) sites_of_[reg] = {index};
+    if (stream.place == Plan::Stream::First) {
+        run_first_ = index;
+        run_registers_ = {destinations.begin(), destinations.end()};
+    } else if (stream.place == Plan::Stream::Last && !options_.reads) {
+        // The run's loads read the pages of its first and its last one.
+        run_registers_.insert(destinations.begin(), destinations.end());
+        for (const auto& reg : run_registers_) sites_of_[reg] = {run_first_, index};
+        run_registers_.clear();
+    }
     // The region's last load tells when its data has arrived.
     const auto width = destinations.empty()    ? 0U
                        : destination_bits != 0 ? static_cast<std::uint32_t>(destination_bits) / 8
@@ -1488,6 +1559,7 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
     data_ = width == 4   ? "setp.eq.b32 %hwx_p, " + destinations[0] + ", 0x9E3779B9;\n"
             : width == 8 ? "setp.eq.b64 %hwx_p, " + destinations[0] + ", 0x9E3779B97F4A7C15;\n"
                          : std::string{};
+    site_data_.push_back(data_);
     return out;
 }
 
@@ -1509,31 +1581,154 @@ std::string Emitter::read_ahead(const PtxMemoryOp& op, std::uint32_t pass_bytes)
            "@%hwx_h prefetch.global.L2 [%hwx_y];\n";
 }
 
-std::string Emitter::settle_loads(std::uint64_t id)
+bool Emitter::needs_part(const std::set<std::string>& used) const
 {
-    if (region_sites_.empty()) return {};
-    const std::string code = "mov.u32 %hwx_nd, 0;\n"
-                             "mov.u32 %hwx_now, %hwl_t" + region_ + ";\n"
-                             "activemask.b32 %hwx_am;\n" + claim_inputs() +
-                             view("u32", "%hwx_u", offsetof(fs::WaitView, zero_injected)) +
-                             "setp.ne.u32 %hwx_zr, %hwx_u, 0;\n" +
-                             // From here on, only the claims hold the warp back.
-                             (data_.empty() || options_.reads
-                                  ? std::string{}
-                                  : skip_if_zero("$L__hbfsim_wzd_@n@") + clock_after("%hwx_de", data_, "%hwx_now", "wzf") +
-                                        "$L__hbfsim_wzd_@n@:\n") +
-                             (options_.reads ? served("%hwl_b" + region_, "%hwx_t0", false)
-                                             : claim(region_sites_, "%hwx_t0", false)) +
-                             "setp.eq.u32 %hwx_c, %hwx_nd, 0;\n"
-                             "@%hwx_c bra $L__hbfsim_wd_@n@;\n" + sleep();
-    const auto out = body("{ // HBFSim FAST wait: use @n@\n.reg .pred %hwx_c;\n", text(id)) +
-                     branch_out("setp.ne.u32 %hwx_c, %hwl_t" + region_ + ", 0;\n", code, id) +
-                     body("}\n$L__hbfsim_wb_@n@:\n", text(id));
+    std::set<std::size_t> sites;
+    for (const auto& reg : used) {
+        if (const auto at = sites_of_.find(reg); at != sites_of_.end()) sites.insert(at->second.begin(), at->second.end());
+    }
+    return sites.size() < region_sites_.size();
+}
+
+// The rest of the wait for loads whose pages an earlier use, or a branch, has claimed.
+std::string Emitter::wait_held(std::uint64_t id, const std::set<std::string>& used)
+{
+    const auto now = [&](const std::set<std::string>& registers) {
+        return used.empty() || std::any_of(used.begin(), used.end(), [&](const auto& reg) { return registers.contains(reg); });
+    };
+    std::string open, code = "mov.u32 %hwx_nd, 0;\n";
+    std::set<std::string> regions;
+    std::erase_if(held_, [&](const Held& held) {
+        if (!now(held.registers)) return false;
+        regions.insert(held.region);
+        code += "setp.ne.u32 %hwx_p, %hwl_t" + held.region + ", 0;\n"
+                "selp.b32 %hwx_w, " + held.deadline + ", 0, %hwx_p;\n" + later("%hwx_nd", "%hwx_w");
+        return true;
+    });
+    for (const auto& region : regions) open += "or.b32 %hwx_u, %hwx_u, %hwl_t" + region + ";\n";
+    if (!carried_.empty() && now(carried_)) {
+        open += "or.b32 %hwx_u, %hwx_u, %hbfsim_w_k;\n";
+        code += later("%hwx_nd", "%hbfsim_w_k") + "mov.b32 %hbfsim_w_k, 0;\n";
+        carried_.clear();
+    }
+    if (open.empty()) return {};
+    return body("{ // HBFSim FAST wait: use @n@\n.reg .b32 %hwx_u;\n.reg .pred %hwx_c;\n", text(id)) +
+           branch_out("mov.b32 %hwx_u, 0;\n" + open + "setp.ne.u32 %hwx_c, %hwx_u, 0;\n",
+                      code + "setp.eq.u32 %hwx_c, %hwx_nd, 0;\n@%hwx_c bra $L__hbfsim_wd_@n@;\n" + sleep(), id) +
+           body("}\n$L__hbfsim_wb_@n@:\n", text(id));
+}
+
+// Claims of the region's pages; the latest deadline of the sites not in 'apart' is
+// in %hwx_nd (0: none), the others' are in their page registers. data: first wait
+// for the value of the last load that is not apart.
+std::string Emitter::claim_region(const std::set<std::size_t>& apart, bool data)
+{
+    data_.clear();
+    for (auto k = region_sites_.size(); data && k-- > 0;) {
+        if (!apart.contains(k)) { data_ = site_data_[k]; break; }
+    }
+    // With options_.reads the region has one deadline. A load that made no
+    // request (its page register is 0) needs none of it.
+    std::string split;
+    if (options_.reads && !apart.empty()) {
+        split = "mov.u32 %hwx_w, 0;\n";
+        for (std::size_t k = 0; k < region_sites_.size(); ++k) {
+            const auto& page = region_sites_[k].page;
+            split += apart.contains(k) ? "redux.sync.max.u32 %hwx_u, " + page + ", %hwx_am;\n"
+                                         "setp.ne.u32 %hwx_p, %hwx_u, 0;\n"
+                                         "selp.b32 " + page + ", %hwx_nd, 0, %hwx_p;\n"
+                                       : "max.u32 %hwx_w, %hwx_w, " + page + ";\n";
+        }
+        split += "redux.sync.max.u32 %hwx_w, %hwx_w, %hwx_am;\n"
+                 "setp.eq.u32 %hwx_p, %hwx_w, 0;\n"
+                 "@%hwx_p mov.u32 %hwx_nd, 0;\n";
+    }
+    return "mov.u32 %hwx_nd, 0;\n"
+           "mov.u32 %hwx_now, %hwl_t" + region_ + ";\n"
+           "activemask.b32 %hwx_am;\n" + claim_inputs() +
+           view("u32", "%hwx_u", offsetof(fs::WaitView, zero_injected)) +
+           "setp.ne.u32 %hwx_zr, %hwx_u, 0;\n" +
+           // From here on, only the claims hold the warp back.
+           (data_.empty() || options_.reads
+                ? std::string{}
+                : skip_if_zero("$L__hbfsim_wzd_@n@") + clock_after("%hwx_de", data_, "%hwx_now", "wzf") +
+                      "$L__hbfsim_wzd_@n@:\n") +
+           (options_.reads ? served("%hwl_b" + region_, "%hwx_t0", false) + split
+                           : claim(region_sites_, "%hwx_t0", false, apart));
+}
+
+std::string Emitter::settle_loads(std::uint64_t id, const std::set<std::string>& used)
+{
+    // Sites whose loads this use does not name.
+    std::set<std::size_t> apart;
+    std::string out;
+    if (options_.each_load) {
+        out = wait_held(id + 2'000'000'000ULL, used);
+        if (!used.empty()) {
+            for (std::size_t k = 0; k < region_sites_.size(); ++k) apart.insert(k);
+            for (const auto& reg : used) {
+                if (const auto at = sites_of_.find(reg); at != sites_of_.end()) for (const auto k : at->second) apart.erase(k);
+            }
+        }
+    }
+    if (apart.size() < region_sites_.size()) {
+        const std::string code = claim_region(apart, true) +
+                                 "setp.eq.u32 %hwx_c, %hwx_nd, 0;\n"
+                                 "@%hwx_c bra $L__hbfsim_wd_@n@;\n" + sleep();
+        out += body("{ // HBFSim FAST wait: use @n@\n.reg .pred %hwx_c;\n", text(id)) +
+               branch_out("setp.ne.u32 %hwx_c, %hwl_t" + region_ + ", 0;\n", code, id) +
+               body("}\n$L__hbfsim_wb_@n@:\n", text(id));
+        for (const auto k : apart) {
+            Held held{region_sites_[k].page, region_, {}};
+            for (const auto& [reg, sites] : sites_of_) if (sites.contains(k)) held.registers.insert(reg);
+            held_.push_back(std::move(held));
+        }
+        close_region();
+    }
+    loaded_ = carried_;
+    for (const auto& held : held_) loaded_.insert(held.registers.begin(), held.registers.end());
+    for (const auto& [reg, sites] : sites_of_) loaded_.insert(reg);
+    return out;
+}
+
+void Emitter::close_region()
+{
     region_sites_.clear();
     region_.clear();
-    loaded_.clear();
+    sites_of_.clear();
+    site_data_.clear();
     data_.clear();
+}
+
+std::string Emitter::carry(std::uint64_t id)
+{
+    std::string out;
+    const auto block = [&](const std::string& test, const std::string& code, std::uint64_t n) {
+        return body("{ // HBFSim FAST wait: carry @n@\n.reg .pred %hwx_c;\n", text(n)) +
+               branch_out("setp.ne.u32 %hwx_c, %hwl_t" + test + ", 0;\n", code, n) + body("}\n$L__hbfsim_wb_@n@:\n", text(n));
+    };
+    if (!region_sites_.empty()) out += block(region_, claim_region({}, false) + later("%hbfsim_w_k", "%hwx_nd"), id);
+    std::map<std::string, std::string> held;
+    for (const auto& h : held_) held[h.region] += later("%hbfsim_w_k", h.deadline);
+    for (std::uint64_t n = id + 3'000'000'000ULL; const auto& [region, code] : held) out += block(region, code, n += 1'000'000'000ULL);
+    carried_ = loaded_;
+    held_.clear();
+    close_region();
     return out;
+}
+
+void Emitter::branch_to(const std::string& label, bool always)
+{
+    ahead_[label].insert(carried_.begin(), carried_.end());
+    if (!always) return;
+    carried_.clear();
+    loaded_.clear();
+}
+
+void Emitter::join(const std::string& label)
+{
+    if (const auto at = ahead_.find(label); at != ahead_.end()) carried_.insert(at->second.begin(), at->second.end());
+    loaded_ = carried_;
 }
 
 // The code that branch_out() set aside, for the end of the kernel.

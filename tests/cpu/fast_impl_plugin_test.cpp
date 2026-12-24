@@ -74,8 +74,9 @@ Outcome transform(Process process, const char* impl, const char* profile,
 }
 
 // Two independent base registers, neither a pointer chain nor a gathered
-// stream. A read or overwrite of either result, or a control-flow boundary,
-// settles both pending pages together. The second use has no separate wait.
+// stream. HBFSIM_FAST_LOAD_WAIT=together: a read or overwrite of either result, or
+// a control-flow boundary, settles both pending pages together. The second use has
+// no separate wait. By default each use has its own, and a forward branch has none.
 void check_pending_loads(Process process, const std::string& profile, const std::string& manifest)
 {
     const std::string load_a = "ld.global.u32 %r1, [%rd1];";
@@ -93,7 +94,19 @@ void check_pending_loads(Process process, const std::string& profile, const std:
             input.erase(input.find("ld.global.u32"));
             input += load_a + "\n" + load_b + "\n" + independent + "\n" + boundary +
                      first + "\n" + second + "\nst.global.u32 [%rd2], %r0;\nret;\n}\n";
+            const auto apart = transform(process, "settle", profile.c_str(), manifest, input);
+            const auto own = apart.ptx.substr(apart.ptx.find(".entry choice_kernel"));
+            const auto one = own.find(wait), two = own.find(wait, one + 1);
+            CHECK(one < own.find(first));
+            if (boundary.find("$join") == std::string::npos) {
+                CHECK(two != std::string::npos && own.find(wait, two + 1) == std::string::npos && two < own.find(second));
+            } else {
+                // The deadlines go over the branch as one.
+                CHECK(own.find("$join:") < one && two == std::string::npos);
+            }
+            setenv("HBFSIM_FAST_LOAD_WAIT", "together", 1);
             const auto o = transform(process, "settle", profile.c_str(), manifest, input);
+            unsetenv("HBFSIM_FAST_LOAD_WAIT");
             CHECK(o.manifest.value("fast_wait", "") == "wait" && !o.manifest.contains("fast_wait_reason"));
             CHECK(o.manifest.value("fast_cache", false) && o.manifest.value("fast_banks", false));
             const auto body = o.ptx.substr(o.ptx.find(".entry choice_kernel"));
@@ -239,6 +252,25 @@ int main(int argc, char** argv)
     CHECK(o.manifest.value("fast_access_count", false));
     CHECK(o.ptx.find(", __hbfsim_access_accounting_by_sm;") != std::string::npos);
     unsetenv("HBFSIM_FAST_ACCESS_COUNT");
+    // Every ordinary load has a wait of its own, unless one wait for all of them is asked for.
+    o = transform(process, nullptr, a3.c_str(), manifest);
+    CHECK(o.manifest.value("fast_load_wait", "") == "each");
+    const auto each = o.ptx;
+    for (const char* own : {"each", ""}) {
+        setenv("HBFSIM_FAST_LOAD_WAIT", own, 1);
+        o = transform(process, nullptr, a3.c_str(), manifest);
+        CHECK(o.manifest.value("fast_wait", "") == "wait" && o.manifest.value("fast_load_wait", "") == "each");
+        CHECK(o.ptx == each);
+    }
+    setenv("HBFSIM_FAST_LOAD_WAIT", "together", 1);
+    o = transform(process, nullptr, a3.c_str(), manifest);
+    CHECK(o.manifest.value("fast_wait", "") == "wait" && o.manifest.value("fast_load_wait", "") == "together");
+    unsetenv("HBFSIM_FAST_LOAD_WAIT");
+    CHECK(!o.manifest.contains("fast_copy_claims"));
+    setenv("HBFSIM_FAST_COPY_CLAIMS", "exposed", 1);
+    o = transform(process, nullptr, a3.c_str(), manifest);
+    CHECK(o.manifest.value("fast_copy_claims", "") == "exposed");
+    unsetenv("HBFSIM_FAST_COPY_CLAIMS");
     // Block frequencies: by the driver's version, or as the environment says.
     CHECK(hbfsim::fast_impl::compiles_block_frequency(
         "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.112.07  Release Build"));

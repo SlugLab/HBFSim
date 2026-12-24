@@ -238,6 +238,8 @@ struct Fixture {
         request.fast_access_count = true;
         request.fast_uncached = options.uncached;
         request.fast_banks = options.banks;
+        request.fast_wait_each_load = hbfsim::fast_impl::each_load_from_environment();
+        request.fast_wait_exposed_copies = hbfsim::fast_impl::exposed_copies_from_environment();
         return request;
     }
     static hbfsim::ptx::TransformRequest wait_request(const std::string& ptx) { return wait_request(ptx, {}); }

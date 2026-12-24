@@ -65,6 +65,42 @@ extern "C" __global__ void consume_pair(const uint4* __restrict__ data, unsigned
     out[thread] = mix(buffer[threadIdx.x]) + 3 * mix(buffer[256 + threadIdx.x]);
 }
 
+// The time once v is there, without a branch: before one the pass settles all
+// pending loads.
+__device__ __forceinline__ unsigned long long now_after(unsigned v)
+{
+    unsigned long long t;
+    asm volatile("{\n.reg .pred %%ct_p;\nsetp.ne.u32 %%ct_p, %1, 0x7ffffff1;\nmov.u64 %0, 0;\n"
+                 "@%%ct_p mov.u64 %0, %%globaltimer;\n}" : "=&l"(t) : "r"(v) : "memory");
+    return t;
+}
+// One warp loads page 0, then page 1, and uses page 0 (reverse: page 1) first.
+// Lanes 0-15 write when the first value was there, the others the second.
+template <bool Reverse> __device__ __forceinline__ void two_loads(const uint4* data, unsigned* out)
+{
+    const unsigned lane = threadIdx.x;
+    const auto start = now();
+    const uint4 a = __ldcg(data + lane * 8);
+    const uint4 b = __ldcg(data + 256 + lane * 8);
+    const auto first = now_after(Reverse ? b.x : a.x);
+    const auto second = now_after(Reverse ? a.x : b.x);
+    out[lane] = static_cast<unsigned>((lane < 16 ? first : second) - start);
+}
+extern "C" __global__ void consume_two(const uint4* __restrict__ data, unsigned* out) { two_loads<false>(data, out); }
+extern "C" __global__ void consume_two_reverse(const uint4* __restrict__ data, unsigned* out) { two_loads<true>(data, out); }
+// The same with page 1 behind a branch that page 0 does not decide.
+extern "C" __global__ void consume_two_branch(const uint4* __restrict__ data, unsigned both, unsigned* out)
+{
+    const unsigned lane = threadIdx.x;
+    const auto start = now();
+    const uint4 a = __ldcg(data + lane * 8);
+    uint4 b = make_uint4(0, 0, 0, 0);
+    if (both) b = __ldcg(data + 256 + lane * 8);
+    const auto first = now_after(a.x);
+    const auto second = now_after(b.x);
+    out[lane] = static_cast<unsigned>((lane < 16 ? first : second) - start);
+}
+
 // Every block copies the same pages: warp w of a block copies pages 2w and
 // 2w+1 in one group (16 pages for 256-thread blocks). Launched with several
 // waves of blocks: only the first wave finds the pages unfetched.

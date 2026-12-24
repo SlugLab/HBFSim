@@ -28,9 +28,9 @@ track fills across launches. Two clients can share a link to an HBF pool.
 
 | Placement | Aliases | How the application uses memory |
 |---|---|---|
-| `daisy-chain` | `daisy`, `d` | HBM caches HBF pages. |
-| `side-by-side` | `side`, `s` | HBM and HBF hold different weights. |
 | `hbf-only` | `hbf`, `h` | HBF serves all selected weights. |
+| `side-by-side` | `side`, `s` | HBM and HBF hold different weights. |
+| `daisy-chain` | `daisy`, `d` | HBM caches HBF pages. |
 | `interleaved` | `interleave`, `i` | HBM and HBF share TSVs within each stack. Consecutive 4 KiB pages rotate across stacks. |
 | `hbf-pool` | `pool`, `p` | Clients share a link to an external HBF pool. Each keeps its own HBM cache. |
 
@@ -90,19 +90,23 @@ HBFSim has the following five design goals:
 
 **1. Preserve the overlap between memory accesses and computation on the GPU**
 
-A kernel can issue a load and keep computing with data it already has. HBFSim records when the requested page will be ready. At the first instruction that uses the data, the warp waits only for the remaining delay. The GPU schedules other warps as usual.
+A kernel can issue a load and keep computing with data it already has. By default, Fast computes the remaining stall at first use and applies it after the kernel finishes. For [supported placements](docs/reference/placements.md), set `HBFSIM_FAST_CONSUME=wait` to make the warp wait at first use until the page is ready.
 
 HBFSim checks each instrumented address against the registered HBF ranges. For a supported [tiled TMA read](docs/reference/tma.md), the first dependent load from shared memory waits for both the GPU copy and the modeled HBF read.
 
 **2. Instrument kernels even when a library ships only machine code**
 
-Some libraries ship GPU kernels as machine code (SASS) without the intermediate code (PTX) that HBFSim rewrites. The optional [SASS recovery workflow](docs/reference/sass-recovery.md) translates supported kernels back to PTX. It runs the original and recovered kernels on the GPU with identical inputs and compares their outputs byte for byte. HBFSim uses the recovered kernel only for launch configurations that passed the check. The same PTX pass instruments both kinds of kernels.
+Some libraries ship GPU kernels as machine code (SASS) without the intermediate code (PTX) that HBFSim rewrites. The optional [SASS recovery workflow](docs/reference/sass-recovery.md) translates supported kernels back to PTX. It runs the original and recovered kernels on the GPU with identical inputs and compares their outputs byte for byte by default. A test case can [allow a difference of one unit in the last place](docs/reference/sass-recovery.md#admission-test) for named BF16 outputs. HBFSim uses the recovered kernel only for launch configurations that passed the check. The same PTX pass instruments both kinds of kernels.
 
 **3. Keep simulation fast**
 
 The GPU runs the workload directly. Fast computes page readiness on the GPU, avoiding a host round trip for each request. Comprehensive sends every request to MQSim on the host. [Hybrid](docs/reference/hybrid.md) sends a configurable fraction to MQSim and handles the rest on the GPU.
 
-HBFSim simulates about **4,650 times** as fast as HBF simulation based on GPGPU-Sim.
+> **Earlier README estimate across different workloads**
+>
+> HBFSim simulates about **4,650 times** as fast as HBF simulation based on GPGPU-Sim.
+>
+> This estimate can be reproduced by dividing the [slowdown of 16-thread Accel-Sim on lavaMD](#methodology) (766,423×) by the [slowdown of HBFSim’s reference path on Qwen3-30B](docs/proofs/2026-08-11-vllm-exact-live-delay.md) (164.70×). Each used its own native baseline. The lavaMD run had no HBF model. The Qwen3 run registered only the first 16 KiB of one weight tensor as HBF.
 
 **4. Compare different HBF architectures by changing the configuration, without re-recording a trace**
 

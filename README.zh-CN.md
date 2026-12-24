@@ -25,9 +25,9 @@ HBFSim 是一个全面评估 High-Bandwidth Flash（**HBF**）的平台，HBF �
 
 | 放置方式 | 短名 | 数据如何存放 |
 |---|---|---|
-| `daisy-chain` | `daisy`、`d` | HBM 和 HBF 串接，HBM 缓存 HBF 页。 |
-| `side-by-side` | `side`、`s` | HBM 和 HBF 并排，分别存放不同权重。 |
 | `hbf-only` | `hbf`、`h` | 选中的权重全部放在封装内的 HBF。 |
+| `side-by-side` | `side`、`s` | HBM 和 HBF 并排，分别存放不同权重。 |
+| `daisy-chain` | `daisy`、`d` | HBM 和 HBF 串接，HBM 缓存 HBF 页。 |
 | `interleaved` | `interleave`、`i` | 每个栈内的 HBM 和 HBF 共享硅通孔（TSV），连续的 4 KiB 页轮流映射到各栈。 |
 | `hbf-pool` | `pool`、`p` | 多个客户端共享通往外部 HBF 池的链路，各自保留独立的 HBM 缓存。 |
 
@@ -86,19 +86,23 @@ HBFSim 的设计目标有下面五条：
 
 **1. 保留 GPU 上访存与计算的重叠**
 
-内核发出读请求后，还能用已有的数据继续计算。HBFSim 记录所请求页面的就绪时间。执行到第一条使用这份数据的指令时，warp 只需等待剩余的时间。GPU 仍按原来的方式调度其他 warp。
+内核发出读请求后，还能用已有的数据继续计算。Fast 默认在首次使用数据时算出还需等待多久，等内核执行完再补上这段延迟。对[支持的放置方式](docs/reference/placements.md)，设置 `HBFSIM_FAST_CONSUME=wait` 可让 warp 在首次使用数据时等到页面就绪。
 
 HBFSim 检查插桩处的访问地址是否落在已注册的 HBF 区间内。对于支持的 [TMA 分块读取](docs/reference/tma.md)，首次从共享内存读取这批数据的指令要等 GPU 复制和模拟的 HBF 读取都完成。
 
 **2. 让只提供机器码的库函数也能参与模拟**
 
-有些库只提供 GPU 机器码（SASS），没有可供 HBFSim 改写的中间代码（PTX）。可选的 [SASS 恢复工具](docs/reference/sass-recovery.md)把支持的内核从 SASS 转回 PTX，在 GPU 上用相同输入运行原内核和恢复后的内核，逐字节比对输出。HBFSim 只在验证通过的启动配置下使用恢复后的内核。两类内核共用同一套 PTX 插桩代码。
+有些库只提供 GPU 机器码（SASS），没有可供 HBFSim 改写的中间代码（PTX）。可选的 [SASS 恢复工具](docs/reference/sass-recovery.md)把支持的内核从 SASS 转回 PTX，在 GPU 上用相同输入运行原内核和恢复后的内核，默认逐字节比对输出。测试用例可以为指定的 BF16 输出[允许一个末位单位的误差](docs/reference/sass-recovery.md#admission-test)。HBFSim 只在验证通过的启动配置下使用恢复后的内核。两类内核共用同一套 PTX 插桩代码。
 
 **3. 降低模拟开销**
 
 真实 GPU 直接运行负载。Fast 在 GPU 上计算页面就绪时间，省去每次请求与主机之间的往返。Comprehensive 把每个请求交给主机上的 MQSim。[Hybrid](docs/reference/hybrid.md) 按设定比例把部分请求交给 MQSim，其余请求由 GPU 处理。
 
-HBFSim 的模拟速度约是基于 GPGPU-Sim 的 HBF 模拟的 **4,650 倍**。
+> **旧版 README 对不同负载的估算**
+>
+> HBFSim 的模拟速度约是基于 GPGPU-Sim 的 HBF 模拟的 **4,650 倍**。
+>
+> 这个估值可由两个相对各自原生运行的耗时倍数相除得到。[16 线程 Accel-Sim 模拟 lavaMD](#methodology) 的耗时是原生的 766,423 倍，[HBFSim 参考路径运行 Qwen3-30B](docs/proofs/2026-08-11-vllm-exact-live-delay.md) 是 164.70 倍。前者未模拟 HBF，后者只把一个权重张量的前 16 KiB 注册为 HBF。
 
 **4. 改配置就能比较不同 HBF 架构，不用重录 trace**
 

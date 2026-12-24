@@ -6,6 +6,12 @@ target_include_directories(fast_settle_cache_test PRIVATE
 target_compile_features(fast_settle_cache_test PRIVATE cxx_std_20)
 add_test(NAME fast_settle_cache COMMAND fast_settle_cache_test)
 
+# Pages in HBM on the stacks of an interleaved pool (pool key native_traffic).
+add_executable(native_traffic_test tests/cpu/native_traffic_test.cpp)
+target_link_libraries(native_traffic_test PRIVATE hbfsim_core)
+target_compile_features(native_traffic_test PRIVATE cxx_std_20)
+add_test(NAME native_traffic COMMAND native_traffic_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # The pass's cache claim (TransformRequest::fast_cache).
 add_executable(ptx_settle_cache_transform_test tests/cpu/ptx_settle_cache_transform_test.cpp)
 target_link_libraries(ptx_settle_cache_transform_test PRIVATE hbfsim_core)

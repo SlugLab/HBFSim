@@ -89,6 +89,61 @@ constexpr const char *copy_ptx = R"(
 }
 )";
 
+// Block b reads page b in eight steps of 512 bytes, the rows of 16 lanes each time, and starts a step when the data of
+// the last one is there. output[2b], [2b + 1]: when it began and ended.
+constexpr const char *steps_ptx = R"(
+
+.visible .entry copy_steps(
+    .param .u64 base,
+    .param .u64 output
+)
+.reqntid 32
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<12>;
+    .shared .align 16 .b8 smem2[512];
+    ld.param.u64 %rd1, [base];
+    ld.param.u64 %rd2, [output];
+    mov.u64 %rd9, %globaltimer;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ctaid.x;
+    mul.wide.u32 %rd3, %r2, 4096;
+    add.s64 %rd1, %rd1, %rd3;
+    mul.wide.u32 %rd4, %r1, 16;
+    add.s64 %rd1, %rd1, %rd4;
+    mov.u32 %r3, smem2;
+    shl.b32 %r4, %r1, 4;
+    add.u32 %r3, %r3, %r4;
+    mov.u32 %r5, 0;
+    mov.u32 %r7, 0;
+    mov.u32 %r8, 16;
+$L__steps:
+    cp.async.cg.shared.global [ %r3 + 0 ], [ %rd1 + 0 ], 0x10, %r8;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    bar.sync 0;
+    ld.shared.u32 %r6, [%r3];
+    xor.b32 %r7, %r7, %r6;
+    add.s64 %rd1, %rd1, 512;
+    add.u32 %r5, %r5, 1;
+    setp.lt.u32 %p1, %r5, 8;
+    @%p1 bra $L__steps;
+    mul.wide.u32 %rd5, %r2, 8;
+    add.s64 %rd2, %rd2, %rd5;
+    setp.eq.u32 %p2, %r7, 1;
+    @%p2 st.global.u32 [%rd2], %r7;
+    bar.sync 0;
+    mov.u64 %rd10, %globaltimer;
+    cvt.u32.u64 %r9, %rd9;
+    cvt.u32.u64 %r10, %rd10;
+    setp.eq.u32 %p2, %r1, 0;
+    @%p2 st.global.u32 [%rd2], %r9;
+    @%p2 st.global.u32 [%rd2+4], %r10;
+    ret;
+}
+)";
+
 static void require(bool ok, const std::string &what)
 {
     if (!ok)
@@ -213,6 +268,123 @@ void run_case(const Case &c, CUfunction stamp, Fixture &f)
     ok &= pub_error == 0;
     require(ok, "accounting / deadline mismatch");
 }
+
+// Page 0 is in flash and page 1 in HBM, both on stack 0. The queues are busy
+// before the launch, HBF's at another time than that of HBM's own share.
+struct NativeCase {
+    const char *name;
+    U bandwidth;          // of HBF on the eight stacks
+    U native_ps;          // 0: HBM is only counted
+    bool shared, zero;
+};
+void run_native(const NativeCase &c, CUfunction stamp, Fixture &f)
+{
+    f.banks = true;
+    f.file_page_stride = 8;
+    f.native_pages = {1};
+    f.native_ps = c.native_ps;
+    f.native_shared = c.shared;
+    Pool pool{20000, c.bandwidth};
+    pool.interleaved_stacks = 8;
+    std::vector<void *> args{&f.data, &f.out};
+    const auto native = f.launch(RunMode::Native, "copy_pair", 1, 32, args);
+    f.configure(pool, c.zero, fs::Mode::Apply, {{0, 1}, {1, 1}});
+    f.launch(RunMode::Apply, "copy_pair", 1, 32, args);
+    const auto d = f.configure(pool, c.zero, fs::Mode::Apply, {{0, 1}, {1, 1}});
+    const auto view = fs::wait_view(d, {.zero_injected = c.zero, .banks = true, .native = true,
+                                        .native_ps = c.native_ps, .native_shared = c.shared});
+    require(view.stack_turn && (view.native_turn != 0) == (c.native_ps != 0) && view.native_word == (c.shared ? 0u : 8u),
+            "invalid native view");
+    const U base = (now(stamp, f.out) & ~U{7}) + 30'000'000;
+    const U stack = base + 4'000'000, own = base + 2'000'000;
+    Matrix before{}, after{};
+    for (auto &line : before) {
+        line[0] = stack * 8;
+        for (unsigned i = 1; i <= 8; i++)
+            line[i] = own * 8;
+    }
+    ck(cuMemcpyHtoD(f.area + offsetof(fs::Area, stack_queue), &before, sizeof(before)), "seed queue");
+    const auto counts0 = f.wait_counts();
+    const auto act = f.launch(RunMode::Apply, "copy_pair", 1, 32, args);
+    ck(cuMemcpyDtoH(&after, f.area + offsetof(fs::Area, stack_queue), sizeof(after)), "read queue");
+    fs::PageState pages[2]{};
+    ck(cuMemcpyDtoH(pages, f.states, sizeof(pages)), "read page states");
+    // The HBM page's lines and the time of the latest (WaitView::native_lines).
+    U lines = 0;
+    fs::PageState line{};
+    ck(cuMemcpyDtoH(&lines, view.native_lines + 8, 8), "read lines");
+    ck(cuMemcpyDtoH(&line, view.native_lines + (view.pages + 1) * 8, 8), "read ready time of lines");
+    std::vector<U> banks(8192);
+    ck(cuMemcpyDtoH(banks.data(), f.area + offsetof(fs::Area, bank_tail), banks.size() * 8), "read banks");
+    const auto counts = f.wait_counts();
+    U hbf = 0, hbm = 0;
+    for (unsigned i = 0; i < before.size(); i++) {
+        hbf += after[i][0] - before[i][0];
+        for (unsigned j = 1; j <= 8; j++)
+            hbm += after[i][j] - before[i][j];
+    }
+    const auto busy_banks = std::count_if(banks.begin(), banks.end(), [](U t) { return t != 0; });
+    std::cout << " hbf=" << hbf << " hbm=" << hbm << " turns=" << view.stack_turn << "," << view.native_turn
+              << " banks=" << busy_banks;
+    bool ok = act.out == native.out && counts[fs::kWaitCountPages] - counts0[fs::kWaitCountPages] == 1 &&
+              counts[fs::kWaitCountHits] - counts0[fs::kWaitCountHits] == 1 && pages[1].epoch != pages[0].epoch &&
+              lines == ((U(pages[0].epoch) << 32) | 1U);
+    // The copies read 512 bytes of the page, its first part, which takes what the division by eight leaves.
+    const U part = view.native_turn / fs::kNativeParts, first_part = part + view.native_turn % fs::kNativeParts;
+    const U take = c.zero ? 0 : 1;
+    ok &= hbf == take * (view.stack_turn + (c.shared ? first_part : 0)) && hbm == (c.shared ? 0 : take * first_part);
+    ok &= c.zero || busy_banks == 1;  // of page 0
+    // Units of 8 ns. The flash page senses for 20 us behind its turn; the HBM page leaves with its turn.
+    const auto end = [](U start_ns, U turn) { return ((start_ns >> 3) + ((turn + 32) >> 6)) & 0x7fffffffULL; };
+    const auto near = [](U actual, U expected) { const auto e = difference(actual, expected); return e >= -8 && e <= 8; };
+    const U ready0 = pages[0].ready, ready1 = line.ready;
+    if (!c.zero) {
+        const U one = end(stack, view.stack_turn), two = end(stack, view.stack_turn + (c.shared ? part : 0));
+        // One queue: the warp's two requests may reach it in either order.
+        const bool first = near(ready0, one + 2500) && (!c.shared || near(ready1, two));
+        ok &= first || (c.shared && near(ready0, two + 2500) && near(ready1, end(stack, part)));
+        if (c.shared) {}
+        else if (c.native_ps) ok &= near(ready1, end(own, part));
+        else ok &= line.epoch == 0;  // only counted: no time to wait for
+    }
+    std::cout << " hbf_ready_ns=" << difference(ready0, stack >> 3) << " hbm_ready_ns=" << difference(ready1, stack >> 3) << std::endl;
+    require(ok, "native accounting / deadline mismatch");
+}
+
+// HBM serves the lines that blocks ask for, so blocks that read at the same time share a stack and end together, as
+// they do natively. A page is not theirs at the first touch: that is how flash delivers.
+void run_native_share(Fixture &f)
+{
+    constexpr unsigned blocks = 64;
+    constexpr U page_ps = 8'000'000;  // eight pages on each of eight stacks: 64 us
+    f.banks = true;
+    f.file_page_stride = 1;
+    f.native_pages = {0};
+    f.native_shared = false;
+    Pool pool{20000, 8ULL * 4096 * 1'000'000'000'000ULL / page_ps};
+    pool.interleaved_stacks = 8;
+    std::vector<void *> args{&f.data, &f.out};
+    const auto run = [&](U native_ps, bool zero) {
+        f.native_ps = native_ps;
+        f.configure(pool, zero, fs::Mode::Apply, {{0, blocks}, {blocks, 1}});
+        f.launch(RunMode::Apply, "copy_steps", blocks, 32, args);
+        const auto counts0 = f.wait_counts();
+        const auto r = f.launch(RunMode::Apply, "copy_steps", blocks, 32, args);
+        require(f.wait_counts()[fs::kWaitCountHits] - counts0[fs::kWaitCountHits] == blocks, "HBM pages are counted once");
+        unsigned first_end = ~0U, last_end = 0;
+        for (unsigned b = 0; b < blocks; b++) {
+            const unsigned end = r.out[2 * b + 1] - r.out[0];
+            first_end = std::min(first_end, end);
+            last_end = std::max(last_end, end);
+        }
+        std::cout << " " << (native_ps ? zero ? "zero" : "reserve" : "count") << "=" << first_end << ".." << last_end << "ns";
+        return std::pair{first_end, last_end};
+    };
+    const auto free = run(0, false), zero = run(page_ps, true), held = run(page_ps, false);
+    require(free.second < 40'000 && zero.second < 40'000, "waits without a share");
+    require(held.second >= 62'000 && held.second < 75'000, "the share does not hold the stack");
+    require(held.first >= 48'000, "a block had its page before the others had theirs");
+}
 } // namespace
 int main(int argc, char **argv)
 try {
@@ -252,6 +424,35 @@ try {
                 std::cerr << "FAIL " << c.name << ": " << e.what() << std::endl;
                 ++bad;
             }
+        }
+    }
+    {
+        Fixture f(Fixture::wait_request(header() + copy_ptx, {.stacks = true, .banks = true, .native = true}));
+        require(f.waits, "no wait module");
+        constexpr U half = 768000000000ULL;
+        for (const NativeCase &c : {NativeCase{"hbm_count", half, 0, false, false}, NativeCase{"hbm_reserve", half, 42667, false, false},
+                                    NativeCase{"hbm_borrow", 2 * half, 21334, true, false},
+                                    NativeCase{"hbm_reserve_zero", half, 42667, false, true}}) {
+            std::cout << c.name << std::flush;
+            try {
+                run_native(c, stamp, f);
+                std::cout << "PASS " << c.name << std::endl;
+            } catch (const std::exception &e) {
+                std::cerr << "FAIL " << c.name << ": " << e.what() << std::endl;
+                ++bad;
+            }
+        }
+    }
+    {
+        std::cout << "hbm_share" << std::flush;
+        try {
+            Fixture f(Fixture::wait_request(header() + steps_ptx, {.stacks = true, .banks = true, .native = true}));
+            require(f.waits, "no wait module");
+            run_native_share(f);
+            std::cout << "PASS hbm_share" << std::endl;
+        } catch (const std::exception &e) {
+            std::cerr << "FAIL hbm_share: " << e.what() << std::endl;
+            ++bad;
         }
     }
     cuModuleUnload(timer);

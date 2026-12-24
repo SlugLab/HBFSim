@@ -135,6 +135,8 @@ struct hbfsim_context {
     // the ranges leave out parts of their allocations, or the caller has the
     // array above to place pages itself.
     bool settle_ranges_partial{false};
+    // Some ranges hold pages in HBM (HBFSIM_CACHE_POLICY_NATIVE).
+    bool settle_native{false};
     bool settle_pages_placed{false};
     bool settle_cache_note{false};  // printed: cached pool, settle without the profile
     // Read-latency provider of settle mode (include/hbfsim/fast_latency.hpp):
@@ -413,7 +415,8 @@ bool update_settle_directory(hbfsim_context* context, const hbfsim::fast_settle:
     const auto overlaps = [](const fs::DirectorySpan& a, const fs::DirectorySpan& b) {
         return a.first < b.first + b.pages && b.first < a.first + a.pages;
     };
-    bool keep = dir.words != nullptr && plan.pages <= dir.capacity && dir.begin == plan.begin &&
+    const auto entries_needed = fs::directory_entries(plan);
+    bool keep = dir.words != nullptr && entries_needed <= dir.capacity && dir.begin == plan.begin &&
                 dir.shift == plan.shift;
     std::vector<fs::DirectorySpan> added;
     for (const auto& s : spans) {
@@ -448,8 +451,8 @@ bool update_settle_directory(hbfsim_context* context, const hbfsim::fast_settle:
                 return false;
             }
         }
-        if (dir.words == nullptr || plan.pages > dir.capacity) {
-            const auto capacity = std::max(plan.pages, std::min(dir.capacity * 2, fs::kMaxStatePages));
+        if (dir.words == nullptr || entries_needed > dir.capacity) {
+            const auto capacity = std::max(entries_needed, std::min(dir.capacity * 2, fs::kMaxStatePages));
             void* words = nullptr;
             if (::cudaMalloc(&words, capacity * sizeof(std::uint64_t)) != cudaSuccess) return false;
             if (dir.words != nullptr) context->settle_retired_states.push_back(dir.words);
@@ -463,6 +466,10 @@ bool update_settle_directory(hbfsim_context* context, const hbfsim::fast_settle:
         dir.begin = plan.begin;
         dir.shift = plan.shift;
         dir.spans = spans;
+    }
+    if (plan.native && ::cudaMemset(static_cast<std::uint64_t*>(dir.words) + plan.pages, 0,
+                                    2 * plan.pages * sizeof(std::uint64_t)) != cudaSuccess) {
+        return false;
     }
     address = reinterpret_cast<std::uintptr_t>(dir.words);
     const arch::PageDirectoryDesc desc{address, plan.begin, plan.pages, plan.shift, 0};
@@ -516,7 +523,8 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
         spans.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             spans.push_back({records[i].base, records[i].length, records[i].mode,
-                             records[i].page_bytes, records[i].reserved1, records[i].file_offset});
+                             records[i].page_bytes, records[i].reserved1, records[i].file_offset,
+                             records[i].cache_policy == HBFSIM_CACHE_POLICY_NATIVE});
         }
         std::vector<std::pair<std::uint64_t, std::uint64_t>> allocations;
         allocations.reserve(count);
@@ -527,7 +535,10 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                 bytes = 0;  // a capacity range, whose addresses no allocation holds
             allocations.emplace_back(begin, bytes);
         }
-        context->settle_ranges_partial = hbfsim::fast_settle::leaves_pages_out(spans, allocations);
+        // Registered pages in HBM take no turn of the pool either.
+        context->settle_native = std::any_of(spans.begin(), spans.end(), [](const auto& s) { return s.native; });
+        context->settle_ranges_partial = context->settle_native ||
+                                         hbfsim::fast_settle::leaves_pages_out(spans, allocations);
         // Page indices count from the hull: a new range table ends a flash
         // configuration (its arrays are kept until the next one).
         if (context->settle_area != nullptr) {
@@ -802,7 +813,14 @@ bool publish_wait_view(const hbfsim_context* context, std::uint64_t area,
              .queued = !context->flash_lead,
              .banks = context->profile && hbfsim::fast_impl::bank_queues(*context->profile),
              .shared = context->shared_link != nullptr,
-             .hbm_pages = context->settle_ranges_partial || context->settle_pages_placed});
+             .hbm_pages = context->settle_ranges_partial || context->settle_pages_placed,
+             .native = context->settle_native,
+             .native_ps = context->settle_native && context->profile
+                              ? hbfsim::native_stack_ps(context->profile->pools.front()) *
+                                    context->settle_descriptor.time_scale
+                              : 0,
+             .native_shared = context->settle_native && context->profile &&
+                              context->profile->pools.front().native_traffic == hbfsim::NativeTraffic::Borrow});
     }
     return publish(context->control_generation, &view, sizeof(view)) == 0;
 }
@@ -950,7 +968,13 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
             << "  \"max_regs_per_sm\": " << d.max_regs_per_sm << ",\n"
             << "  \"launches\": " << t.launches << ",\n"
             << "  \"pages\": " << t.pages + waited << ",\n"
-            << "  \"wait_pages\": " << waited << ",\n"
+            << "  \"wait_pages\": " << waited << ",\n";
+        if (context->settle_native) {
+            const auto queued = context->profile ? hbfsim::native_stack_ps(context->profile->pools.front()) : 0;
+            out << "  \"native_pages\": " << counts[hbfsim::fast_settle::kWaitCountHits] << ",\n"
+                << "  \"native_stack_transfer_ps\": " << queued * d.time_scale << ",\n";
+        }
+        out
             << "  \"delay_ns\": " << t.delay_ns << ",\n"
             << "  \"realized_ns\": " << t.realized_ns << ",\n"
             << "  \"max_chain\": " << t.max_chain << ",\n"
@@ -3204,6 +3228,13 @@ extern "C" int hbfsim_register_device(
         hbfsim::fast_impl::choose_from_environment().settle) {
         std::fprintf(stderr, "HBFSim: interleaved settle requires whole aligned pages, "
                              "use HBFSIM_FAST_IMPL=helper for partial ranges\n");
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    if (options->cache_policy == HBFSIM_CACHE_POLICY_NATIVE &&
+        !(context->profile && context->profile->pools.size() == 1 &&
+          context->profile->pools.front().native_traffic != hbfsim::NativeTraffic::None &&
+          hbfsim::fast_impl::choose_from_environment().settle)) {
+        std::fprintf(stderr, "HBFSim: a range in HBM needs a profile with native_traffic and the FAST settle path\n");
         return HBFSIM_INVALID_ARGUMENT;
     }
     // Only the resident part of a capacity space has memory behind it.

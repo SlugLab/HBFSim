@@ -84,6 +84,10 @@ struct TransformRequest {
     // With fast_settle: the pool has several stacks. A claim counts its page
     // for the stack the page's directory word names.
     bool fast_interleaved{false};
+    // With fast_interleaved and fast_wait: ranges can hold pages that the
+    // stacks keep in HBM (pool key native_traffic). Claims count them apart
+    // and take their turns on the stack without flash latency or bank.
+    bool fast_native{false};
     // With fast_settle: the run maps capacity ranges on the FAST path
     // (include/hbfsim/fast_capacity.hpp, HBFSIM_CAPACITY=1). Before each
     // global load of a settle entry the address is translated to the frame

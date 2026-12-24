@@ -2593,6 +2593,7 @@ TransformResult transform_ptx(const TransformRequest& request)
                                         // Kernels built for a cached pool serve
                                         // every placement of an HBF pool.
                                         .stacks = request.fast_interleaved || request.fast_cache,
+                                        .native = request.fast_native && request.fast_interleaved && !request.fast_cache,
                                         .cache = request.fast_cache,
                                         .flash = request.fast_flash,
                                         .reads = request.fast_uncached,

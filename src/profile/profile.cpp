@@ -276,7 +276,8 @@ namespace hbfsim
                                  "program_latency_ns", "bandwidth_bytes_per_s",
                                  "stacks", "page_bytes", "capacity_bytes",
                                  "hbm_cached", "l2_cached", "repeated_read_slowdown", "link", "read_latency_provider",
-                                 "bandwidth_by_request_bytes", "native_tsv_utilization"},
+                                 "bandwidth_by_request_bytes", "native_tsv_utilization",
+                                 "native_traffic"},
                                 "pool");
             const auto &id = entry.at("id");
             if (!id.is_number_integer() || id.get<std::int64_t>() < 0 ||
@@ -298,6 +299,18 @@ namespace hbfsim
                 if (!u.is_number())
                     throw ProfileError("native_tsv_utilization must be a number in [0, 1)");
                 pool.native_tsv_utilization = u.get<double>();
+            }
+            if (const auto native = entry.find("native_traffic"); native != entry.end())
+            {
+                const auto text = native->is_string() ? native->get<std::string>() : std::string{};
+                if (text == "count")
+                    pool.native_traffic = NativeTraffic::Count;
+                else if (text == "reserve")
+                    pool.native_traffic = NativeTraffic::Reserve;
+                else if (text == "borrow")
+                    pool.native_traffic = NativeTraffic::Borrow;
+                else
+                    throw ProfileError("native_traffic must be count, reserve or borrow");
             }
             pool.stacks = entry.value("stacks", std::uint32_t{1});
             pool.page_bytes = entry.value("page_bytes", profile.page_bytes);
@@ -518,6 +531,10 @@ namespace hbfsim
                         !pool.bandwidth_by_request_bytes.empty())
                         throw ProfileError("shared TSVs require a fixed-bandwidth uncached HBF pool");
                 }
+                if (pool.native_traffic != NativeTraffic::None && !pool.native_tsv_utilization)
+                    throw ProfileError("native_traffic requires native_tsv_utilization");
+                if (pool.native_traffic == NativeTraffic::Reserve && *pool.native_tsv_utilization == 0)
+                    throw ProfileError("native_traffic reserve needs a share above zero");
                 if (pool.stacks == 0 || pool.stacks > arch::kMaxStacks)
                 {
                     throw ProfileError("pool stacks must be in [1, 16]");
@@ -888,6 +905,16 @@ namespace hbfsim
         return calculate_blocks_per_plane(profile, geometry);
     }
 
+    std::uint64_t native_stack_ps(const PoolProfile &pool)
+    {
+        if (pool.native_traffic != NativeTraffic::Reserve && pool.native_traffic != NativeTraffic::Borrow)
+            return 0;
+        const long double share = pool.native_traffic == NativeTraffic::Reserve ? *pool.native_tsv_utilization : 1.0L;
+        const auto bandwidth = static_cast<std::uint64_t>(pool.bandwidth_bytes_per_s * share);
+        const auto numerator = static_cast<unsigned __int128>(pool.page_bytes) * pool.stacks * 1'000'000'000'000ULL;
+        return bandwidth == 0 ? 0 : static_cast<std::uint64_t>((numerator + bandwidth - 1) / bandwidth);
+    }
+
     ArchPoolImage make_arch_pool_image(const Profile &profile,
                                        std::uint64_t generation,
                                        std::uint64_t base_address)
@@ -920,11 +947,13 @@ namespace hbfsim
             params.flags = arch::kPoolPresent;
             if (pool.native_tsv_utilization)
             {
-                // One-way reservation: only HBF sees the residual bandwidth.
-                // Both the per-access helper and settle read this pool image.
+                // HBF sees the residual bandwidth, unless it may borrow. Both
+                // the per-access helper and settle read this pool image. HBM
+                // pages are held to their share only with native_traffic.
                 params.flags |= arch::kPoolInterleaved;
-                params.bandwidth_bytes_per_s = static_cast<std::uint64_t>(
-                    pool.bandwidth_bytes_per_s * (1.0L - *pool.native_tsv_utilization));
+                if (pool.native_traffic != NativeTraffic::Borrow)
+                    params.bandwidth_bytes_per_s = static_cast<std::uint64_t>(
+                        pool.bandwidth_bytes_per_s * (1.0L - *pool.native_tsv_utilization));
             }
             if (pool.link)
             {

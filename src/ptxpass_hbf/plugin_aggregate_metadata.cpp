@@ -752,6 +752,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             request.fast_wait_exposed_copies=request.fast_wait && hbfsim::fast_impl::exposed_copies_from_environment();
             request.fast_cache=choice.settle && choice.cache;
             request.fast_interleaved=choice.interleaved;
+            request.fast_native=choice.native && request.fast_wait;
             request.fast_uncached=choice.uncached;
             request.fast_random_cache=choice.random_cache;
             request.fast_banks=request.fast_wait && hbfsim::fast_impl::bank_queues_from_environment();

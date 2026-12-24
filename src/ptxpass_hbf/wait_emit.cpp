@@ -613,7 +613,8 @@ std::string Emitter::prologue()
                                 (options_.stacks ? fs::kWaitNeedsStacks : 0U) |
                                 (options_.reads ? fs::kWaitNeedsReads : 0U) |
                                 (options_.banks ? fs::kWaitNeedsBanks : 0U) |
-                                (options_.shared_link ? fs::kWaitNeedsLink : 0U);
+                                (options_.shared_link ? fs::kWaitNeedsLink : 0U) |
+                                (options_.native ? fs::kWaitNeedsNative : 0U);
     std::string code = "// HBFSim FAST wait: deadlines of the commit groups, last page of each copy\n";
     if (plan_.depth != 0) code += ".reg .b32 %hbfsim_w_q<" + text(plan_.depth) + ">;\n";
     if (plan_.copies != 0) {
@@ -701,11 +702,22 @@ std::string Emitter::copy(const PtxMemoryOp& op, const std::string& native, bool
     if (slot_ == 0) code += "mov.b32 %hbfsim_w_m, 0;\n";
     code += page_of(op, "%hwx_pg", shift_) + count_access(op, "%hwx_pg") +
             "sub.u32 %hwx_d, %hwx_pg, %hbfsim_w_p" + k + ";\n"
-            "setp.gt.u32 %hwx_c, %hwx_d, %hbfsim_w_d" + k + ";\n"
-            "setp.lt.and.u32 %hwx_c, %hwx_pg, %hbfsim_w_pages, %hwx_c;\n" + guard(op, "%hwx_c");
+            "setp.gt.u32 %hwx_c, %hwx_d, %hbfsim_w_d" + k + ";\n";
+    if (options_.native) {
+        // Of a page in HBM, %hbfsim_w_p names the part that the copy read last (native_parts()), which is no page's number.
+        code += ".reg .b32 %hwx_pt;\n"
+                "add.s64 %hwx_t, " + op.base_register + ", " + text(op.offset) + ";\n"
+                "shr.u64 %hwx_t, %hwx_t, " + text(fs::kNativePartShift) + ";\n"
+                "cvt.u32.u64 %hwx_pt, %hwx_t;\n"
+                "and.b32 %hwx_pt, %hwx_pt, " + text(fs::kNativeParts - 1) + ";\n" + native_part("%hwx_d", "%hwx_pg", "%hwx_pt") +
+                "setp.ne.and.u32 %hwx_c, %hwx_d, %hbfsim_w_p" + k + ", %hwx_c;\n";
+    }
+    code += "setp.lt.and.u32 %hwx_c, %hwx_pg, %hbfsim_w_pages, %hwx_c;\n" + guard(op, "%hwx_c");
     // A copy of 0 bytes fills with zeros and reads nothing.
     if (op.source_size.starts_with("%")) code += "setp.ne.and.u32 %hwx_c, " + op.source_size + ", 0, %hwx_c;\n";
     if (op.source_size == "0") code += "setp.ne.u32 %hwx_c, 0, 0;\n";
+    // follow() sets %hbfsim_w_d at the commit; until then it holds the part.
+    if (options_.native) code += "@%hwx_c mov.u32 %hbfsim_w_d" + k + ", %hwx_pt;\n";
     code += "@%hwx_c mov.u32 %hbfsim_w_p" + k + ", %hwx_pg;\n"
             "@%hwx_c or.b32 %hbfsim_w_m, %hbfsim_w_m, " + text(1U << slot_) + ";\n}\n";
     const bool first = slot_++ == 0 && (!in_loop || !plan_.copies_before_loops) && !options_.by_page();
@@ -1433,15 +1445,17 @@ std::string Emitter::claims(std::uint32_t copies)
                        "activemask.b32 %hwx_am;\n"
                        "mov.u64 %hwx_t0, %globaltimer;\n" + claim_inputs();
     if (options_.reads) return code + served("%hbfsim_w_bt", "%hwx_t0", true) + "$L__hbfsim_wq_@n@:\n";
-    code += ".reg .b64 %hwx_v<" + text(copies) + ">;\n";
+    code += ".reg .b64 %hwx_v<" + text(copies) + ">;\n" + (options_.native ? native_parts(copies) : std::string{});
     std::vector<Site> sites;
     for (std::uint32_t k = 0; k < copies; ++k) {
         sites.push_back({"%hbfsim_w_p" + text(k), "%hwx_v" + text(k), {}});
         code += "mov.b64 " + sites[k].state + ", -1;\n"
                 "and.b32 %hwx_u, %hbfsim_w_m, " + text(1U << k) + ";\n"
-                "setp.ne.u32 %hwx_h, %hwx_u, 0;\n" + issue(sites[k].page, sites[k].state) + follow(k);
+                "setp.ne.u32 %hwx_h, %hwx_u, 0;\n" +
+                (options_.native ? "@%hwx_cb" + text(k) + " setp.ne.u32 %hwx_h, 0, 0;\n" : std::string{}) +
+                issue(sites[k].page, sites[k].state) + follow(k);
     }
-    return code + claim(sites, "%hwx_t0", true) + "$L__hbfsim_wq_@n@:\n";
+    return code + claim(sites, "%hwx_t0", true) + (options_.native ? later("%hwx_nd", "%hwx_cp") : std::string{}) + "$L__hbfsim_wq_@n@:\n";
 }
 
 // Before the end of a basic block with copies whose commit follows in another

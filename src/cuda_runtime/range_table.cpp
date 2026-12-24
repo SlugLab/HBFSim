@@ -56,7 +56,9 @@ int RangeTable::add(std::uintptr_t base, std::size_t length,
         length > std::numeric_limits<std::uintptr_t>::max() - base ||
         options.permissions == 0 ||
         (options.permissions & ~valid_permissions) != 0 ||
-        options.cache_policy != HBFSIM_CACHE_POLICY_NONE) {
+        (options.cache_policy != HBFSIM_CACHE_POLICY_NONE &&
+         (options.cache_policy != HBFSIM_CACHE_POLICY_NATIVE ||
+          options.mode != HBFSIM_RANGE_MODE_TIMING))) {
         return HBFSIM_INVALID_ARGUMENT;
     }
     if (options.mode != HBFSIM_RANGE_MODE_TIMING &&

@@ -49,9 +49,9 @@ hbfsim_vllm_session_create(const hbfsim_vllm_options* options,
     return HBFSIM_OK;
 }
 
-extern "C" int hbfsim_vllm_register_storage(hbfsim_vllm_session* session,
-                                             uintptr_t device_address,
-                                             size_t bytes)
+namespace {
+int register_range(hbfsim_vllm_session* session, uintptr_t device_address,
+                   size_t bytes, uint32_t cache_policy)
 {
     if (session == nullptr || session->context == nullptr ||
         device_address == 0 || bytes == 0) {
@@ -60,12 +60,27 @@ extern "C" int hbfsim_vllm_register_storage(hbfsim_vllm_session* session,
     const hbfsim_range_options range_options{
         .mode = HBFSIM_RANGE_MODE_TIMING,
         .permissions = HBFSIM_RANGE_READ,
-        .cache_policy = HBFSIM_CACHE_POLICY_NONE,
+        .cache_policy = cache_policy,
         .stream_id = 0,
     };
     return hbfsim_register_device(
         session->context, reinterpret_cast<void*>(device_address), bytes,
         &range_options);
+}
+}  // namespace
+
+extern "C" int hbfsim_vllm_register_storage(hbfsim_vllm_session* session,
+                                             uintptr_t device_address,
+                                             size_t bytes)
+{
+    return register_range(session, device_address, bytes, HBFSIM_CACHE_POLICY_NONE);
+}
+
+extern "C" int hbfsim_vllm_register_native_storage(hbfsim_vllm_session* session,
+                                                    uintptr_t device_address,
+                                                    size_t bytes)
+{
+    return register_range(session, device_address, bytes, HBFSIM_CACHE_POLICY_NATIVE);
 }
 
 extern "C" int hbfsim_vllm_session_wait_stats(hbfsim_vllm_session* session,

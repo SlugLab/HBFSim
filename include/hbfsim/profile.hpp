@@ -97,6 +97,17 @@ namespace hbfsim
         std::uint64_t bandwidth_bytes_per_s{0};
     };
 
+    // Reads of pages that an interleaved stack keeps in HBM (pool key
+    // native_traffic, ranges with HBFSIM_CACHE_POLICY_NATIVE). They have no
+    // flash latency; the stack's TSVs carry them at the pool's bandwidth.
+    enum class NativeTraffic
+    {
+        None,    // not registered: the GPU's own speed, not counted
+        Count,   // counted per launch, at the GPU's own speed
+        Reserve, // held to native_tsv_utilization, as HBF is to the rest
+        Borrow,  // one queue with HBF: each side can use what the other leaves
+    };
+
     struct PoolProfile
     {
         std::uint32_t id{0};
@@ -126,7 +137,11 @@ namespace hbfsim
         // Interleaved HBM/HBF stacks reserve this fraction of every TSV
         // channel for native traffic. Zero still selects striped accounting.
         std::optional<double> native_tsv_utilization;
+        NativeTraffic native_traffic{NativeTraffic::None};
     };
+
+    // Time of one HBM page on its stack's TSVs, ps; 0: not charged.
+    std::uint64_t native_stack_ps(const PoolProfile &pool);
 
     // Device-side set-associative HBM cache in front of the hbm_cached pools.
     // Unrelated to Profile::hbm_cache_bytes, which sizes the capacity-mode

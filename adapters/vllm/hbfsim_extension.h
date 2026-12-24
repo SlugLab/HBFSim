@@ -24,6 +24,9 @@ int hbfsim_vllm_session_create(const hbfsim_vllm_options* options,
                                hbfsim_vllm_session** out);
 int hbfsim_vllm_register_storage(hbfsim_vllm_session* session,
                                  uintptr_t device_address, size_t bytes);
+/* Weights that the modeled system keeps in HBM (HBFSIM_CACHE_POLICY_NATIVE). */
+int hbfsim_vllm_register_native_storage(hbfsim_vllm_session* session,
+                                        uintptr_t device_address, size_t bytes);
 int hbfsim_vllm_session_close(hbfsim_vllm_session** session);
 /* Wait counters of the session's context (hbfsim_get_wait_stats). */
 int hbfsim_vllm_session_wait_stats(hbfsim_vllm_session* session,

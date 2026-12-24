@@ -31,7 +31,11 @@ enum hbfsim_range_permission {
 };
 
 enum hbfsim_cache_policy {
-    HBFSIM_CACHE_POLICY_NONE = 0
+    HBFSIM_CACHE_POLICY_NONE = 0,
+    /* Timing ranges only: the modeled system keeps these pages in HBM, on the
+     * stacks that also hold HBF. Their reads take their share of the stack's
+     * bandwidth as the profile's native_traffic says. */
+    HBFSIM_CACHE_POLICY_NATIVE = 1
 };
 
 enum hbfsim_model_mode {

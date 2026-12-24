@@ -229,6 +229,7 @@ struct Fixture {
         bool uncached{false};
         bool flash{false};
         bool banks{false};
+        bool native{false};
     };
     static hbfsim::ptx::TransformRequest wait_request(const std::string& ptx, const WaitOptions& options)
     {
@@ -240,6 +241,7 @@ struct Fixture {
         request.fast_banks = options.banks;
         request.fast_wait_each_load = hbfsim::fast_impl::each_load_from_environment();
         request.fast_wait_exposed_copies = hbfsim::fast_impl::exposed_copies_from_environment();
+        request.fast_native = options.native;
         return request;
     }
     static hbfsim::ptx::TransformRequest wait_request(const std::string& ptx) { return wait_request(ptx, {}); }
@@ -385,7 +387,8 @@ struct Fixture {
             r.mode = 1;
             r.permissions = 1;
             r.page_bytes = kPage;
-            spans.push_back({r.base, r.length, r.mode, r.page_bytes, r.reserved1, r.file_offset});
+            const bool in_hbm = std::find(native_pages.begin(), native_pages.end(), ranges[i].first) != native_pages.end();
+            spans.push_back({r.base, r.length, r.mode, r.page_bytes, r.reserved1, r.file_offset, in_hbm});
         }
         ck(cuMemcpyHtoD(control, bytes.data(), bytes.size()), "write control");
 
@@ -423,7 +426,7 @@ struct Fixture {
         // Page directory, as the runtime builds it (context.cpp).
         directory_image.clear();
         if (plan.cache || plan.striped) {
-            directory_image.assign(std::max(plan.pages, directory_capacity), 0);
+            directory_image.assign(std::max(fs::directory_entries(plan), directory_capacity), 0);
             for (const auto& span : fs::directory_spans(plan, spans.data(), spans.size())) {
                 const auto words = fs::directory_image(span, t.pools[0].stacks);
                 std::copy(words.begin(), words.end(), directory_image.begin() + span.first);
@@ -509,6 +512,11 @@ struct Fixture {
     bool banks{false};  // pages of one bank wait for each other (request.fast_banks)
     std::uint32_t bank_count{0};  // banks (a power of two) instead of the pool's own number; 0: the pool's
     bool shared{false};  // the pool's link has other clients (request.fast_shared_link)
+    // First pages of the ranges that the next configure() registers as pages in
+    // HBM (request.fast_native), and WaitRun's fields for them.
+    std::vector<std::uint32_t> native_pages;
+    std::uint64_t native_ps{0};
+    bool native_shared{false};
     bool hbm_pages{false};  // place_in_hbm() since the last configure()
     bool zero_view{false};  // the published view's
 
@@ -525,7 +533,10 @@ struct Fixture {
                                             .queued = queued,
                                             .banks = banks,
                                             .shared = shared,
-                                            .hbm_pages = hbm_pages});
+                                            .hbm_pages = hbm_pages || last_plan.native,
+                                            .native = last_plan.native,
+                                            .native_ps = native_ps,
+                                            .native_shared = native_shared});
         if (bank_count != 0 && view.bank_mask != 0) view.bank_mask = bank_count - 1;
         put(settled, fs::kWaitViewSymbol, view);
     }

@@ -59,6 +59,8 @@ struct Choice {
     // The pool has several stacks: claims count pages per stack
     // (TransformRequest::fast_interleaved).
     bool interleaved{false};
+    // Pages in HBM on those stacks are registered (pool key native_traffic).
+    bool native{false};
     // The GPU's L2 cache does not keep the pool's memory (pool key l2_cached).
     bool uncached{false};
     // The HBM cache replaces pages at random: no in-kernel wait.
@@ -330,7 +332,7 @@ inline Choice choose_from_environment()
     const char* impl = std::getenv("HBFSIM_FAST_IMPL");
     const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
     const char* refusal = nullptr;
-    bool cache = false, interleaved = false, uncached = false, random_cache = false;
+    bool cache = false, interleaved = false, native = false, uncached = false, random_cache = false;
     if (profile != nullptr && *profile != '\0') {
         try {
             const auto loaded = load_profile(profile);
@@ -345,6 +347,7 @@ inline Choice choose_from_environment()
             interleaved = loaded.pools.size() == 1 && !cache &&
                           (loaded.pools.front().native_tsv_utilization.has_value() ||
                            (loaded.pools.front().stacks > 1 && !declared));
+            native = interleaved && loaded.pools.front().native_traffic != NativeTraffic::None;
             uncached = loaded.pools.size() == 1 && !loaded.pools.front().l2_cached;
             random_cache = cache && loaded.arch_hbm_cache &&
                            loaded.arch_hbm_cache->policy == arch::ReplacementPolicy::Random;
@@ -355,6 +358,7 @@ inline Choice choose_from_environment()
     auto choice = choose(impl, refusal, profile != nullptr && *profile != '\0');
     choice.cache = choice.settle && cache;
     choice.interleaved = choice.settle && interleaved;
+    choice.native = choice.settle && native;
     choice.uncached = choice.settle && uncached;
     choice.random_cache = choice.settle && random_cache;
     return capacity_fallback(choice, impl, std::getenv("HBFSIM_CAPACITY"),

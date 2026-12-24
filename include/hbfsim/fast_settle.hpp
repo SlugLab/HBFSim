@@ -206,15 +206,35 @@ struct alignas(64) WaitView {
     // 1: a block takes its turn in the queue with its first copy. 0: with the
     // commit, when it knows which of its pages are in HBM and take none.
     std::uint32_t early_turn;
-    std::uint32_t reserved1[9];
+    std::uint32_t reserved1;      // 0 (Emitter::keep() reads it)
+    // Pages in HBM on the stacks of an interleaved pool (kWaitNeedsNative): one
+    // page's turn on one word of its stack, 2^-3 ns, 0 = counted only; and the
+    // word's offset in its line of Area::stack_queue. 0: the queue of HBF.
+    std::uint32_t native_turn;
+    std::uint32_t native_word;
+    // Behind the page directory, two arrays of a 64-bit word per page, for pages
+    // in HBM: {lines read, epoch} and {ready time of the latest lines, epoch}.
+    std::uint64_t native_lines;   // 0: none
+    // log2 of the words that a stack has for them, and of the lines these lie in.
+    std::uint32_t native_shift;
+    std::uint32_t native_line_shift;
+    std::uint32_t reserved2[2];
 };
 static_assert(sizeof(WaitView) == 384);
+// HBM serves the lines that the kernel reads, when it reads them. A page in HBM
+// therefore takes its turn in parts: blocks that read at the same time share the
+// stack, and none has a whole page before the others have their first lines.
+// Copies charge parts of this size once per launch; loads charge whole pages.
+inline constexpr std::uint32_t kNativePartShift = 9;
+inline constexpr std::uint32_t kNativeParts = 8;  // of a 4 KiB page
+inline constexpr std::uint32_t kNativeSlotShift = 3;  // log2 of their words in a line of Area::stack_queue
 inline constexpr const char* kWaitViewSymbol = "__hbfsim_wait_view";
 inline constexpr std::uint32_t kWaitNeedsCache = 1U << 0;   // claims go through the HBM cache
 inline constexpr std::uint32_t kWaitNeedsStacks = 1U << 1;  // each stack has a queue of its own
 inline constexpr std::uint32_t kWaitNeedsReads = 1U << 2;   // every load is a request (l2_cached false)
 inline constexpr std::uint32_t kWaitNeedsBanks = 1U << 3;   // each bank reads one page at a time
 inline constexpr std::uint32_t kWaitNeedsLink = 1U << 4;    // the launch asks the host of a shared link
+inline constexpr std::uint32_t kWaitNeedsNative = 1U << 5;  // pages in HBM count or queue on their stack
 
 // Banks of a pool. The specification's cube has 16 channels of 16 dies, with 32
 // banks per die assumed (docs/reference/flash-geometry.md): enough for 1.536
@@ -551,7 +571,8 @@ struct alignas(64) Area {
     // that a word's turn stays short against the read latency.
     std::uint64_t wait_queue[kWaitChannels][16];
     // The same for each stack of a pool of several stacks: stack s has the
-    // words from s << WaitView::stack_shift on.
+    // words from s << WaitView::stack_shift on. [1] to [8]: pages in HBM with a
+    // share of their own (WaitView::native_word).
     std::uint64_t stack_queue[kWaitChannels][16];
     // Pages by SM, for the same reason; the host adds them up. By kWaitCount*.
     std::uint64_t wait_pages[kWaitSms][kWaitCounts];
@@ -1127,6 +1148,7 @@ struct RangeSpan {
     std::uint64_t page_bytes;
     std::uint64_t pool_selector;  // SharedRangeRecord::reserved1
     std::uint64_t file_offset{0};
+    bool native{false};           // HBFSIM_CACHE_POLICY_NATIVE: in HBM on the pool's stacks
 };
 
 // Whether the registered ranges leave out a part of an allocation, as when some
@@ -1169,6 +1191,7 @@ struct Plan {
     // Claims count each launch's pages per stack: every pool of several
     // stacks, whether or not the stacks carry native traffic too.
     bool striped{false};
+    bool native{false};  // a range of pages in HBM
     // (first page, page count) of every registered range, by first page.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> registered;
 };
@@ -1179,6 +1202,7 @@ struct DirectorySpan {
     std::uint64_t first;
     std::uint64_t pages;
     std::uint64_t logical;
+    bool native{false};
     bool operator==(const DirectorySpan&) const = default;
 };
 // The directory's contents before any fill: one span per range. Empty when a
@@ -1192,7 +1216,7 @@ inline std::vector<DirectorySpan> directory_spans(const Plan& plan, const RangeS
         const auto& r = ranges[i];
         const auto first = (r.base - plan.begin) >> plan.shift;
         const auto last = (r.base + r.length - 1 - plan.begin) >> plan.shift;
-        const DirectorySpan s{first, last - first + 1, r.file_offset / page};
+        const DirectorySpan s{first, last - first + 1, r.file_offset / page, r.native};
         if (s.logical + s.pages >= arch::kDirectoryPageMask) return {};
         spans.push_back(s);
     }
@@ -1200,12 +1224,15 @@ inline std::vector<DirectorySpan> directory_spans(const Plan& plan, const RangeS
               [](const DirectorySpan& a, const DirectorySpan& b) { return a.first < b.first; });
     return spans;
 }
+// Words of the directory's allocation (WaitView::native_lines).
+inline std::uint64_t directory_entries(const Plan& plan) { return plan.native ? 3 * plan.pages : plan.pages; }
 inline std::vector<std::uint64_t> directory_image(const DirectorySpan& span, std::uint32_t stacks)
 {
     std::vector<std::uint64_t> words(span.pages);
     for (std::uint64_t i = 0; i < span.pages; ++i) {
         const auto logical = span.logical + i;
-        words[i] = arch::directory_word(logical, static_cast<std::uint32_t>(logical % (stacks ? stacks : 1)));
+        words[i] = arch::directory_word(logical, static_cast<std::uint32_t>(logical % (stacks ? stacks : 1))) |
+                   (span.native ? arch::kDirectoryNative : 0);
     }
     return words;
 }
@@ -1286,6 +1313,9 @@ inline Plan plan_page_states(const RangeSpan* ranges, std::size_t count,
         }
         have_pool = true;
         plan.pool = pool.index;
+        if (r.native && (table.pools[pool.index].flags & arch::kPoolInterleaved) == 0) {
+            return refuse("native_range_needs_shared_stacks");
+        }
         if (r.length == 0 || r.base > UINT64_MAX - r.length) {
             return refuse("range_bounds");
         }
@@ -1315,6 +1345,8 @@ inline Plan plan_page_states(const RangeSpan* ranges, std::size_t count,
                  (table.pools[plan.pool].flags & arch::kPoolHbmCached) != 0;
     // FAST capacity has no claim for several stacks: it keeps the even split.
     plan.striped = table.pools[plan.pool].stacks > 1 && !accept_capacity;
+    for (std::size_t i = 0; i < count; ++i) plan.native = plan.native || ranges[i].native;
+    if (plan.native && !plan.striped) return refuse("native_range_needs_shared_stacks");
     plan.begin = begin;
     plan.pages = pages;
     plan.shift = shift;
@@ -1496,6 +1528,9 @@ struct WaitRun {
     bool banks{false};  // pages of one bank wait for each other
     bool shared{false};  // the pool's link is shared with other clients
     bool hbm_pages{false};  // kernels may read a tensor's pages in HBM and in the pool together
+    bool native{false};     // pages in HBM are registered (Plan::native)
+    std::uint64_t native_ps{0};  // one of them on its stack (native_stack_ps); 0 = not charged
+    bool native_shared{false};   // they queue with the pool's own pages (NativeTraffic::Borrow)
 };
 
 // The pool's banks, a power of two; 0: more than the settle area keeps, a pool
@@ -1574,6 +1609,21 @@ inline WaitView wait_view(const Descriptor& d, const WaitRun& run) noexcept
     if (run.shared) {
         v.needs |= kWaitNeedsLink;
         v.shared = 1;
+    }
+    if (run.native && d.interleaved != 0) {
+        v.needs |= kWaitNeedsNative;
+        // Queues of their own: a word's turn, that of a part, stays as short as HBF's.
+        v.native_line_shift = v.native_shift = v.stack_shift;
+        if (!run.native_shared) {
+            v.native_line_shift = 0;
+            while ((stacks << (v.native_line_shift + 1)) <= kWaitChannels) ++v.native_line_shift;
+            v.native_shift = wait_word_shift(std::max<std::uint64_t>(run.native_ps, d.stack_transfer_ps) / kNativeParts,
+                                             v.native_line_shift + kNativeSlotShift);
+            v.native_line_shift = std::min(v.native_line_shift, v.native_shift);
+        }
+        v.native_turn = run.native_ps != 0 ? turn(run.native_ps, 1, v.native_shift) : 0U;
+        v.native_word = run.native_shared ? 0U : static_cast<std::uint32_t>(sizeof(std::uint64_t));
+        v.native_lines = d.directory + d.hull_pages * sizeof(std::uint64_t);
     }
     v.early_turn = run.hbm_pages ? 0U : 1U;
     v.table = run.latency_table ? 1U : 0U;

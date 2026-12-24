@@ -21,6 +21,13 @@ inline std::string view(const char* type, const std::string& target, std::size_t
     return "ld.const." + std::string(type) + " " + target + ", [__hbfsim_wait_view+" + text(field) + "];\n";
 }
 
+// target = the number of a part of a page in HBM (fast_settle::kNativePartShift); no page has the number.
+inline std::string native_part(const std::string& target, const std::string& page, const std::string& part)
+{
+    return "shl.b32 " + target + ", " + page + ", 3;\nor.b32 " + target + ", " + target + ", " + part + ";\n"
+           "or.b32 " + target + ", " + target + ", -2147483648;\n";
+}
+
 // Takes a turn of 'pages' pages in the pool's queue, for a request at %hwx_y
 // (ns), in the word that the register word_of names. The warps of a grid use
 // all words equally, so each stands for the whole queue. The first active lane takes the turn (%hwx_h); target: the

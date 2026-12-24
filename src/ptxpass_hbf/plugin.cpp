@@ -467,6 +467,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             // A pool behind the HBM cache: the cache claim (fast_settle_cache.hpp).
             request.fast_cache=choice.settle && choice.cache;
             request.fast_interleaved=choice.interleaved;
+            request.fast_native=choice.native && request.fast_wait;
             request.fast_uncached=choice.uncached;
             request.fast_random_cache=choice.random_cache;
             request.fast_shared_link=[] { const char* v=std::getenv("HBFSIM_SHARED_POOL"); return v!=nullptr && *v!='\0'; }();
@@ -648,6 +649,7 @@ extern "C" int process_input(const char* input, int length, char* output)
             if (request.fast_banks) manifest["fast_banks"]=true;
             if (request.fast_cache) manifest["fast_cache"]=true;
             if (request.fast_interleaved) manifest["fast_interleaved"]=true;
+            if (request.fast_native) manifest["fast_native"]=true;
             if (request.fast_capacity) manifest["fast_capacity"]=true;
             if (request.request_bytes) manifest["request_bytes"]=true;
             if (request.fast_access_count && transformed.wait_mode=="wait") manifest["fast_access_count"]=true;

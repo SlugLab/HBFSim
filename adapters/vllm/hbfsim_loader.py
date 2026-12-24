@@ -468,6 +468,24 @@ class NativeTimingSession:
 
         self._ranges.append((address, size))
 
+    def register_native_storage(self, address: int, size: int) -> None:
+        """Weights that the modeled system keeps in HBM on the stacks of an interleaved pool.
+        Needs a profile with native_traffic."""
+        if not self._handle.value:
+            raise HbfSimError("HBFSim timing session is closed")
+        function = getattr(self._library, "hbfsim_vllm_register_native_storage", None)
+        if function is None:
+            raise HbfSimError("this extension cannot register weights in HBM")
+        function.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        function.restype = ctypes.c_int
+        status = function(self._handle, address, size)
+        if status != HBFSIM_OK:
+            raise HbfSimError(
+                f"native storage 0x{address:x}+{size} registration failed: "
+                f"{self._status(status)} ({status})"
+            )
+        self._native_ranges = [*getattr(self, "_native_ranges", []), (address, size)]
+
     def occupy_gaps(self) -> dict[str, int]:
         """Call after the last register_storage(). Keeps PyTorch from placing
         other tensors between the registered ranges until close(): see
@@ -475,9 +493,10 @@ class NativeTimingSession:
         self._gap_tensors = []
         if os.environ.get("HBFSIM_OCCUPY_GAPS", "1") == "0" or not self._ranges:
             return {"occupied_bytes": 0, "left_bytes": 0}
+        ranges = self._ranges + getattr(self, "_native_ranges", [])
         self._gap_tensors, left = occupy_gaps(
-            min(address for address, _ in self._ranges),
-            max(address + size for address, size in self._ranges))
+            min(address for address, _ in ranges),
+            max(address + size for address, size in ranges))
         return {"occupied_bytes": sum(t.numel() for t in self._gap_tensors),
                 "left_bytes": left}
 

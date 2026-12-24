@@ -25,7 +25,7 @@ Name indexed(const char* prefix)
 {
     return [prefix](std::size_t k) { return "%hwx_" + std::string(prefix) + text(k); };
 }
-const Name mine = indexed("my"), miss = indexed("ms"), ready = indexed("rd"), set = indexed("set"),
+const Name mine = indexed("my"), miss = indexed("ms"), native = indexed("nt"), ready = indexed("rd"), set = indexed("set"),
            word_end = indexed("en"), clock_word = indexed("ck");
 
 // [%hwx_x] = the page's directory word.
@@ -58,6 +58,39 @@ std::string stack_address(const std::string& page, const std::string& word)
            "add.u32 %hwx_u, %hwx_u, %hwx_sd;\n"
            "and.b32 %hwx_u, %hwx_u, " + text(fs::kWaitChannels - 1) + ";\n"
            "mad.wide.u32 %hwx_x, %hwx_u, " + text(sizeof(fs::Area::stack_queue[0])) + ", %hwx_a;\n}\n";
+}
+
+// The same for a page in HBM: HBF's words if the two share them (WaitView::native_word 0), or some of the
+// eight behind each of those. Its parts come one by one (native_parts()), often from every block at a time, and
+// one word would serve them more slowly than the stack that it stands for.
+std::string native_address(const std::string& page, const std::string& word)
+{
+    return "{\n.reg .b32 %hwx_ss, %hwx_sd, %hwx_si;\n" + view("u32", "%hwx_ss", offsetof(fs::WaitView, native_line_shift)) +
+           "cvt.u32.u64 %hwx_u, " + word + ";\n"
+           "bfe.u32 %hwx_u, %hwx_u, " + text(arch::kDirectoryStackShift) + ", 4;\n"
+           "shl.b32 %hwx_u, %hwx_u, %hwx_ss;\n"
+           "sub.u32 %hwx_sd, " + text(std::countr_zero(fs::kWaitChannels)) + ", %hwx_ss;\n"
+           "shr.u32 %hwx_sd, " + page + ", %hwx_sd;\n" + view("u32", "%hwx_si", offsetof(fs::WaitView, native_shift)) +
+           "bfe.u32 %hwx_sd, %hwx_sd, 0, %hwx_si;\n"
+           "bfe.u32 %hwx_si, %hwx_sd, 0, %hwx_ss;\n"
+           "add.u32 %hwx_u, %hwx_u, %hwx_si;\n"
+           "and.b32 %hwx_u, %hwx_u, " + text(fs::kWaitChannels - 1) + ";\n"
+           "mad.wide.u32 %hwx_x, %hwx_u, " + text(sizeof(fs::Area::stack_queue[0])) + ", %hwx_a;\n"
+           "shr.u32 %hwx_sd, %hwx_sd, %hwx_ss;\n"
+           "shl.b32 %hwx_sd, %hwx_sd, 3;\n" + view("u32", "%hwx_si", offsetof(fs::WaitView, native_word)) +
+           "add.u32 %hwx_sd, %hwx_sd, %hwx_si;\n"
+           "cvt.u64.u32 %hwx_y, %hwx_sd;\n"
+           "add.s64 %hwx_x, %hwx_x, %hwx_y;\n}\n";
+}
+
+// Pages in HBM (WaitView::native_turn): %hwx_no, they queue; %hwx_vn, a page's turn. %hwx_vh keeps the turn of an
+// HBF page, %hwx_v.
+std::string native_turns()
+{
+    return ".reg .b64 %hwx_vn, %hwx_vh, %hwx_nw;\n.reg .pred %hwx_no, %hwx_nq;\nmov.b64 %hwx_vh, %hwx_v;\n" +
+           view("u32", "%hwx_u", offsetof(fs::WaitView, native_turn)) + "setp.ne.u32 %hwx_no, %hwx_u, 0;\n" +
+           view("u32", "%hwx_w", offsetof(fs::WaitView, take)) + "and.b32 %hwx_w, %hwx_w, %hwx_u;\n"
+           "cvt.u64.u32 %hwx_vn, %hwx_w;\n";
 }
 
 // target = the logical page in a directory word.
@@ -173,6 +206,7 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
     }
     const auto counts = options_.cache ? "sub.u32 %hwx_htn, %hwx_cnt, %hwx_msn;\nsub.u32 %hwx_htn, %hwx_htn, %hwx_inn;\n" +
                                              account({"%hwx_msn", "%hwx_htn", "%hwx_inn"})
+                        : options_.native ? account({"%hwx_msn", "%hwx_ntn"})
                                        : account({"%hwx_msn"});
     const auto n = text(sites.size());
     const auto each = [&](const std::function<std::string(std::size_t)>& code) {
@@ -184,7 +218,8 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
     std::string code = words + ".reg .b32 %hwx_rd<" + n + ">, %hwx_msn, %hwx_inn, %hwx_htn;\n" +
                        (options_.stacks ? ".reg .b64 %hwx_en<" + n + ">;\n" : std::string{}) +
                        ".reg .pred %hwx_ms<" + n + ">;\n"
-                       "mov.u32 %hwx_msn, 0;\nmov.u32 %hwx_inn, 0;\n";
+                       "mov.u32 %hwx_msn, 0;\nmov.u32 %hwx_inn, 0;\n" +
+                       (options_.native ? ".reg .pred %hwx_nt<" + n + ">;\n.reg .b32 %hwx_ntn;\nmov.u32 %hwx_ntn, 0;\n" : std::string{});
     const auto at_once = [&](std::size_t k) { return "or.b32 " + ready(k) + ", %hwx_now, " + text(fs::kReadyFlag) + ";\n"; };
     if (options_.cache) {
         code += ".reg .b32 %hwx_set<" + n + ">;\n.reg .b64 %hwx_ck<" + n + ">;\n.reg .pred %hwx_cc, %hwx_in;\n" +
@@ -245,8 +280,11 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
                 });
     } else {
         code += each([&](std::size_t k) {
-            return at_once(k) +
-                   "mov.pred " + miss(k) + ", " + mine(k) + ";\n";
+            if (!options_.native) return at_once(k) + "mov.pred " + miss(k) + ", " + mine(k) + ";\n";
+            // A page in HBM is not read from flash: no bank, no slot of the pool.
+            return at_once(k) + "and.b64 %hwx_x, " + sites[k].word + ", " + text(arch::kDirectoryNative) + ";\n"
+                   "setp.ne.and.u64 " + native(k) + ", %hwx_x, 0, " + mine(k) + ";\n"
+                   "setp.eq.and.u64 " + miss(k) + ", %hwx_x, 0, " + mine(k) + ";\n" + count_lanes(native(k), "%hwx_ntn");
         });
     }
     // The pages to read take their turns: one for all of them in the pool's
@@ -266,10 +304,18 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
                 "and.b32 %hwx_w, %hwx_w, %hwx_sv;\n"
                 "cvt.u64.u32 %hwx_v, %hwx_w;\n"
                 "shl.b64 %hwx_g, " + start + ", " + text(fs::kWaitQueueShift) + ";\n" +
+                (options_.native ? native_turns() : std::string{}) +
                 each([&](std::size_t k) {
                     const auto address = "[%hwx_x+" + text(offsetof(fs::Area, stack_queue)) + "]";
                     return stack_address(sites[k].page, sites[k].word) +
-                           "and.pred %hwx_p, " + miss(k) + ", %hwx_sq;\n"
+                           "and.pred %hwx_p, " + miss(k) + ", %hwx_sq;\n" +
+                           // An HBM page adds its own turn, to the word of its own share or to that of HBF.
+                           (options_.native ? "and.pred %hwx_nq, " + native(k) + ", %hwx_no;\n"
+                                              "selp.b64 %hwx_v, %hwx_vn, %hwx_vh, %hwx_nq;\n"
+                                              "mov.b64 %hwx_nw, %hwx_x;\n" + native_address(sites[k].page, sites[k].word) +
+                                              "selp.b64 %hwx_x, %hwx_x, %hwx_nw, %hwx_nq;\n"
+                                              "or.pred %hwx_p, %hwx_p, %hwx_nq;\n"
+                                            : std::string{}) +
                            "mov.b64 " + word_end(k) + ", 0;\n"
                            "@%hwx_p red.relaxed.gpu.global.max.u64 " + address + ", %hwx_g;\n"
                            "@%hwx_p atom.relaxed.gpu.global.add.u64 " + word_end(k) + ", " + address + ", %hwx_v;\n";
@@ -284,11 +330,17 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
                     one += without(offsetof(fs::WaitView, stack_turn), "$L__hbfsim_wsb_@n@_" + text(k)) +
                            "{\n.reg .b64 %hwx_v, %hwx_g;\n.reg .b32 %hwx_sv;\n.reg .pred %hwx_sq;\n" +
                            view("u32", "%hwx_sv", offsetof(fs::WaitView, stack_turn)) +
+                           (options_.native ? view("u32", "%hwx_u", offsetof(fs::WaitView, native_turn)) +
+                                                  "@" + native(k) + " mov.u32 %hwx_sv, %hwx_u;\n"
+                                            : std::string{}) +
                            "setp.ne.and.u32 %hwx_sq, %hwx_sv, 0, " + miss(k) + ";\n"
                            "shl.b64 %hwx_g, " + start + ", " + text(fs::kWaitQueueShift) + ";\n"
                            "setp.gt.u64 %hwx_p, " + word_end(k) + ", %hwx_g;\n"
                            "selp.b64 %hwx_g, " + word_end(k) + ", %hwx_g, %hwx_p;\n" +
                            view("u32", "%hwx_u", offsetof(fs::WaitView, stack_shift)) +
+                           (options_.native ? view("u32", "%hwx_w", offsetof(fs::WaitView, native_shift)) +
+                                                  "@" + native(k) + " mov.u32 %hwx_u, %hwx_w;\n"
+                                            : std::string{}) +
                            "@!%hwx_p shr.u32 %hwx_sv, %hwx_sv, %hwx_u;\n"
                            "cvt.u64.u32 %hwx_v, %hwx_sv;\n"
                            "add.u64 %hwx_g, %hwx_g, %hwx_v;\n"
@@ -296,6 +348,10 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
                                text(1U << (fs::kWaitQueueShift + fs::kReadyUnitShift - 1)) + ";\n"
                            "shr.u64 %hwx_g, %hwx_g, " + text(fs::kWaitQueueShift + fs::kReadyUnitShift) + ";\n"
                            "cvt.u32.u64 %hwx_u, %hwx_g;\n" +
+                           (options_.native ? "setp.ne.and.u32 %hwx_p, %hwx_sv, 0, " + native(k) + ";\n"
+                                              "or.b32 %hwx_w, %hwx_u, " + text(fs::kReadyFlag) + ";\n"
+                                              "@%hwx_p mov.u32 " + ready(k) + ", %hwx_w;\n"
+                                            : std::string{}) +
                            (options_.banks ? "mov.u32 %hwx_stack, %hwx_u;\n" : "") +
                            "sub.u32 %hwx_w, %hwx_u, %hwx_rk;\n"
                            "shl.b32 %hwx_w, %hwx_w, 1;\n"
@@ -324,6 +380,146 @@ std::string Emitter::page_by_page(const std::vector<Site>& claimed, const std::s
     });
     code += loads ? "$L__hbfsim_wzp_@n@:\n" : counts;
     return options_.cache ? code + install(sites) : code;
+}
+
+// Pages in HBM (WaitView::native_turn) that a group of copies reads (%hwx_cb<k>). The parts that it is the first to read
+// take their turns on the stack, for a request at %hwx_t0; whoever reads a part again waits for the latest lines of its
+// page. %hwx_cp is their deadline (0: none). A run that only counts takes turns of no length. %hbfsim_w_p then
+// names the part, and the claims of the group's other pages follow.
+std::string Emitter::native_parts(std::uint32_t copies) const
+{
+    static_assert(fs::kNativeParts << fs::kNativePartShift == 4096 && fs::kNativeParts == 8);
+    const Name in_hbm = indexed("cb"), words = indexed("cw"), first = indexed("cs"), fresh = indexed("cn"), queued = indexed("ce"),
+               lines = indexed("co"), latest = indexed("cr");
+    const auto page = [](std::uint32_t k) { return "%hbfsim_w_p" + text(k); };
+    const auto part = [](std::uint32_t k) { return "%hbfsim_w_d" + text(k); };
+    // [%hwx_x]: the page's lines, or when the latest of them arrive
+    const auto line = [&](std::uint32_t k, bool ready) {
+        return view("u64", "%hwx_x", offsetof(fs::WaitView, native_lines)) +
+               (ready ? view("u32", "%hwx_u", offsetof(fs::WaitView, pages)) + "mad.wide.u32 %hwx_x, %hwx_u, 8, %hwx_x;\n" : std::string{}) +
+               "mad.wide.u32 %hwx_x, " + page(k) + ", 8, %hwx_x;\n";
+    };
+    // target = the request's time on the queues' clock
+    const auto request = [](const std::string& target) { return "shl.b64 " + target + ", %hwx_t0, " + text(fs::kWaitQueueShift) + ";\n"; };
+    const auto n = text(copies);
+    const auto word = "[%hwx_x+" + text(offsetof(fs::Area, stack_queue)) + "]";
+    const auto each = [&](const std::function<std::string(std::uint32_t)>& code) {
+        std::string all;
+        for (std::uint32_t k = 0; k < copies; ++k) all += code(k);
+        return all;
+    };
+    std::string code = ".reg .b64 %hwx_cw<" + n + ">;\n.reg .pred %hwx_cb<" + n + ">;\n.reg .b32 %hwx_cp;\nmov.u32 %hwx_cp, 0;\n" +
+                       each([&](std::uint32_t k) {
+                           return "and.b32 %hwx_u, %hbfsim_w_m, " + text(1U << k) + ";\n"
+                                  "setp.ne.u32 %hwx_h, %hwx_u, 0;\n" + view("u64", "%hwx_y", offsetof(fs::WaitView, directory)) +
+                                  "setp.ne.and.u64 %hwx_h, %hwx_y, 0, %hwx_h;\n"
+                                  "mad.wide.u32 %hwx_x, " + page(k) + ", 8, %hwx_y;\n"
+                                  "mov.b64 " + words(k) + ", 0;\n"
+                                  // A pool without a cache never changes the word: the L1 cache may keep it for the page's next parts.
+                                  "@%hwx_h ld.global.u64 " + words(k) + ", [%hwx_x];\n";
+                       }) +
+                       "setp.ne.u32 %hwx_c, 0, 0;\n" + each([&](std::uint32_t k) {
+                           return "and.b64 %hwx_x, " + words(k) + ", " + text(arch::kDirectoryNative) + ";\n"
+                                  "setp.ne.u64 " + in_hbm(k) + ", %hwx_x, 0;\n"
+                                  "or.pred %hwx_c, %hwx_c, " + in_hbm(k) + ";\n";
+                       }) +
+                       "vote.sync.any.pred %hwx_c, %hwx_c, %hwx_am;\n"
+                       "@!%hwx_c bra $L__hbfsim_wnp_@n@;\n";
+    // %hwx_w = the turn of a part; a page's first part takes what the division leaves.
+    const auto part_turn = [&](std::uint32_t k) {
+        return view("u32", "%hwx_cy", offsetof(fs::WaitView, native_turn)) + view("u32", "%hwx_u", offsetof(fs::WaitView, take)) +
+               "and.b32 %hwx_cy, %hwx_cy, %hwx_u;\n"
+               "shr.u32 %hwx_w, %hwx_cy, 3;\n"
+               "and.b32 %hwx_cy, %hwx_cy, 7;\n"
+               "setp.eq.u32 %hwx_p, " + part(k) + ", 0;\n"
+               "@%hwx_p add.u32 %hwx_w, %hwx_w, %hwx_cy;\n";
+    };
+    // [%hwx_x + the stack queue]: the word of the part's stack
+    const auto queue_word = [&](std::uint32_t k) {
+        return native_address(page(k), words(k));
+    };
+    std::string claims = "{\n.reg .b64 %hwx_ce<" + n + ">, %hwx_co<" + n + ">, %hwx_cr<" + n + ">;\n.reg .b32 %hwx_cz, %hwx_ca, %hwx_cy, %hwx_r;\n"
+                         ".reg .pred %hwx_cs<" + n + ">, %hwx_cn<" + n + ">;\n" + clock("%hwx_cz") +
+                         "mov.u32 %hwx_ca, 0;\n" +
+                         // One lane per part notes it in the page's lines, which start anew with every launch. The same
+                         // round trip takes the turn, which goes back if the part had one, and asks for the latest lines.
+                         each([&](std::uint32_t k) {
+                             return native_part("%hwx_u", page(k), part(k)) + "selp.b32 %hwx_u, %hwx_u, -1, " + in_hbm(k) + ";\n"
+                                    "match.any.sync.b32 %hwx_w, %hwx_u, %hwx_am;\n"
+                                    "and.b32 %hwx_w, %hwx_w, %hwx_lt;\n"
+                                    "setp.eq.and.u32 " + first(k) + ", %hwx_w, 0, " + in_hbm(k) + ";\n" + line(k, false) +
+                                    "mov.u32 %hwx_w, 0;\n"
+                                    "mov.b64 %hwx_y, {%hwx_w, %hwx_ep};\n"
+                                    "@" + first(k) + " red.relaxed.gpu.global.max.u64 [%hwx_x], %hwx_y;\n"
+                                    "mov.u32 %hwx_u, 1;\nshl.b32 %hwx_u, %hwx_u, " + part(k) + ";\n"
+                                    "mov.b64 %hwx_y, {%hwx_u, %hwx_w};\n"
+                                    "mov.b64 " + lines(k) + ", 0;\n"
+                                    "@" + first(k) + " atom.relaxed.gpu.global.or.b64 " + lines(k) + ", [%hwx_x], %hwx_y;\n" +
+                                    line(k, true) + "mov.b64 " + latest(k) + ", 0;\n"
+                                    "@" + first(k) + " ld.relaxed.gpu.global.u64 " + latest(k) + ", [%hwx_x];\n" + queue_word(k) +
+                                    request("%hwx_y") + "@" + first(k) + " red.relaxed.gpu.global.max.u64 " + word + ", %hwx_y;\n" +
+                                    part_turn(k) + "cvt.u64.u32 %hwx_y, %hwx_w;\n"
+                                    "mov.b64 " + queued(k) + ", 0;\n"
+                                    "@" + first(k) + " atom.relaxed.gpu.global.add.u64 " + queued(k) + ", " + word + ", %hwx_y;\n";
+                         }) +
+                         each([&](std::uint32_t k) {
+                             return "cvt.u32.u64 %hwx_cy, " + lines(k) + ";\n"
+                                    "setp.eq.and.u32 %hwx_p, %hwx_cy, 0, " + first(k) + ";\n" + count_lanes("%hwx_p", "%hwx_ca") +
+                                    "shr.u32 %hwx_cy, %hwx_cy, " + part(k) + ";\n"
+                                    "and.b32 %hwx_cy, %hwx_cy, 1;\n"
+                                    "setp.eq.and.u32 " + fresh(k) + ", %hwx_cy, 0, " + first(k) + ";\n";
+                         }) +
+                         each([&](std::uint32_t k) {
+                             return "not.pred %hwx_c, " + fresh(k) + ";\nand.pred %hwx_c, %hwx_c, " + first(k) + ";\n" + queue_word(k) +
+                                    part_turn(k) + "cvt.u64.u32 %hwx_y, %hwx_w;\nneg.s64 %hwx_y, %hwx_y;\n"
+                                    "@%hwx_c red.relaxed.gpu.global.add.u64 " + word + ", %hwx_y;\n";
+                         }) +
+                         "mov.u32 %hwx_r, 0;\n" +
+                         each([&](std::uint32_t k) {
+                             // %hwx_w: when the part has left the stack.
+                             return request("%hwx_y") + "setp.gt.u64 %hwx_p, " + queued(k) + ", %hwx_y;\n"
+                                    "selp.b64 %hwx_x, " + queued(k) + ", %hwx_y, %hwx_p;\n" +
+                                    view("u32", "%hwx_w", offsetof(fs::WaitView, native_turn)) +
+                                    "setp.ne.and.u32 %hwx_h, %hwx_w, 0, " + fresh(k) + ";\n"
+                                    "shr.u32 %hwx_w, %hwx_w, 3;\n" + view("u32", "%hwx_u", offsetof(fs::WaitView, native_shift)) +
+                                    "@!%hwx_p shr.u32 %hwx_w, %hwx_w, %hwx_u;\n"
+                                    "cvt.u64.u32 %hwx_y, %hwx_w;\n"
+                                    "add.u64 %hwx_x, %hwx_x, %hwx_y;\n"
+                                    "add.u64 %hwx_x, %hwx_x, " + text(1U << (fs::kWaitQueueShift + fs::kReadyUnitShift - 1)) + ";\n"
+                                    "shr.u64 %hwx_x, %hwx_x, " + text(fs::kWaitQueueShift + fs::kReadyUnitShift) + ";\n"
+                                    "cvt.u32.u64 %hwx_w, %hwx_x;\n"
+                                    "or.b32 %hwx_w, %hwx_w, " + text(fs::kReadyFlag) + ";\n" + line(k, true) +
+                                    "mov.b64 %hwx_y, {%hwx_w, %hwx_ep};\n" +
+                                    view("u32", "%hwx_u", offsetof(fs::WaitView, take)) + "setp.ne.and.u32 %hwx_p, %hwx_u, 0, %hwx_h;\n"
+                                    "@%hwx_p red.relaxed.gpu.global.max.u64 [%hwx_x], %hwx_y;\n"
+                                    // The page's latest lines, if they have a time of this launch yet.
+                                    "mov.b64 {%hwx_cy, %hwx_u}, " + latest(k) + ";\n"
+                                    "setp.eq.and.u32 %hwx_p, %hwx_u, %hwx_ep, " + first(k) + ";\n"
+                                    "setp.lt.and.s32 %hwx_p, %hwx_cy, 0, %hwx_p;\n"
+                                    "not.pred %hwx_c, " + fresh(k) + ";\n"
+                                    "and.pred %hwx_p, %hwx_p, %hwx_c;\n"
+                                    "@%hwx_p mov.u32 %hwx_w, %hwx_cy;\n"
+                                    "or.pred %hwx_h, %hwx_h, %hwx_p;\n"
+                                    "shr.u64 %hwx_x, %hwx_t0, " + text(fs::kReadyUnitShift) + ";\n"
+                                    "cvt.u32.u64 %hwx_now, %hwx_x;\n"
+                                    "sub.u32 %hwx_u, %hwx_w, %hwx_now;\n"
+                                    "shl.b32 %hwx_u, %hwx_u, 1;\nshr.s32 %hwx_u, %hwx_u, 1;\n"
+                                    "@%hwx_h max.s32 %hwx_r, %hwx_r, %hwx_u;\n" + native_part("%hwx_u", page(k), part(k)) +
+                                    "@" + in_hbm(k) + " mov.u32 " + page(k) + ", %hwx_u;\n";
+                         }) +
+                         "mov.u32 %hwx_u, %smid;\n"
+                         "and.b32 %hwx_u, %hwx_u, " + text(fs::kWaitSms - 1) + ";\n"
+                         "mad.wide.u32 %hwx_y, %hwx_u, " + text(sizeof(fs::Area::wait_pages[0])) + ", %hwx_a;\n"
+                         "and.b32 %hwx_u, %hwx_am, %hwx_lt;\n"
+                         "setp.eq.u32 %hwx_p, %hwx_u, 0;\n"
+                         "setp.ne.and.u32 %hwx_p, %hwx_ca, 0, %hwx_p;\n"
+                         "cvt.u64.u32 %hwx_x, %hwx_ca;\n"
+                         "@%hwx_p red.relaxed.gpu.global.add.u64 [%hwx_y+" +
+                             text(offsetof(fs::Area, wait_pages) + 8 * fs::kWaitCountHits) + "], %hwx_x;\n" +
+                         clock_after("%hwx_u", "setp.eq.u32 %hwx_p, %hwx_r, -1;\n", "%hwx_cz", "wzn") +
+                         "sub.u32 %hwx_ex, %hwx_u, %hwx_cz;\n" + deadline(true) +
+                         "mov.u32 %hwx_cp, %hwx_nd;\nmov.u32 %hwx_nd, 0;\n}\n";
+    return code + rarely(claims) + "$L__hbfsim_wnp_@n@:\n";
 }
 
 // arch::directory_install for the pages with %hwx_ms: the CLOCK hand takes a

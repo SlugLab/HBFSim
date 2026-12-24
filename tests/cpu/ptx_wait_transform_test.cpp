@@ -685,6 +685,7 @@ int main()
                                     {"banks", [](Request& r) { r.fast_banks = true; }},
                                     {"cached_banks", [](Request& r) { r.fast_cache = r.fast_banks = true; }},
                                     {"striped_banks", [](Request& r) { r.fast_interleaved = r.fast_banks = true; }},
+                                    {"native", [](Request& r) { r.fast_interleaved = r.fast_banks = r.fast_native = true; }},
                                     {"shared", [](Request& r) { r.fast_cache = r.fast_shared_link = true; }},
                                     {"reads", [](Request& r) { r.fast_uncached = r.request_bytes = true; }}}) {
         auto pool = request_for(kPipeline);
@@ -702,8 +703,11 @@ int main()
             CHECK(count(text, "redux.sync.max.u32 %hwx_cover,") == snapshots);
             CHECK(count(text, "red.release.gpu.global.max.u64 [%hwx_covered_ptr]") > snapshots);
             CHECK(count(text, "setp.gt.and.s32 %hwx_p, %hwx_tk, 0, %hwx_p;") >= snapshots);
-            CHECK(count(text, "red.relaxed.gpu.global.add.u64 [%hwx_x+" +
-                              std::to_string(offsetof(hbfsim::fast_settle::Area, stack_queue)) + "]") == 0);
+            // A stack's turn is final. Only a copy whose part of an HBM page had one gives its own back, once per site.
+            const auto returned = count(text, "red.relaxed.gpu.global.add.u64 [%hwx_x+" +
+                                                  std::to_string(offsetof(hbfsim::fast_settle::Area, stack_queue)) + "]");
+            CHECK(returned == (pool.fast_native ? count(text, "atom.relaxed.gpu.global.or.b64 %hwx_co") : 0) &&
+                  (returned > 0) == pool.fast_native);
         }
         CHECK((count(text, "ld.relaxed.gpu.global.u64 %hwx_wd0") > 0) == directory);
         CHECK((count(text, ", %hwx_ck0, %hwx_nx0;") > 0) == pool.fast_cache);
@@ -734,6 +738,14 @@ int main()
         CHECK((count(text, "shl.b64 %hwx_wd0, %hwx_wd0, 16;") > 0) == directory);
         kinds[name] = out.output_ptx;
     }
+    // Pages in HBM take a turn on their stack only: no bank, no slot of the HBF pool.
+    CHECK(count(kinds["striped_banks"], "%hwx_nt") == 0);
+    CHECK(count(kinds["native"], "%hwx_nt0") > 0);
+    CHECK(count(kinds["native"], "atom.relaxed.gpu.global.add.u64 %hwx_bq0") ==
+          count(kinds["striped_banks"], "atom.relaxed.gpu.global.add.u64 %hwx_bq0"));
+    // Copies charge what they read of such a page, not the page: they note the part, and a new one takes a turn.
+    CHECK(count(kinds["striped_banks"], "%hwx_pt") == 0 && count(kinds["native"], "mov.u32 %hbfsim_w_d0, %hwx_pt;") > 0);
+    CHECK(count(kinds["native"], "atom.relaxed.gpu.global.or.b64 %hwx_co0") > 0);
     // A chain of dependent loads waits in the kernel, like any other.
     const std::string chain = R"(.version 9.0
 .target sm_120

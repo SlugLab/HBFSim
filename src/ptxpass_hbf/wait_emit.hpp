@@ -70,6 +70,9 @@
 // on page by page (by_page), still without a call:
 //   stacks  the page's directory word (arch_pool.hpp) names its stack, which
 //           has a queue of its own;
+//           Pages in HBM on those stacks (native): a copy notes the 512 bytes
+//           it reads of one, and new ones take their turn at the commit
+//           (native_parts()). Loads charge such a page as a whole;
 //   cache   the word tells whether the HBM cache holds the page. A resident
 //           page is ready at once, one whose fill is in flight when the fill
 //           ends. Any other page is read from the pool and installed;
@@ -155,6 +158,7 @@ struct Options {
     std::uint32_t page_shift{12};
     bool count_accesses{false};
     bool stacks{false};
+    bool native{false};       // with stacks: pages in HBM are registered, too (WaitView::native_turn)
     bool cache{false};
     bool flash{false};
     bool reads{false};
@@ -220,6 +224,7 @@ private:
                       const std::set<std::size_t>& apart = {});
     std::string turn_and_ready(const std::vector<Site>& sites, const std::string& start, bool copies) const;
     std::string page_by_page(const std::vector<Site>& sites, const std::string& start, bool loads) const;
+    std::string native_parts(std::uint32_t copies) const;
     std::string next_turn(const std::vector<Site>& sites, const std::string& pages, const std::string& start,
                           const std::string& all = {}) const;
     bool carries() const { return options_.each_load && !plan_.forward.empty(); }

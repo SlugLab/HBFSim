@@ -3,6 +3,7 @@
 #include "shared_pool_transport.hpp"
 #include <chrono>
 #include <cuda_runtime_api.h>
+#include <sys/prctl.h>
 #include <thread>
 
 namespace hbfsim::shared_pool {
@@ -20,8 +21,14 @@ class Service {
     void poll(std::stop_token stop, Link link)
     {
         using namespace std::chrono;
+        // A launch that asks while this thread sleeps waits for it, so with other clients the sleep is short and
+        // ends on time: by default Linux may add 50 us to it.
+        ::prctl(PR_SET_TIMERSLACK, 1UL);
         auto active = steady_clock::now();
+        std::atomic_ref peers(slots_[fast_settle::kLinkPeersSlot].pages);
         while (!stop.stop_requested()) {
+            const bool shared = queue_.shared();
+            peers.store(shared ? 1 : 0, std::memory_order_relaxed);
             for (unsigned i = 0; i < fast_settle::kLaunchSlots; ++i) {
                 auto& m = slots_[i];
                 std::atomic_ref request(m.pages);
@@ -44,7 +51,7 @@ class Service {
             }
             // Do not pin a core through model loading or long GPU waits.
             if (steady_clock::now() - active > milliseconds(1))
-                std::this_thread::sleep_for(microseconds(20));
+                std::this_thread::sleep_for(microseconds(shared ? 5 : 20));
         }
     }
 
@@ -53,7 +60,8 @@ public:
 
     Service(const char* path, Link link) : queue_(path, link)
     {
-        constexpr auto bytes = sizeof(Mailbox) * fast_settle::kLaunchSlots;
+        constexpr auto count = fast_settle::kLinkPeersSlot + 1;
+        constexpr auto bytes = sizeof(Mailbox) * count;
         void* p{};
         if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped) != cudaSuccess)
             throw std::runtime_error("cannot allocate shared pool mailboxes");
@@ -61,7 +69,8 @@ public:
         try {
             if (cudaHostGetDevicePointer(&address_, p, 0) != cudaSuccess)
                 throw std::runtime_error("cannot map shared pool mailboxes");
-            std::fill_n(slots_, fast_settle::kLaunchSlots, Mailbox{});
+            std::fill_n(slots_, count, Mailbox{});
+            slots_[fast_settle::kLinkPeersSlot].pages = queue_.shared() ? 1 : 0;
             worker_ = std::jthread([this, link](std::stop_token stop) { poll(stop, link); });
         } catch (...) {
             cudaFreeHost(p);

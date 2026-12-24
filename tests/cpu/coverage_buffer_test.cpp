@@ -10,9 +10,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -134,8 +136,34 @@ int approve_then_leave(const std::filesystem::path& path, Leave leave)
 
 }  // namespace
 
-int main()
+std::size_t queue_files(const std::filesystem::path& directory)
 {
+    std::size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory))
+        if (entry.path().filename().string().find(".queue-") != std::string::npos)
+            ++count;
+    return count;
+}
+
+// Two decisions repeated, as the launch gate does, then an unclean end; for
+// tests/integration/test_recover_coverage.py.
+int leave_queued(const char* path, const char* how)
+{
+    auto* writer = new hbfsim::CoverageWriter(
+        path, hbfsim::coverage_writer_options_from_environment());
+    hbfsim::CoverageText first{hbfsim::coverage_record_tail(allowed(1))};
+    hbfsim::CoverageText second{hbfsim::coverage_record_tail(allowed(2))};
+    writer->append(allowed(0));
+    for (std::uintptr_t index = 1; index <= 6000; ++index)
+        writer->append_allowed(index, index % 3 == 0 ? second : first);
+    if (std::string(how) == "kill") ::raise(SIGKILL);
+    ::_exit(0);
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 4 && std::string(argv[1]) == "--leave-queued")
+        return leave_queued(argv[2], argv[3]);
     const auto root = std::filesystem::temp_directory_path() /
                       ("hbfsim-coverage-buffer-" + std::to_string(::getpid()));
     std::filesystem::remove_all(root);
@@ -338,6 +366,121 @@ int main()
         CHECK(lines(path) == 4);
     }
 
+    // Repeated decisions go through the queue: no system call each, every
+    // record written once, in order, and complete, also between records that
+    // do not go through it. The queue file goes with the writer.
+    {
+        const auto path = root / "queued.jsonl";
+        constexpr int kRecords = 50000;
+        const auto expected = [](int index) {
+            auto decision = allowed(index % 7);
+            decision.address = static_cast<std::uintptr_t>(index);
+            return hbfsim::coverage_record_line(decision);
+        };
+        {
+            hbfsim::CoverageWriter writer(path, buffered(1u << 20, std::chrono::milliseconds(3)));
+            std::vector<hbfsim::CoverageText> texts;
+            for (int kind = 0; kind < 7; ++kind)
+                texts.push_back({hbfsim::coverage_record_tail(allowed(kind))});
+            for (int index = 0; index < kRecords; ++index) {
+                if (index % 1000 == 500) {
+                    auto decision = allowed(index % 7);
+                    decision.address = static_cast<std::uintptr_t>(index);
+                    writer.append(decision);
+                } else {
+                    writer.append_allowed(static_cast<std::uintptr_t>(index), texts[index % 7]);
+                }
+            }
+            CHECK(queue_files(root) == 1);
+            writer.flush();
+            CHECK(lines(path) == kRecords);
+            for (int index = 0; index < 5; ++index)
+                writer.append_allowed(static_cast<std::uintptr_t>(kRecords + index),
+                                      texts[(kRecords + index) % 7]);
+        }
+        CHECK(queue_files(root) == 0);
+        std::ifstream input(path);
+        std::string line;
+        int index = 0;
+        bool same = true;
+        for (; std::getline(input, line); ++index) same = same && line + '\n' == expected(index);
+        CHECK(same);
+        CHECK(index == kRecords + 5);
+    }
+
+    // Queued records reach the file by themselves; a denial brings them along.
+    {
+        const auto path = root / "queued-idle.jsonl";
+        hbfsim::CoverageWriter writer(path, buffered(4096, std::chrono::milliseconds(20)));
+        hbfsim::CoverageText text{hbfsim::coverage_record_tail(allowed(0))};
+        for (int round = 1; round <= 3; ++round) {
+            writer.append_allowed(0, text);
+            bool written = false;
+            for (int wait = 0; wait < 200 && !written; ++wait) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                written = lines(path) == static_cast<std::size_t>(round);
+            }
+            CHECK(written);
+        }
+        writer.append_allowed(0, text);
+        CHECK(!hbfsim::coverage_decision_permits_launch(writer, denied()));
+        CHECK(lines(path) == 5);
+    }
+
+    // Several threads, and a slow disk behind the background thread.
+    {
+        const auto path = root / "queued-threads.jsonl";
+        {
+            hbfsim::CoverageWriter writer(path, buffered(4096, std::chrono::milliseconds(2)));
+            fdatasync_delay_ms = 10;
+            std::vector<std::thread> threads;
+            for (int thread = 0; thread < 4; ++thread)
+                threads.emplace_back([&, thread] {
+                    hbfsim::CoverageText text{hbfsim::coverage_record_tail(allowed(thread))};
+                    for (int index = 0; index < 20000; ++index)
+                        writer.append_allowed(static_cast<std::uintptr_t>(index), text);
+                });
+            for (auto& thread : threads) thread.join();
+            fdatasync_delay_ms = 0;
+        }
+        CHECK(lines(path) == 80000);
+    }
+
+    // fork(): the child does not write the parent's queued records again and
+    // queues its own.
+    {
+        const auto path = root / "queued-fork.jsonl";
+        static hbfsim::CoverageWriter* writer =
+            new hbfsim::CoverageWriter(path, buffered(4096, kHour));
+        hbfsim::CoverageText text{hbfsim::coverage_record_tail(allowed(0))};
+        for (int index = 0; index < 4; ++index) writer->append_allowed(1, text);
+        const pid_t child = ::fork();
+        if (child == 0) {
+            for (int index = 0; index < 3; ++index) writer->append_allowed(2, text);
+            delete writer;
+            ::_exit(0);
+        }
+        for (int index = 0; index < 4; ++index) writer->append_allowed(1, text);
+        int status = 0;
+        CHECK(child > 0 && ::waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        delete writer;
+        CHECK(lines(path) == 11);
+        CHECK(queue_files(root) == 0);
+    }
+
+    // Without a place for the queue every record is written at once.
+    {
+        const auto path = root / "queued-full.jsonl";
+        hbfsim::CoverageWriter writer(path, buffered(4096, kHour));
+        std::vector<hbfsim::CoverageText> texts;
+        for (int kind = 0; kind < 17000; ++kind)  // more texts than a queue holds
+            writer.append_allowed(3, texts.emplace_back(hbfsim::CoverageText{
+                                         hbfsim::coverage_record_tail(allowed(kind))}));
+        writer.flush();
+        CHECK(lines(path) == 17000);
+    }
+
     // A failing flush makes the next decision, and every later one, reject.
     {
         const auto path = root / "failing.jsonl";
@@ -355,6 +498,26 @@ int main()
         CHECK(threw);
         CHECK(!hbfsim::coverage_decision_permits_launch(writer, allowed(3)));
         CHECK(!hbfsim::coverage_decision_permits_launch(writer, allowed(4)));
+    }
+
+    // The same for queued records.
+    {
+        const auto path = root / "failing-queued.jsonl";
+        hbfsim::CoverageWriter writer(path, buffered(4096, std::chrono::milliseconds(5)));
+        hbfsim::CoverageText text{hbfsim::coverage_record_tail(allowed(0))};
+        writer.append_allowed(0, text);
+        fail_next_fdatasync = 1;
+        bool rejected = false;
+        for (int wait = 0; wait < 400 && !rejected; ++wait) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            try {
+                writer.append_allowed(0, text);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+        }
+        CHECK(rejected);
+        CHECK(!hbfsim::coverage_decision_permits_launch(writer, allowed(1)));
     }
 
     // A failing threshold flush rejects the decision that triggered it.

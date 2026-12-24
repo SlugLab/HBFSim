@@ -126,7 +126,7 @@ extern "C" __device__ u64 __hbfsim_tma_issue(
                     if (prev_range != r.range_id || prev_page != page) {
                         hbfsim::arch::DeviceArchOps ops{};
                         auto result = hbfsim::arch::arch_access(ops, *pools.table,
-                            pool.index, page, md.bytes, 0, gpu_time_ns(), grid_epoch(), cfg->time_scale);
+                            pool.index, page, md.bytes, 0, gpu_time_ns(), grid_epoch(), cfg->time_scale, addr);
                         if (!result.valid) return 0;
                         ready = max(ready, result.ready_ns);
                         prev_page = page;

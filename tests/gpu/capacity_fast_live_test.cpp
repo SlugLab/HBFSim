@@ -62,24 +62,28 @@ std::vector<std::byte> page_image(std::uint64_t page)
     return bytes;
 }
 
-std::string capacity_module(const std::string& ptx)
+std::string capacity_module(const std::string& ptx, bool wait)
 {
     hbfsim::ptx::TransformRequest request{};
     request.full_ptx = ptx;
     request.fast_settle = true;
     request.fast_capacity = true;
+    request.fast_wait = wait;  // the default timing: the kernel itself waits
 #if defined(HBFSIM_SETTLE_LIVE_PTXAS)
     request.ptxas = HBFSIM_SETTLE_LIVE_PTXAS;
 #endif
     const auto result = hbfsim::ptx::transform_ptx(request);
     if (!result.modified) throw std::runtime_error("capacity pass did not modify the module");
+    if ((result.wait_mode == "wait") != wait) throw std::runtime_error("mode: " + result.consume_refusal);
     return result.output_ptx;
 }
 
 }  // namespace
 
-int main()
+// --wait: the module has the in-kernel wait instead of the settle rule.
+int main(int argc, char** argv)
 {
+    const bool wait = argc > 1 && std::string(argv[1]) == "--wait";
     int devices = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&devices) != CUDA_SUCCESS || devices == 0) {
         std::puts("{\"status\":\"SKIP\",\"reason\":\"no CUDA device\"}");
@@ -96,7 +100,7 @@ int main()
         // Replace the plain settle module with the capacity one.
         ck(cuModuleUnload(fx.settled), "unload settle module");
         fx.settled = nullptr;
-        const auto cap_ptx = capacity_module(ptx);
+        const auto cap_ptx = capacity_module(ptx, wait);
         char log[16384] = {};
         CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
         void* values[] = {log, reinterpret_cast<void*>(sizeof(log))};

@@ -59,9 +59,15 @@ class SassCmakeToolchain(unittest.TestCase):
                 'cmake_minimum_required(VERSION 3.20)\nproject(sass_toolchain NONE)\nenable_testing()\n'
                 f'include("{ROOT / "cmake" / "packages" / "sass.cmake"}")\n')
             env = dict(os.environ)
-            env['PATH'] = os.pathsep.join(p for p in env.get('PATH', '').split(os.pathsep)
-                                          if p and not (Path(p) / 'rustc').exists()
-                                          and not (Path(p) / 'cargo').exists())
+            # Some distributions install Rust, Ninja and CMake together in
+            # /usr/bin. Keep the build tools accessible without exposing Rust.
+            path = tmp / 'bin'
+            path.mkdir()
+            for name in ('cmake', 'ctest', 'ninja', 'make', 'mkdir', 'sh', 'python3'):
+                executable = shutil.which(name)
+                if executable:
+                    (path / name).symlink_to(executable)
+            env['PATH'] = str(path)
             env.pop('RUSTC', None)
             build = tmp / 'build'
             configure = subprocess.run(

@@ -3,6 +3,7 @@
 #include <hbfsim/launch_gate_abi.hpp>
 #include <array>
 #include <iostream>
+#include <string_view>
 
 extern "C" const void* hbfsim_launch_gate_get_api(std::uint32_t) noexcept;
 extern "C" std::uint64_t hbfsim_begin_module_load_from_ptx(const char*,std::size_t) noexcept;
@@ -19,7 +20,8 @@ struct Output {
 };
 
 int main(int argc, char** argv) try {
-    CHECK(argc == 4);
+    const bool near = argc == 5 && std::string_view(argv[4]) == "--short-delay";
+    CHECK(argc == 4 || near);
     const auto pairs = std::stoi(argv[3]);
     const auto init = cuInit(0);
     if (init == CUDA_ERROR_NO_DEVICE) return 77;
@@ -146,6 +148,25 @@ int main(int argc, char** argv) try {
                 CUDA(cuTensorMapReplaceAddress(&map,reinterpret_cast<void*>(base)));
                 CUDA(cuMemcpyHtoD(descriptor,&map,sizeof(map)));
                 run(0,0,-3,live?200:0);
+            }
+            if (near) {
+                // Alternate the order of Zero and the three timed transfers.
+                // The same tile and independent work also run without probes.
+                for (unsigned work : {0u,length==256?3335u:3352u,length==256?9769u:9787u}) {
+                    run(0, work, -2, live ? 20 : 0, live);
+                    for (int pair = 0; pair < pairs; ++pair) {
+                        if (!live) {
+                            run(0, work, pair, 0);
+                            continue;
+                        }
+                        constexpr unsigned delay[] = {20, 10, 20, 50};
+                        for (int j = 0; j < 4; ++j) {
+                            const int arm = (pair + j) % 4;
+                            run(0, work, pair, delay[arm], arm == 0);
+                        }
+                    }
+                }
+                continue;
             }
             if (!live) continue;
             for (unsigned work : {0u,length==256?3335u:3352u,length==256?9769u:9787u}) {

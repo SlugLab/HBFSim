@@ -443,6 +443,44 @@ int main()
                     std::string::npos,
             "CTA-group::2 was not forced through the software-only helper path");
 
+    // Parsing a multicast transfer for the software model must not report
+    // coverage by the live helper, even with a checked wait and one CTA group.
+    const std::string live_tile = R"ptx(
+.version 9.0
+.target sm_120
+.address_size 64
+.visible .entry live_tile(.param .u64 descriptor) {
+ .reg .b64 %rd<5>;
+ .reg .b32 %r<2>;
+ .reg .pred %p<2>;
+ ld.param.u64 %rd1, [descriptor];
+ fence.proxy.tensormap::generic.acquire.gpu [%rd1], 128;
+ mbarrier.init.shared::cta.b64 [%rd3], 1;
+ mbarrier.arrive.expect_tx.shared::cta.b64 %rd4, [%rd3], 256;
+ cp.async.bulk.tensor.1d.shared::cta.global.tile.mbarrier::complete_tx::bytes
+     [%rd2], [%rd1, {%r1}], [%rd3];
+$L_poll:
+ mbarrier.test_wait.shared::cta.b64 %p1, [%rd3], %rd4;
+ @!%p1 bra $L_poll;
+ ret;
+})ptx";
+    const auto unicast = hbfsim::ptx::transform_tma(live_tile, "live_tile", {}, true);
+    require(unicast.modified && unicast.rejection_reason.empty(),
+            "live helper rejected the checked unicast read");
+    auto multicast_tile = live_tile;
+    const std::string target = "shared::cta.global.tile";
+    multicast_tile.replace(find(multicast_tile, target), target.size(),
+                           "shared::cluster.global.tile");
+    multicast_tile.insert(find(multicast_tile, "bytes\n") + 5, ".multicast::cluster");
+    multicast_tile.insert(find(multicast_tile, "[%rd3];\n$L_poll") + 6, ", 3");
+    require(hbfsim::ptx::transform_tma(multicast_tile, "live_tile").modified,
+            "software model failed to recognize the multicast fixture");
+    const auto multicast =
+        hbfsim::ptx::transform_tma(multicast_tile, "live_tile", {}, true);
+    require(!multicast.modified && multicast.output_ptx.empty() &&
+                multicast.rejection_reason == "unsupported_tma_transfer",
+            "live helper accepted a cluster multicast");
+
     const std::string phase_reuse = R"ptx(
 .version 9.0
 .target sm_120

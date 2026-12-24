@@ -52,7 +52,8 @@ static_assert(hbfsim::device::kDeviceStateBytes ==
               hbfsim::host_service::kDeviceStateBytes);
 static_assert(hbfsim::host_service::kDeviceStateBytes ==
               sizeof(HostState) + sizeof(hbfsim::host_service::DeviceWaitTrack) +
-                  sizeof(hbfsim::host_service::ControlSnapshot));
+                  sizeof(hbfsim::host_service::ControlSnapshot) +
+                  sizeof(hbfsim::launch_pages::Table));
 
 bool zero(const hbfsim_wait_stats& stats)
 {

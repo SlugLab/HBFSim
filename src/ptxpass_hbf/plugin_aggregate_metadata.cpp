@@ -744,8 +744,17 @@ extern "C" int process_input(const char* input, int length, char* output)
             const auto consume=hbfsim::fast_impl::consume_from_environment();
             request.fast_consume=choice.settle && consume.consume;
             request.fast_consume_slack=request.fast_consume && consume.slack;
+            request.fast_wait=choice.settle && consume.wait;
+            request.fast_wait_or_slack=consume.automatic;
+            if (request.fast_wait) request.fast_page_shift=hbfsim::fast_impl::page_shift_from_environment();
+            request.fast_access_count=request.fast_wait && hbfsim::fast_impl::access_count_from_environment();
             request.fast_cache=choice.settle && choice.cache;
             request.fast_interleaved=choice.interleaved;
+            request.fast_uncached=choice.uncached;
+            request.fast_random_cache=choice.random_cache;
+            request.fast_banks=request.fast_wait && hbfsim::fast_impl::bank_queues_from_environment();
+            request.fast_block_frequency=request.fast_wait && hbfsim::fast_impl::block_frequency_from_environment();
+            request.fast_shared_link=[] { const char* v=std::getenv("HBFSIM_SHARED_POOL"); return v!=nullptr && *v!='\0'; }();
             fast_impl_reason=choice.reason;
             if (request.fast_settle) {
                 // Native register counts for the settle waves: HBFSIM_PTXAS
@@ -886,12 +895,9 @@ extern "C" int process_input(const char* input, int length, char* output)
             manifest["fast_impl"]="helper";
             manifest["fast_impl_reason"]=fast_impl_reason;
         }
-        if (request.fast_consume) {
-            if (transformed.consume_refusal.empty())
-                manifest["fast_wait"]=request.fast_consume_slack ? "slack" : "consume";
-            else
-                manifest["fast_wait_reason"]=transformed.consume_refusal;
-        }
+        if (!transformed.wait_mode.empty()) manifest["fast_wait"]=transformed.wait_mode;
+        if (!transformed.consume_refusal.empty()) manifest["fast_wait_reason"]=transformed.consume_refusal;
+        if (transformed.inlined_calls != 0) manifest["fast_inlined_calls"]=transformed.inlined_calls;
         manifest.update(future_fields);
         if(mode==hbfsim::timing_future::kMode) {
             manifest["ptx_target"]="sm_120";

@@ -133,6 +133,10 @@ add_library(
     src/protocol/page_directory.cpp
     src/ptxpass_hbf/ptx_memory_op.cpp
     src/ptxpass_hbf/transform.cpp
+    src/ptxpass_hbf/flash_emit.cpp
+    src/ptxpass_hbf/inline_calls.cpp
+    src/ptxpass_hbf/wait_emit.cpp
+    src/ptxpass_hbf/wait_pages_emit.cpp
     src/reporting/coverage_writer.cpp
     src/reporting/durable_append.cpp
 )
@@ -227,6 +231,10 @@ add_executable(hbfsim_arch_pool_tests tests/cpu/arch_pool_test.cpp)
 target_link_libraries(hbfsim_arch_pool_tests PRIVATE hbfsim_core Threads::Threads)
 add_test(NAME arch_pool COMMAND hbfsim_arch_pool_tests)
 set_tests_properties(arch_pool PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(launch_pages_test tests/cpu/launch_pages_test.cpp)
+target_link_libraries(launch_pages_test PRIVATE hbfsim_core Threads::Threads)
+add_test(NAME launch_pages COMMAND launch_pages_test)
 
 add_executable(hbfsim_vmm_tests tests/cpu/vmm_test.cpp)
 target_link_libraries(hbfsim_vmm_tests PRIVATE hbfsim_core)

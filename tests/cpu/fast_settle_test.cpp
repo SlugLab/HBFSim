@@ -76,22 +76,24 @@ void epoch_is_never_zero_or_never()
 void latency_bound_delay_is_chain_times_latency()
 {
     const auto d = described(a3_table(), 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
-    // Four first touches in sequence by one warp, four pages in all.
-    CHECK(fs::settle_delay_ns(d, 4, 4) == 80'000);
+    // Four first touches in sequence by one warp, four pages in all: each
+    // pays its sense and its own transfer (3 ns).
+    CHECK(fs::settle_delay_ns(d, 4, 4) == 80'012);
     // One page.
-    CHECK(fs::settle_delay_ns(d, 1, 1) == 20'000);
+    CHECK(fs::settle_delay_ns(d, 1, 1) == 20'003);
     CHECK(fs::settle_delay_ns(d, 0, 0) == 0);
 }
 
-void bandwidth_bound_delay_is_pages_times_transfer()
+void bandwidth_bound_delay_is_one_sense_and_the_stream()
 {
     const auto d = described(a3_table(), 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
     // The transfer is kept in picoseconds: ceil(4096 B * 1e12 / 1.536e12
     // B/s) = 2,667 ps per page (2.667 ns; rounding to whole ns per page
-    // would charge 3 ns, 12.5 % more). 16,384 pages: ceil(43,696,128 ps).
-    CHECK(d.stack_transfer_ps == 2'667);
-    CHECK(fs::settle_delay_ns(d, 16'384, 1) == 43'697);
-    CHECK(fs::settle_delay_ns(d, 16'384, 4) == 80'000);
+    // would charge 3 ns, 12.5 % more). 16,384 pages: the sense of the first
+    // and ceil(43,696,128 ps).
+    CHECK(d.stack_transfer_ps == 2'667 && d.sense_ns == 20'000);
+    CHECK(fs::settle_delay_ns(d, 16'384, 1) == 20'000 + 43'697);
+    CHECK(fs::settle_delay_ns(d, 16'384, 4) == 80'012);
 }
 
 void stacks_split_the_pages()
@@ -102,7 +104,21 @@ void stacks_split_the_pages()
     // Per stack: ceil(4096 * 4 * 1e12 / 1.536e12) = 10,667 ps; 16,385 pages
     // over 4 stacks: the fullest stack holds 4,097.
     CHECK(d.stack_transfer_ps == 10'667);
-    CHECK(fs::settle_delay_ns(d, 16'385, 1) == (4'097ULL * 10'667 + 999) / 1000);
+    CHECK(fs::settle_delay_ns(d, 16'385, 1) == 20'000 + (4'097ULL * 10'667 + 999) / 1000);
+    // Claims of a pool of several stacks count pages per stack, whether or
+    // not the stacks carry native traffic; one stack needs no count.
+    const fs::RangeSpan r{kBase, 1ULL << 20, 1, 4096, 0, 8192};
+    const auto plan = fs::plan_page_states(&r, 1, table, fs::kMaxStatePages);
+    CHECK(plan.striped && d.interleaved == 1);
+    CHECK(!fs::plan_page_states(&r, 1, a3_table(), fs::kMaxStatePages).striped);
+    CHECK(!fs::plan_page_states(&r, 1, table, fs::kMaxStatePages, true).striped);
+    // The page directory names each page's logical page and stack.
+    const auto spans = fs::directory_spans(plan, &r, 1);
+    CHECK(spans.size() == 1 && spans[0].first == 0 && spans[0].pages == 256 && spans[0].logical == 2);
+    const auto words = fs::directory_image(spans[0], 4);
+    CHECK(hbfsim::arch::directory_page(words[5]) == 7 && hbfsim::arch::directory_stack(words[5]) == 3);
+    const fs::RangeSpan far{kBase, 4096, 1, 4096, 0, 1ULL << 60};
+    CHECK(fs::directory_spans(plan, &far, 1).empty());
 }
 
 void linked_pool_adds_link_transfer_and_round_trip()
@@ -112,19 +128,30 @@ void linked_pool_adds_link_transfer_and_round_trip()
     table.pools[0].link_rtt_ns = 1'000;
     table.pools[0].link_bandwidth_bytes_per_s = 64'000'000'000ULL;  // 64 ns/page
     const auto d = described(table, 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
-    // One page: max(20 us, 3 ns) + 64 ns + 1 us, as arch::pool_service.
+    // One page: 20 us + max(3 ns, 64 ns) + 1 us, as arch::pool_service.
     CHECK(fs::settle_delay_ns(d, 1, 1) == 21'064);
-    // Link-bound: 16,384 x 64 ns + 1 us.
-    CHECK(fs::settle_delay_ns(d, 16'384, 1) == 16'384ULL * 64 + 1'000);
+    // Link-bound: one sense, 16,384 x 64 ns, one round trip.
+    CHECK(fs::settle_delay_ns(d, 16'384, 1) == 20'000 + 16'384ULL * 64 + 1'000);
+    // A link as fast as the stack (the daisy chain with nothing cached) costs
+    // what the pool costs without it.
+    table.pools[0].flags |= hbfsim::arch::kPoolSharedWithNative;
+    table.pools[0].link_rtt_ns = 0;
+    table.pools[0].link_bandwidth_bytes_per_s = table.pools[0].bandwidth_bytes_per_s;
+    const auto chain = described(table, 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
+    const auto direct = described(a3_table(), 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
+    for (const std::uint64_t pages : {1ULL, 6'144ULL, 100'000ULL})
+        for (const std::uint64_t elapsed : {0ULL, 30'000ULL})
+            CHECK(fs::settle_delay_overlap_ns(chain, pages, 20'003, elapsed) ==
+                  fs::settle_delay_overlap_ns(direct, pages, 20'003, elapsed));
 }
 
 void time_scale_multiplies_every_term()
 {
     const auto d = described(a3_table(), 3, {{kBase, 64ULL << 20, 1, 4096, 0}});
-    CHECK(fs::settle_delay_ns(d, 4, 4) == 240'000);
-    CHECK(fs::settle_delay_ns(d, 16'384, 1) == (16'384ULL * 3 * 2'667 + 999) / 1000);
+    CHECK(fs::settle_delay_ns(d, 4, 4) == 240'036);
+    CHECK(fs::settle_delay_ns(d, 16'384, 1) == 60'000 + (16'384ULL * 3 * 2'667 + 999) / 1000);
     // fast_modeled_ns keeps the unscaled service time per page.
-    CHECK(d.unscaled_page_service_ns == 20'000);
+    CHECK(d.unscaled_page_service_ns == 20'003);
 }
 
 void plan_covers_the_hull_and_marks_registered_pages()
@@ -321,10 +348,10 @@ void slack_delay_is_stall_or_unhidden_transfer()
     const auto d = described(a3_table(), 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
     CHECK(fs::slack_delay_ns(d, 4, 50'000, 0) == 50'000);
     CHECK(fs::slack_delay_ns(d, 0, 50'000, 0) == 0);
-    // 16,384 pages x 2.667 ns = 43,697 ns of transfer; the kernel ran 10 us.
-    CHECK(fs::slack_delay_ns(d, 16'384, 0, 10'000) == 33'697);
-    CHECK(fs::slack_delay_ns(d, 16'384, 45'000, 10'000) == 45'000);
-    CHECK(fs::slack_delay_ns(d, 16'384, 0, 60'000) == 0);
+    // 20 us + 16,384 pages x 2.667 ns = 63,697 ns; the kernel ran 10 us.
+    CHECK(fs::slack_delay_ns(d, 16'384, 0, 10'000) == 53'697);
+    CHECK(fs::slack_delay_ns(d, 16'384, 55'000, 10'000) == 55'000);
+    CHECK(fs::slack_delay_ns(d, 16'384, 0, 64'000) == 0);
 }
 
 // The consume variants read the page service (low half) and the per-page
@@ -334,12 +361,12 @@ void consume_view_packs_service_and_pool_transfer()
 {
     const auto d = described(a3_table(), 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
     // High half: the per-page pool transfer in picoseconds.
-    CHECK(fs::consume_view(d) == (20'000ULL | (2'667ULL << 32)));
+    CHECK(fs::consume_view(d) == (20'003ULL | (2'667ULL << 32)));
     CHECK(d.consume_view == fs::consume_view(d));
     auto table = a3_table();
     table.pools[0].stacks = 4;
     const auto four = described(table, 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
-    CHECK(fs::consume_view(four) == (20'000ULL | (2'667ULL << 32)));  // ceil(10,667 / 4)
+    CHECK(fs::consume_view(four) == (20'011ULL | (2'667ULL << 32)));  // ceil(10,667 / 4)
     CHECK(fs::kConsumeViewOffset == offsetof(fs::Descriptor, consume_view));
 }
 
@@ -355,6 +382,12 @@ void consume_cap_keeps_register_limited_occupancy()
     // A 12 KiB tile permits seven 128-thread blocks on SM 120.
     CHECK(fs::wait_register_cap_sm120(40, 128, 12288) == 72);
     CHECK(fs::wait_register_cap_sm120(40, 128, 0) == 0);
+    // Room for the claims of a cached pool: 72 has it; five blocks of 128 threads
+    // with 96 registers become four with 128.
+    CHECK(fs::wait_register_cap_sm120(94, 128, 16384) == 96);
+    CHECK(fs::roomier_register_cap(72, 40, 128) == 72 && fs::roomier_register_cap(0, 40, 128) == 0);
+    CHECK(fs::roomier_register_cap(96, 94, 128) == 128 && fs::roomier_register_cap(96, 86, 128) == 128);
+    CHECK(fs::roomier_register_cap(96, 94, 0) == 96 && fs::roomier_register_cap(128, 120, 256) == 128);
     CHECK(fs::wait_register_cap_sm120(0, 128, 12288) == 0);
     CHECK(fs::consume_register_cap(40, 128, 1536) == 0);    // thread-limited
     CHECK(fs::consume_register_cap(0, 128, 1536) == 0);     // unknown
@@ -376,13 +409,13 @@ void settle_delay_overlaps_the_transfer_with_the_kernel()
     auto table = a3_table();
     table.pools[0].stacks = 8;
     const auto striped = described(table, 1, {{kBase, 64ULL << 20, 1, 4096, 0}});
-    CHECK(fs::settle_delay_overlap_ns(striped, 1'000, 0, 0, 125) == 2'667);
-    CHECK(fs::settle_delay_overlap_ns(striped, 1'000, 0, 0, 900) == 19'201);
-    // 1,000 pages: ceil(2,667,000 ps) = 2,667 ns of transfer.
-    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 0) == 2'667);
-    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 1'000) == 1'667);
-    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 5'000, 1'000) == 5'000);
-    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 5'000) == 0);
+    CHECK(fs::settle_delay_overlap_ns(striped, 1'000, 0, 0, 125) == 22'667);
+    CHECK(fs::settle_delay_overlap_ns(striped, 1'000, 0, 0, 900) == 39'201);
+    // 1,000 pages: the sense and ceil(2,667,000 ps) = 2,667 ns of transfer.
+    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 0) == 22'667);
+    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 1'000) == 21'667);
+    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 25'000, 1'000) == 25'000);
+    CHECK(fs::settle_delay_overlap_ns(d, 1'000, 0, 30'000) == 0);
     CHECK(fs::settle_delay_overlap_ns(d, 0, 5'000, 0) == 0);
 }
 
@@ -525,7 +558,7 @@ int main()
     the_settle_wait_has_no_cap_by_default();
     epoch_is_never_zero_or_never();
     latency_bound_delay_is_chain_times_latency();
-    bandwidth_bound_delay_is_pages_times_transfer();
+    bandwidth_bound_delay_is_one_sense_and_the_stream();
     stacks_split_the_pages();
     linked_pool_adds_link_transfer_and_round_trip();
     time_scale_multiplies_every_term();

@@ -828,8 +828,18 @@ struct Runner {
                       "<= 1,000 x 3,000");
         } else {
             r.truth_ns = kmax * d;
-            r.exact("charged_wait_ns", double(counters.charged_wait_ns),
-                    latency_bound_charge);
+            if (model.pool) {
+                // Every request also pays its place on the pool's queue, at
+                // most behind one request of each other warp.
+                r.range("charged_wait_ns", double(counters.charged_wait_ns), latency_bound_charge,
+                        latency_bound_charge +
+                            steps * warps * double(hbfsim::arch::stack_transfer_ns(
+                                                live::kPageBytes, 1, model.pool_bandwidth_bytes_per_s)),
+                        "[latency, latency + queue]");
+            } else {
+                r.exact("charged_wait_ns", double(counters.charged_wait_ns),
+                        latency_bound_charge);
+            }
             r.counter("floor_wait_ns", counters.floor_wait_ns, latency_bound_charge,
                       latency_bound_charge, "exact");
             r.counter("queue_bound_events", counters.queue_bound_events, 0, 0,

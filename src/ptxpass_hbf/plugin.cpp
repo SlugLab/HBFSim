@@ -2,6 +2,7 @@
 #include "transform.hpp"
 #include <hbfsim/fast_capacity.hpp>
 #include <hbfsim/fast_impl.hpp>
+#include <hbfsim/fast_flash.hpp>
 #include <hbfsim/fast_refetch.hpp>
 #include <hbfsim/timing_future_abi.hpp>
 #include <hbfsim/coverage.hpp>
@@ -452,14 +453,21 @@ extern "C" int process_input(const char* input, int length, char* output)
             const auto consume=hbfsim::fast_impl::consume_from_environment();
             request.fast_consume=choice.settle && consume.consume;
             request.fast_consume_slack=request.fast_consume && consume.slack;
-            if (request.fast_consume && !request.fast_consume_slack) {
+            request.fast_wait=choice.settle && consume.wait;
+            request.fast_wait_or_slack=consume.automatic;
+            if (request.fast_wait) request.fast_page_shift=hbfsim::fast_impl::page_shift_from_environment();
+            request.fast_access_count=request.fast_wait && hbfsim::fast_impl::access_count_from_environment();
+            if (request.fast_wait) {
                 request.triton_shared_bytes = request_json.value("triton_shared_bytes", 0U);
             }
-            request.fast_auto_serial=request.fast_consume_slack &&
+            request.fast_auto_serial=request.fast_wait && consume.automatic &&
                 !std::getenv("HBFSIM_FAST_CONSUME") && !std::getenv("HBFSIM_FAST_SERIAL_KERNEL");
             // A pool behind the HBM cache: the cache claim (fast_settle_cache.hpp).
             request.fast_cache=choice.settle && choice.cache;
             request.fast_interleaved=choice.interleaved;
+            request.fast_uncached=choice.uncached;
+            request.fast_random_cache=choice.random_cache;
+            request.fast_shared_link=[] { const char* v=std::getenv("HBFSIM_SHARED_POOL"); return v!=nullptr && *v!='\0'; }();
             fast_impl_reason=choice.reason;
             // FAST capacity (include/hbfsim/fast_capacity.hpp): HBFSIM_CAPACITY=1
             // declares capacity ranges; not with the cached or interleaved claim
@@ -479,8 +487,16 @@ extern "C" int process_input(const char* input, int length, char* output)
                     request.device_compute_capability=hbfsim::fast_impl::device_cc_from_environment();
                 // Re-fetch option (include/hbfsim/fast_refetch.hpp).
                 request.fast_refetch=hbfsim::fast_refetch::enabled(std::getenv("HBFSIM_FAST_REFETCH"));
+                // Flash effects of the claims (include/hbfsim/fast_flash.hpp).
+                request.fast_flash=(request.fast_consume || request.fast_wait) && !request.fast_cache &&
+                    !request.fast_interleaved &&
+                    hbfsim::fast_flash::enabled(std::getenv("HBFSIM_FAST_FLASH"));
+                request.fast_banks=request.fast_wait && hbfsim::fast_impl::bank_queues_from_environment();
+                request.fast_block_frequency=request.fast_wait && hbfsim::fast_impl::block_frequency_from_environment();
                 // Request sizes, for a pool with bandwidth_by_request_bytes.
                 request.request_bytes=hbfsim::fast_impl::request_bytes_from_environment();
+                // Loads of memory the L2 cache does not keep.
+                request.fast_every_read=hbfsim::fast_impl::every_read_from_environment();
             }
             if (request.fast_settle) {
                 // The settle area and the pre-filter share one snapshot slot
@@ -626,10 +642,13 @@ extern "C" int process_input(const char* input, int length, char* output)
         if (request.fast_settle) {
             manifest["l2_priority"]=request.l2_priority.empty() ? "unchanged" : request.l2_priority;
             if (request.fast_refetch) manifest["fast_refetch"]="measure";
+            if (request.fast_flash) manifest["fast_flash"]=true;
+            if (request.fast_banks) manifest["fast_banks"]=true;
             if (request.fast_cache) manifest["fast_cache"]=true;
             if (request.fast_interleaved) manifest["fast_interleaved"]=true;
             if (request.fast_capacity) manifest["fast_capacity"]=true;
             if (request.request_bytes) manifest["request_bytes"]=true;
+            if (request.fast_access_count && transformed.wait_mode=="wait") manifest["fast_access_count"]=true;
             if (transformed.auto_serial) manifest["fast_auto_serial"]=true;
             if (!l2_priority_reason.empty()) manifest["l2_priority_reason"]=l2_priority_reason;
             if (request.l2_priority!="unchanged" && !request.l2_priority.empty()) {
@@ -640,12 +659,9 @@ extern "C" int process_input(const char* input, int length, char* output)
                     manifest["l2_priority_copy_note"]=transformed.l2_priority_copy_note;
             }
         }
-        if (request.fast_consume) {
-            if (transformed.consume_refusal.empty())
-                manifest["fast_wait"]=request.fast_consume_slack ? "slack" : "consume";
-            else
-                manifest["fast_wait_reason"]=transformed.consume_refusal;
-        }
+        if (!transformed.wait_mode.empty()) manifest["fast_wait"]=transformed.wait_mode;
+        if (!transformed.consume_refusal.empty()) manifest["fast_wait_reason"]=transformed.consume_refusal;
+        if (transformed.inlined_calls != 0) manifest["fast_inlined_calls"]=transformed.inlined_calls;
         manifest.update(future_fields);
         if(mode==hbfsim::timing_future::kMode) {
             manifest["ptx_target"]="sm_120";

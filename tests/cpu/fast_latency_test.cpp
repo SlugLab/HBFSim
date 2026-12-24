@@ -124,17 +124,17 @@ void fixed_provider_equals_old_rule()
 }
 
 // Model provider: one entry per class, each the page service of the pool with
-// that class's read latency (max(tR, transfer) + link), times the time scale.
+// that class's read latency (tR + transfer, link terms), times the time scale.
 void model_entries_follow_the_class_latency()
 {
     const auto table = a3_table();
     const auto e = fl::service_entries(table.pools[0], 2, {5'000, 20'000, 1});
     CHECK(e.size() == 3);
-    CHECK(fl::latency_of(e[0]) == 10'000);
-    CHECK(fl::latency_of(e[1]) == 40'000);
-    // tR below the transfer time: the transfer bounds the service (3 ns per
-    // 4 KiB page at 1.536 TB/s), times the scale.
-    CHECK(fl::latency_of(e[2]) == 6);
+    // The sense and one page's transfer (3 ns per 4 KiB page at 1.536 TB/s),
+    // times the scale.
+    CHECK(fl::latency_of(e[0]) == 2 * 5'003);
+    CHECK(fl::latency_of(e[1]) == 2 * 20'003);
+    CHECK(fl::latency_of(e[2]) == 2 * 4);
     CHECK(fl::chain_of(e[0]) == 1 && fl::chain_of(e[2]) == 1);
     // Alternating 5/20 us pages, a thread touching 4 of them: 50 us, where
     // the old rule (4 x the pool's 20 us) would give 80 us.
@@ -142,10 +142,10 @@ void model_entries_follow_the_class_latency()
     const auto word = fl::class_word(fl::make_selector(1, 0, 0, 2));
     std::uint64_t acc = 0;
     for (std::uint64_t page = 8; page < 12; ++page) acc += f[fl::class_of(page, word)];
-    CHECK(fl::latency_of(acc) == 50'000);
+    CHECK(fl::latency_of(acc) == 50'012);
     const auto d = a3_descriptor(1);
-    CHECK(fs::settle_delay_latency_ns(d, 4, fl::latency_of(acc)) == 50'000);
-    CHECK(fs::settle_delay_ns(d, 4, 4) == 80'000);
+    CHECK(fs::settle_delay_latency_ns(d, 4, fl::latency_of(acc)) == 50'012);
+    CHECK(fs::settle_delay_ns(d, 4, 4) == 80'012);
 }
 
 // The table lives in device memory; the host writes it through a writer.

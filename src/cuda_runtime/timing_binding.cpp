@@ -301,6 +301,39 @@ bool TimingBindingRegistry::ready_for_active(
            (!found->second.future || timing_future::supports(capabilities_,found->second.requirements));
 }
 
+void TimingBindingRegistry::visit_bound(std::uint64_t generation,
+                                        BoundModuleVisitor visit,
+                                        void* state) const noexcept
+{
+    if (generation == 0 || visit == nullptr) {
+        return;
+    }
+    std::scoped_lock lock(mutex_);
+    if (generation_ != generation) {
+        return;
+    }
+    for (const auto& [module, module_state] : modules_) {
+        if (module_state.generation == generation) {
+            visit(module, state);
+        }
+    }
+}
+
+void TimingBindingRegistry::visit_context(std::uintptr_t cuda_context,
+                                          BoundModuleVisitor visit,
+                                          void* state) const noexcept
+{
+    if (cuda_context == 0 || visit == nullptr) {
+        return;
+    }
+    std::scoped_lock lock(mutex_);
+    for (const auto& [module, module_state] : modules_) {
+        if (module_state.cuda_context == cuda_context) {
+            visit(module, state);
+        }
+    }
+}
+
 bool TimingBindingRegistry::owns(std::uintptr_t owner,
                                  std::uint64_t generation) const noexcept
 {

@@ -2,6 +2,7 @@
 
 #include "capacity_runtime.hpp"
 #include "capacity_fast.hpp"
+#include "resident_space.hpp"
 #include "range_table.hpp"
 
 #include "../host_service/control_layout.hpp"
@@ -84,6 +85,7 @@ struct hbfsim_context {
     bool gpu_exclusive_producer{false};
     bool device_state_poisoned{false};
     hbfsim::host_service::DeviceTimingState* device_timing_state{nullptr};
+    void* launch_pages{nullptr};  // entries of the per-launch page table, device memory
     // Sequence of the device copy of the range table (after the wait track in
     // the device state allocation): odd while it is being rewritten.
     std::uint64_t control_snapshot_sequence{0};
@@ -100,6 +102,11 @@ struct hbfsim_context {
     // replaced by a larger hull are kept until release, since a launch may
     // still read them.
     void* settle_area{nullptr};
+    hbfsim::fast_settle::Descriptor settle_descriptor{};  // as last written there
+    // More of the last range table's settings, for the in-kernel wait's view.
+    hbfsim::arch::TagArrayDesc settle_cache{};
+    hbfsim::fast_settle::RequestBandwidth settle_requests{};
+    bool flash_lead{false};  // hbfsim_flash_configure: transfers moved earlier
 #if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
     std::string shared_pool_path;
     std::unique_ptr<hbfsim::shared_pool::Service> shared_link;
@@ -107,7 +114,28 @@ struct hbfsim_context {
     void* settle_states{nullptr};
     hbfsim::fast_refetch::Storage settle_storage{};
     std::vector<void*> settle_retired_states;
+    // Page directory (include/hbfsim/arch_pool.hpp) of the area's page hull:
+    // the words, their hull, and the spans they were written for. Replaced
+    // arrays go to settle_retired_states.
+    struct SettleDirectory {
+        void* words{nullptr};
+        std::uint64_t capacity{0};
+        std::uint64_t begin{0};
+        std::uint32_t shift{0};
+        std::vector<hbfsim::fast_settle::DirectorySpan> spans;
+    } settle_directory;
+    // Flash effects (include/hbfsim/fast_flash.hpp): the page-latency table
+    // and the trace array hbfsim_flash_configure last allocated.
+    void* flash_latency{nullptr};
+    void* flash_trace{nullptr};
     std::string settle_refusal;
+    // The page-state array of the current settle area (hbfsim_fast_page_states).
+    hbfsim_page_states settle_view{};
+    // Kernels may read pages of the pool and pages of the same tensors in HBM:
+    // the ranges leave out parts of their allocations, or the caller has the
+    // array above to place pages itself.
+    bool settle_ranges_partial{false};
+    bool settle_pages_placed{false};
     bool settle_cache_note{false};  // printed: cached pool, settle without the profile
     // Read-latency provider of settle mode (include/hbfsim/fast_latency.hpp):
     // its configuration, the publisher of the area's latency tables, the
@@ -169,6 +197,33 @@ host_service::ControlSnapshot* control_snapshot_of(hbfsim_context* context) noex
         reinterpret_cast<std::byte*>(context->device_timing_state) +
         sizeof(host_service::DeviceTimingState) +
         sizeof(host_service::DeviceWaitTrack));
+}
+
+// HBFSIM_COMPREHENSIVE_MERGE=launch_page: publish the table behind the control
+// snapshot (include/hbfsim/launch_pages.hpp). Always writes it, zero when off.
+bool publish_launch_pages(hbfsim_context& context, std::uint32_t timing_model)
+{
+    hbfsim::launch_pages::Table table{};
+    const char* merge = std::getenv("HBFSIM_COMPREHENSIVE_MERGE");
+    const bool on = merge != nullptr && std::string_view(merge) == "launch_page";
+    if (merge != nullptr && !on && std::string_view(merge) != "off" && *merge != 0) {
+        std::fprintf(stderr, "HBFSim: HBFSIM_COMPREHENSIVE_MERGE must be off or launch_page\n");
+        return false;
+    }
+    if (on && timing_model != HBFSIM_MODEL_FAST) {
+        const auto bytes = hbfsim::launch_pages::kDefaultSets * hbfsim::launch_pages::kWays *
+                           sizeof(hbfsim::launch_pages::Entry);
+        if (::cudaMalloc(&context.launch_pages, bytes) != cudaSuccess ||
+            ::cudaMemset(context.launch_pages, 0, bytes) != cudaSuccess) {
+            return false;
+        }
+        table.magic = hbfsim::launch_pages::kMagic;
+        table.entries = reinterpret_cast<std::uintptr_t>(context.launch_pages);
+        table.sets = hbfsim::launch_pages::kDefaultSets;
+    }
+    return ::cudaMemcpy(reinterpret_cast<std::byte*>(context.device_timing_state) +
+                            host_service::kDeviceStateBytes - sizeof(table),
+                        &table, sizeof(table), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
 // ------------------------------------------------ settle read-latency provider
@@ -330,6 +385,92 @@ const char* configure_fast_latency(hbfsim_context* context,
     return nullptr;
 }
 
+bool write_directory_words(void* words, const hbfsim::fast_settle::DirectorySpan& span,
+                           const std::vector<std::uint64_t>& image)
+{
+    return ::cudaMemcpy(static_cast<std::uint64_t*>(words) + span.first, image.data(),
+                        image.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+// The page directory for the current range table (pools behind the HBM cache
+// or with several stacks; none for the others). Ranges added under the same
+// hull start only add their words, so the cache keeps its contents. Any other
+// change of the hull or of a page's logical number lays the words out anew
+// and carries the cache's tags over. Publishes the directory in the pool
+// table and returns its device address through 'address' (0 = none).
+bool update_settle_directory(hbfsim_context* context, const hbfsim::fast_settle::Plan& plan,
+                             const std::vector<hbfsim::fast_settle::RangeSpan>& ranges,
+                             const hbfsim::arch::ArchPoolTable& table, std::uint64_t& address)
+{
+    namespace fs = hbfsim::fast_settle;
+    namespace arch = hbfsim::arch;
+    address = 0;
+    if (!plan.cache && !plan.striped) return true;
+    const auto spans = fs::directory_spans(plan, ranges.data(), ranges.size());
+    if (spans.empty()) return false;
+    const auto stacks = table.pools[plan.pool].stacks;
+    auto& dir = context->settle_directory;
+    const auto overlaps = [](const fs::DirectorySpan& a, const fs::DirectorySpan& b) {
+        return a.first < b.first + b.pages && b.first < a.first + a.pages;
+    };
+    bool keep = dir.words != nullptr && plan.pages <= dir.capacity && dir.begin == plan.begin &&
+                dir.shift == plan.shift;
+    std::vector<fs::DirectorySpan> added;
+    for (const auto& s : spans) {
+        const bool known = std::find(dir.spans.begin(), dir.spans.end(), s) != dir.spans.end();
+        if (known) continue;
+        keep = keep && std::none_of(dir.spans.begin(), dir.spans.end(),
+                                    [&](const auto& old) { return overlaps(old, s); });
+        added.push_back(s);
+    }
+    if (keep) {
+        for (const auto& s : added) {
+            if (!write_directory_words(dir.words, s, fs::directory_image(s, stacks))) return false;
+            dir.spans.push_back(s);
+        }
+    } else {
+        std::vector<std::vector<std::uint64_t>> images;
+        for (const auto& s : spans) images.push_back(fs::directory_image(s, stacks));
+        const auto& counters = table.counters[plan.pool];
+        const std::size_t ways = static_cast<std::size_t>(table.cache.sets) * table.cache.ways;
+        if (plan.cache && counters.cache_misses + counters.prefetch_requests != 0) {
+            // No launch may install pages while the tags move.
+            std::vector<arch::TagEntry> entries(ways);
+            auto* tags = reinterpret_cast<void*>(static_cast<std::uintptr_t>(table.cache.entries_address));
+            if (::cudaDeviceSynchronize() != cudaSuccess ||
+                ::cudaMemcpy(entries.data(), tags, ways * sizeof(arch::TagEntry),
+                             cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return false;
+            }
+            fs::rebind_directory(table.cache, entries, spans, images);
+            if (::cudaMemcpy(tags, entries.data(), ways * sizeof(arch::TagEntry),
+                             cudaMemcpyHostToDevice) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (dir.words == nullptr || plan.pages > dir.capacity) {
+            const auto capacity = std::max(plan.pages, std::min(dir.capacity * 2, fs::kMaxStatePages));
+            void* words = nullptr;
+            if (::cudaMalloc(&words, capacity * sizeof(std::uint64_t)) != cudaSuccess) return false;
+            if (dir.words != nullptr) context->settle_retired_states.push_back(dir.words);
+            dir.words = words;
+            dir.capacity = capacity;
+        }
+        if (::cudaMemset(dir.words, 0, plan.pages * sizeof(std::uint64_t)) != cudaSuccess) return false;
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            if (!write_directory_words(dir.words, spans[i], images[i])) return false;
+        }
+        dir.begin = plan.begin;
+        dir.shift = plan.shift;
+        dir.spans = spans;
+    }
+    address = reinterpret_cast<std::uintptr_t>(dir.words);
+    const arch::PageDirectoryDesc desc{address, plan.begin, plan.pages, plan.shift, 0};
+    return ::cudaMemcpy(static_cast<std::byte*>(context->arch_pool_table) +
+                            offsetof(arch::ArchPoolTable, directory),
+                        &desc, sizeof(desc), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
 // FAST settle area for the current range table: the descriptor and the
 // page-state array (registered pages 0, other pages of the hull kNever).
 // Returns the area's device address, or 0 when settle mode cannot model this
@@ -361,6 +502,7 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                              reason);
             }
             context->settle_refusal = reason;
+            context->settle_view = {};
             return 0;
         };
         if (header.timing_model != 1) return refuse("timing_model_not_fast");
@@ -374,7 +516,28 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
         spans.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             spans.push_back({records[i].base, records[i].length, records[i].mode,
-                             records[i].page_bytes, records[i].reserved1});
+                             records[i].page_bytes, records[i].reserved1, records[i].file_offset});
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> allocations;
+        allocations.reserve(count);
+        for (const auto& span : spans) {
+            CUdeviceptr begin = 0;
+            std::size_t bytes = 0;
+            if (::cuMemGetAddressRange(&begin, &bytes, static_cast<CUdeviceptr>(span.base)) != CUDA_SUCCESS)
+                bytes = 0;  // a capacity range, whose addresses no allocation holds
+            allocations.emplace_back(begin, bytes);
+        }
+        context->settle_ranges_partial = hbfsim::fast_settle::leaves_pages_out(spans, allocations);
+        // Page indices count from the hull: a new range table ends a flash
+        // configuration (its arrays are kept until the next one).
+        if (context->settle_area != nullptr) {
+            const std::uint64_t none = 0;
+            if (::cudaMemcpy(static_cast<std::byte*>(context->settle_area) +
+                                 offsetof(hbfsim::fast_settle::Area, flash),
+                             &none, sizeof(none), cudaMemcpyHostToDevice) != cudaSuccess) {
+                return refuse("flash_state_write");
+            }
+            context->flash_lead = false;
         }
         const auto plan = hbfsim::fast_settle::plan_page_states(
             spans.data(), spans.size(), table, hbfsim::fast_settle::kMaxStatePages,
@@ -403,7 +566,8 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
             if (plan.pages > capacity) {
                 capacity = std::max(plan.pages, std::min(capacity * 2, hbfsim::fast_settle::kMaxStatePages));
             }
-            if (::cudaMalloc(&states, capacity * sizeof(std::uint32_t) * (refetch ? 2 : 1)) !=
+            if (::cudaMalloc(&states, capacity * (sizeof(hbfsim::fast_settle::PageState) +
+                                                  (refetch ? sizeof(std::uint32_t) : 0))) !=
                 cudaSuccess) {
                 return refuse("page_state_allocation");
             }
@@ -414,12 +578,12 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
             storage = {capacity, refetch};
         }
         auto* states = static_cast<std::byte*>(context->settle_states);
-        if (::cudaMemset(states, 0xff, plan.pages * sizeof(std::uint32_t)) != cudaSuccess) {
+        if (::cudaMemset(states, 0xff, plan.pages * sizeof(hbfsim::fast_settle::PageState)) != cudaSuccess) {
             return refuse("page_state_write");
         }
         for (const auto& [first, pages] : plan.registered) {
-            if (::cudaMemset(states + first * sizeof(std::uint32_t), 0,
-                             pages * sizeof(std::uint32_t)) != cudaSuccess) {
+            if (::cudaMemset(states + first * sizeof(hbfsim::fast_settle::PageState), 0,
+                             pages * sizeof(hbfsim::fast_settle::PageState)) != cudaSuccess) {
                 return refuse("page_state_write");
             }
         }
@@ -475,6 +639,9 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
         // Pool behind the HBM cache: claims use this table's cache tag array
         // (fast_settle_cache.hpp), the reference path's, kept for the context.
         descriptor.arch_table = reinterpret_cast<std::uintptr_t>(context->arch_pool_table);
+        if (!update_settle_directory(context, plan, spans, table, descriptor.directory)) {
+            return refuse("page_directory");
+        }
         if (plan.cache) {
             const auto choice = hbfsim::fast_impl::choose_from_environment();
             if (choice.settle && !choice.cache && !context->settle_cache_note) {
@@ -490,7 +657,7 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
         descriptor.wait_cap_ns =
             hbfsim::fast_settle::wait_cap_from(std::getenv("HBFSIM_FAST_WAIT_CAP_NS"));
         if (refetch) {
-            auto* owners = states + storage.pages * sizeof(std::uint32_t);
+            auto* owners = states + storage.pages * sizeof(hbfsim::fast_settle::PageState);
             if (::cudaMemset(owners, 0, plan.pages * sizeof(std::uint32_t)) != cudaSuccess) {
                 return refuse("page_owner_write");
             }
@@ -524,6 +691,12 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                             table.pools[plan.pool].stacks, header.time_scale)) {
                         return refuse("request_bandwidth_table");
                     }
+                    if (p.id == plan.pool) {
+                        request_table.every_read = p.l2_cached ? 0U : 1U;
+                        for (std::size_t i = 0; i < p.repeated_read_slowdown.size() && i < 5; ++i)
+                            request_table.repeat_milli[i] =
+                                static_cast<std::uint32_t>(p.repeated_read_slowdown[i] * 1000.0 + 0.5);
+                    }
                 }
             }
             if (::cudaMemcpy(static_cast<std::byte*>(context->settle_area) +
@@ -531,6 +704,7 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                              &request_table, sizeof(request_table), cudaMemcpyHostToDevice) != cudaSuccess) {
                 return refuse("request_bandwidth_write");
             }
+            context->settle_requests = request_table;
         }
         if (descriptor.wait_cap_ns != 0) {
             static std::once_flag cap_note;
@@ -545,6 +719,8 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
                          cudaMemcpyHostToDevice) != cudaSuccess) {
             return refuse("descriptor_write");
         }
+        context->settle_descriptor = descriptor;
+        context->settle_cache = table.cache;
         // FAST capacity: the capacity area of this range table (0 when the
         // context maps no capacity range on the FAST path).
         if (context->fast_capacity) {
@@ -571,6 +747,9 @@ std::uint64_t update_fast_settle(hbfsim_context* context,
             return refuse(reason);
         }
         context->settle_refusal.clear();
+        // The previous placement handle expired with its range table.
+        context->settle_pages_placed = false;
+        context->settle_view = {context->settle_states, plan.begin, plan.pages, plan.shift, 0};
         return reinterpret_cast<std::uintptr_t>(context->settle_area);
     } catch (...) {
         return 0;
@@ -597,6 +776,35 @@ bool prefilter_owns_fast_area() noexcept
         }
     }();
     return owns;
+}
+
+// Hands the bound modules the constants of the in-kernel wait
+// (fast_settle::WaitView). Without a settle area the view is empty and a
+// kernel built for the wait traps. A process without the launch gate binds
+// its modules itself and writes the view there.
+bool publish_wait_view(const hbfsim_context* context, std::uint64_t area,
+                       const host_service::SharedControlHeader& header) noexcept
+{
+    using publish_type = int (*)(std::uint64_t, const void*, std::size_t);
+    const auto publish = reinterpret_cast<publish_type>(
+        ::dlsym(RTLD_DEFAULT, "hbfsim_launch_gate_publish_wait_view"));
+    if (publish == nullptr || context->control_generation == 0) return true;
+    hbfsim::fast_settle::WaitView view{};
+    if (area != 0) {
+        view = hbfsim::fast_settle::wait_view(
+            context->settle_descriptor,
+            {.area = area,
+             .timing = reinterpret_cast<std::uintptr_t>(context->device_timing_state),
+             .zero_injected = (header.reserved0 & hbfsim::control_flags::kZeroInjectedWait) != 0,
+             .latency_table = context->latency_config.provider == hbfsim::fast_latency::Provider::Model,
+             .cache = &context->settle_cache,
+             .requests = &context->settle_requests,
+             .queued = !context->flash_lead,
+             .banks = context->profile && hbfsim::fast_impl::bank_queues(*context->profile),
+             .shared = context->shared_link != nullptr,
+             .hbm_pages = context->settle_ranges_partial || context->settle_pages_placed});
+    }
+    return publish(context->control_generation, &view, sizeof(view)) == 0;
 }
 
 bool fast_prefilter_requested() noexcept
@@ -676,6 +884,26 @@ std::uint64_t rebuild_fast_prefilter(hbfsim_context* context,
     }
 }
 
+// Pages claimed by kernels with the in-kernel wait, by kWaitCount*. They count
+// by SM (fast_settle::Area::wait_pages) and never through DeviceTimingState or
+// the pool table's counters.
+using WaitCounts = std::array<std::uint64_t, hbfsim::fast_settle::kWaitCounts>;
+bool wait_counts(const hbfsim_context* context, WaitCounts& counts) noexcept
+{
+    counts = {};
+    if (context->settle_area == nullptr) return true;
+    std::uint64_t claimed[hbfsim::fast_settle::kWaitSms][hbfsim::fast_settle::kWaitCounts];
+    if (::cudaMemcpy(claimed, static_cast<const std::byte*>(context->settle_area) +
+                                  offsetof(hbfsim::fast_settle::Area, wait_pages),
+                     sizeof(claimed), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    for (const auto& sm : claimed) {
+        for (std::size_t i = 0; i < counts.size(); ++i) counts[i] += sm[i];
+    }
+    return true;
+}
+
 void write_fast_settle_report(const hbfsim_context* context) noexcept
 {
     try {
@@ -692,6 +920,9 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
                          sizeof(t), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return;
         }
+        WaitCounts counts{};
+        if (!wait_counts(context, counts)) return;
+        const auto waited = counts[hbfsim::fast_settle::kWaitCountPages];
         std::uint64_t updates = 0;
         (void)::cudaMemcpy(&updates,
                            static_cast<std::byte*>(context->settle_area) +
@@ -718,7 +949,8 @@ void write_fast_settle_report(const hbfsim_context* context) noexcept
             << "  \"reserved_smem_per_block\": " << d.reserved_smem_per_block << ",\n"
             << "  \"max_regs_per_sm\": " << d.max_regs_per_sm << ",\n"
             << "  \"launches\": " << t.launches << ",\n"
-            << "  \"pages\": " << t.pages << ",\n"
+            << "  \"pages\": " << t.pages + waited << ",\n"
+            << "  \"wait_pages\": " << waited << ",\n"
             << "  \"delay_ns\": " << t.delay_ns << ",\n"
             << "  \"realized_ns\": " << t.realized_ns << ",\n"
             << "  \"max_chain\": " << t.max_chain << ",\n"
@@ -775,6 +1007,11 @@ void free_fast_settle(hbfsim_context* context) noexcept
     context->settle_retired_states.clear();
     if (context->settle_states != nullptr) (void)::cudaFree(context->settle_states);
     if (context->settle_area != nullptr) (void)::cudaFree(context->settle_area);
+    if (context->settle_directory.words != nullptr) (void)::cudaFree(context->settle_directory.words);
+    context->settle_directory = {};
+    if (context->flash_latency != nullptr) (void)::cudaFree(context->flash_latency);
+    if (context->flash_trace != nullptr) (void)::cudaFree(context->flash_trace);
+    context->flash_latency = context->flash_trace = nullptr;
     context->settle_states = nullptr;
     context->shared_link.reset();
     context->settle_area = nullptr;
@@ -851,7 +1088,8 @@ bool write_control_snapshot(void* opaque,
         return false;
     }
     sequence = even;
-    return true;
+    return prefilter_owns_fast_area() ||
+           publish_wait_view(context, head.fast_area_address, *control.header());
 }
 #endif
 
@@ -1474,6 +1712,21 @@ void write_arch_pool_report(const hbfsim_context* context) noexcept
                          cudaMemcpyDeviceToHost) != cudaSuccess) {
             return;
         }
+        // Pages that kernels with the in-kernel wait looked up in the HBM cache.
+        if (const auto& d = context->settle_descriptor;
+            (d.cache & hbfsim::fast_settle::kDescriptorCacheOn) != 0) {
+            namespace fs = hbfsim::fast_settle;
+            WaitCounts counts{};
+            if (!wait_counts(context, counts)) return;
+            struct {
+                void add64(std::uint64_t* p, std::uint64_t v) const { *p += v; }
+            } plain;
+            const auto pool = fs::descriptor_cache_pool(d.cache);
+            fs::account_cache_misses(plain, table, pool, counts[fs::kWaitCountPages]);
+            table.counters[pool].cache_hits += counts[fs::kWaitCountHits];
+            table.counters[pool].cache_inflight_hits += counts[fs::kWaitCountInflight];
+            table.counters[pool].cache_evictions += counts[fs::kWaitCountEvictions];
+        }
         std::ofstream out(std::filesystem::path(context->report_dir) /
                           "arch-pool-report.json");
         const auto modeled_cache_bytes =
@@ -1734,6 +1987,8 @@ ReleaseResult release_context(hbfsim_context* context,
             return ReleaseResult::quarantined;
         }
         context->device_timing_state = nullptr;
+        if (context->launch_pages != nullptr) (void)::cudaFree(context->launch_pages);
+        context->launch_pages = nullptr;
         context->device_state_poisoned = false;
         if (context->control_mapping != MAP_FAILED) {
             ControlView control(context->control_mapping,
@@ -1914,7 +2169,11 @@ int spawn_daemon(hbfsim_context* context, const hbfsim_options* options,
         before_fork(control_fd, hook_state);
     }
     const auto expected_parent = ::getpid();
-    const auto child = ::fork();
+    // The child only makes system calls until it runs the service. vfork()
+    // leaves this process's page tables alone; after fork() every page the
+    // application writes again faults once, which costs a model server with
+    // gigabytes of touched memory milliseconds in its next requests.
+    const auto child = ::vfork();
     if (child == 0) {
         if (::syscall(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 ||
             ::getppid() != expected_parent) {
@@ -2223,6 +2482,11 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
                              cudaMemcpyHostToDevice) != cudaSuccess) {
                 context->device_state_poisoned =
                     context->device_timing_state != nullptr;
+                release_context(context.release(), false);
+                return HBFSIM_CUDA_ERROR;
+            }
+            if (!publish_launch_pages(*context, control.header()->timing_model)) {
+                context->device_state_poisoned = true;
                 release_context(context.release(), false);
                 return HBFSIM_CUDA_ERROR;
             }
@@ -2942,8 +3206,12 @@ extern "C" int hbfsim_register_device(
                              "use HBFSIM_FAST_IMPL=helper for partial ranges\n");
         return HBFSIM_INVALID_ARGUMENT;
     }
-    const auto validation = hbfsim::runtime::validate_device_range_with_cuda(
-        context->cuda_context, context->device_ordinal, device_ptr, length);
+    // Only the resident part of a capacity space has memory behind it.
+    const auto validation =
+        hbfsim::runtime::in_resident_space(reinterpret_cast<std::uintptr_t>(device_ptr), length)
+            ? HBFSIM_OK
+            : hbfsim::runtime::validate_device_range_with_cuda(
+                  context->cuda_context, context->device_ordinal, device_ptr, length);
     if (validation != HBFSIM_OK) {
         return validation;
     }
@@ -2979,6 +3247,31 @@ extern "C" int hbfsim_register_device(
         context);
 #else
     return HBFSIM_CUDA_ERROR;
+#endif
+}
+
+extern "C" int hbfsim_fast_page_states(hbfsim_context* context, hbfsim_page_states* out)
+{
+    if (out != nullptr) *out = {};
+    if (context == nullptr || out == nullptr) return HBFSIM_INVALID_ARGUMENT;
+    hbfsim::runtime::ContextOperation operation(context);
+    if (!operation) return HBFSIM_IO_ERROR;
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    if (context->settle_view.page_states == nullptr) return HBFSIM_UNSUPPORTED;
+    if (!context->settle_pages_placed) {
+        context->settle_pages_placed = true;
+        hbfsim::host_service::ControlView control(context->control_mapping, context->control_bytes);
+        if (!hbfsim::runtime::publish_wait_view(
+                context, reinterpret_cast<std::uintptr_t>(context->settle_area), *control.header())) {
+            // A later caller must retry the publication before receiving the array.
+            context->settle_pages_placed = false;
+            return HBFSIM_CUDA_ERROR;
+        }
+    }
+    *out = context->settle_view;
+    return HBFSIM_OK;
+#else
+    return HBFSIM_UNSUPPORTED;
 #endif
 }
 
@@ -3301,12 +3594,18 @@ extern "C" int hbfsim_get_stats(hbfsim_context* context,
                 context->control_generation) {
             return HBFSIM_CUDA_ERROR;
         }
+        hbfsim::runtime::WaitCounts counts{};
+        if (!hbfsim::runtime::wait_counts(context, counts)) {
+            return HBFSIM_CUDA_ERROR;
+        }
+        const auto waited = counts[hbfsim::fast_settle::kWaitCountPages];
         *out = {
             .requests_submitted = state.request_producer,
             .requests_completed = state.completion_consumer,
-            .fast_requests = state.fast_requests,
+            .fast_requests = state.fast_requests + waited,
             .reference_requests = state.reference_requests,
-            .fast_modeled_ns = state.fast_modeled_ns,
+            .fast_modeled_ns = state.fast_modeled_ns +
+                               waited * context->settle_descriptor.unscaled_page_service_ns,
         };
         return HBFSIM_OK;
 #else
@@ -3355,6 +3654,198 @@ extern "C" int hbfsim_fast_latency_publish(hbfsim_context* context,
         return HBFSIM_CUDA_ERROR;
     }
     context->latency_entries = std::move(entries);
+    return HBFSIM_OK;
+#else
+    return HBFSIM_UNSUPPORTED;
+#endif
+}
+
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+namespace {
+bool settle_descriptor(const hbfsim_context* context, hbfsim::fast_settle::Descriptor& d)
+{
+    return context != nullptr && context->settle_area != nullptr &&
+           ::cudaMemcpy(&d, context->settle_area, sizeof(d), cudaMemcpyDeviceToHost) == cudaSuccess &&
+           d.magic == hbfsim::fast_settle::kDescriptorMagic;
+}
+}  // namespace
+#endif
+
+extern "C" int hbfsim_flash_configure(hbfsim_context* context, const hbfsim_flash_options* options)
+{
+    namespace ff = hbfsim::fast_flash;
+    if (context == nullptr || options == nullptr || options->struct_bytes != sizeof(*options)) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    const ff::Config config{.banks = options->banks, .stripe_shift = options->stripe_shift,
+                            .channels = options->channels, .unit_shift = options->unit_shift,
+                            .busy_period_log2 = options->busy_period_log2,
+                            .busy_ns = options->busy_ns, .busy_cap_ns = options->busy_cap_ns,
+                            .busy_stride_ns = options->busy_stride_ns,
+                            .lead_ns = options->lead_ns};
+    if (!ff::valid(config) || options->wait_mode > 2) return HBFSIM_INVALID_ARGUMENT;
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    if (::cudaDeviceSynchronize() != cudaSuccess) return HBFSIM_CUDA_ERROR;
+    hbfsim::fast_settle::Descriptor d{};
+    if (!settle_descriptor(context, d)) return HBFSIM_UNSUPPORTED;
+    if (options->page_latency_ns != nullptr && options->page_count != d.hull_pages) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    auto* const target = static_cast<std::byte*>(context->settle_area) +
+                         offsetof(hbfsim::fast_settle::Area, flash);
+    if (::cudaMemset(target, 0, sizeof(ff::State)) != cudaSuccess) return HBFSIM_CUDA_ERROR;
+    for (auto** array : {&context->flash_latency, &context->flash_trace}) {
+        if (*array != nullptr) (void)::cudaFree(*array);
+        *array = nullptr;
+    }
+    if (options->page_latency_ns != nullptr) {
+        const auto bytes = d.hull_pages * sizeof(std::uint32_t);
+        if (::cudaMalloc(&context->flash_latency, bytes) != cudaSuccess ||
+            ::cudaMemcpy(context->flash_latency, options->page_latency_ns, bytes,
+                         cudaMemcpyHostToDevice) != cudaSuccess) {
+            return HBFSIM_CUDA_ERROR;
+        }
+    }
+    if (options->trace != 0) {
+        const auto bytes = d.hull_pages * 2 * sizeof(std::uint64_t);
+        if (::cudaMalloc(&context->flash_trace, bytes) != cudaSuccess ||
+            ::cudaMemset(context->flash_trace, 0, bytes) != cudaSuccess) {
+            return HBFSIM_CUDA_ERROR;
+        }
+    }
+    if (options->wait_mode != 0) {
+        // The zero-wait control of one context: the header the host keeps and
+        // the snapshot the device reads.
+        hbfsim::host_service::ControlView control(context->control_mapping, context->control_bytes);
+        const auto old = hbfsim::host_service::atomic_load(control.header()->reserved0,
+                                                           std::memory_order_acquire);
+        const auto flags = options->wait_mode == 2
+                               ? old | hbfsim::host_service::kControlZeroInjectedWait
+                               : old & ~hbfsim::host_service::kControlZeroInjectedWait;
+        hbfsim::host_service::atomic_store(control.header()->reserved0, flags, std::memory_order_release);
+        if (::cudaMemcpy(&hbfsim::runtime::control_snapshot_of(context)->header.reserved0, &flags,
+                         sizeof(flags), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return HBFSIM_CUDA_ERROR;
+        }
+    }
+    auto state = std::make_unique<ff::State>();
+    ff::fill(*state, config, reinterpret_cast<std::uintptr_t>(context->flash_latency),
+             reinterpret_cast<std::uintptr_t>(context->flash_trace),
+             d.stack_transfer_ps / (d.stacks == 0 ? 1 : d.stacks));
+    // Reads issued early have moved their transfers too: no bandwidth queue
+    // from the claim on (the view's high half, fast_settle::consume_view).
+    const auto view = options->lead_ns != 0 ? hbfsim::fast_settle::consume_view(d) & 0xffffffffULL
+                                            : hbfsim::fast_settle::consume_view(d);
+    context->flash_lead = options->lead_ns != 0;
+    {
+        // Kernels with the in-kernel wait read both settings from their view.
+        hbfsim::host_service::ControlView control(context->control_mapping, context->control_bytes);
+        if (!hbfsim::runtime::publish_wait_view(
+                context, reinterpret_cast<std::uintptr_t>(context->settle_area), *control.header())) {
+            return HBFSIM_CUDA_ERROR;
+        }
+    }
+    return ::cudaMemcpy(target, state.get(), offsetof(ff::State, tail), cudaMemcpyHostToDevice) ==
+                       cudaSuccess &&
+                   ::cudaMemcpy(target + offsetof(ff::State, lead_ns), &state->lead_ns, sizeof(state->lead_ns),
+                                cudaMemcpyHostToDevice) == cudaSuccess &&
+                   ::cudaMemcpy(static_cast<std::byte*>(context->settle_area) +
+                                    hbfsim::fast_settle::kConsumeViewOffset,
+                                &view, sizeof(view), cudaMemcpyHostToDevice) == cudaSuccess
+               ? HBFSIM_OK
+               : HBFSIM_CUDA_ERROR;
+#else
+    return HBFSIM_UNSUPPORTED;
+#endif
+}
+
+extern "C" int hbfsim_flash_hull(hbfsim_context* context, uint64_t* begin, uint64_t* pages,
+                                 uint64_t* page_bytes)
+{
+    if (context == nullptr || begin == nullptr || pages == nullptr || page_bytes == nullptr) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    hbfsim::fast_settle::Descriptor d{};
+    if (!settle_descriptor(context, d)) return HBFSIM_UNSUPPORTED;
+    *begin = d.hull_begin;
+    *pages = d.hull_pages;
+    *page_bytes = 1ULL << d.page_shift;
+    return HBFSIM_OK;
+#else
+    return HBFSIM_UNSUPPORTED;
+#endif
+}
+
+extern "C" int hbfsim_flash_launches_read(hbfsim_context* context, uint64_t* launches, uint64_t* spans)
+{
+    if (context == nullptr || launches == nullptr || spans == nullptr) return HBFSIM_INVALID_ARGUMENT;
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    using hbfsim::fast_settle::Area;
+    if (::cudaDeviceSynchronize() != cudaSuccess) return HBFSIM_CUDA_ERROR;
+    if (context->settle_area == nullptr) return HBFSIM_UNSUPPORTED;
+    namespace ff = hbfsim::fast_flash;
+    const auto* area = static_cast<const std::byte*>(context->settle_area);
+    // Kernels with a settle step write the ring themselves. The others leave a
+    // span by launch epoch: put all of them in the order of their entries.
+    std::vector<std::array<std::uint64_t, 2>> ring(ff::kLaunchRing), entries;
+    std::vector<std::array<std::uint64_t, 4>> waited(ff::kSpanRing);
+    static_assert(sizeof(ring[0]) * ff::kLaunchRing == sizeof(ff::State::launch) &&
+                  sizeof(waited[0]) * ff::kSpanRing == sizeof(ff::State::span));
+    if (::cudaMemcpy(launches, area + offsetof(Area, totals) + offsetof(hbfsim::fast_settle::Totals, launches),
+                     sizeof(*launches), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        ::cudaMemcpy(ring.data(), area + offsetof(Area, flash) + offsetof(ff::State, launch),
+                     sizeof(ff::State::launch), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        ::cudaMemcpy(waited.data(), area + offsetof(Area, flash) + offsetof(ff::State, span),
+                     sizeof(ff::State::span), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return HBFSIM_CUDA_ERROR;
+    }
+    for (const auto& s : waited) {
+        if (s[0] != 0 && s[2] >= s[1]) entries.push_back({s[1], s[2]});
+    }
+    if (!entries.empty()) {
+        for (const auto& s : ring) {
+            if (s[0] != 0) entries.push_back(s);
+        }
+        std::sort(entries.begin(), entries.end());
+        ring.assign(ff::kLaunchRing, {0, 0});
+        const auto count = std::min<std::uint64_t>({entries.size(), ff::kLaunchRing, *launches});
+        for (std::uint64_t i = 1; i <= count; ++i) {
+            ring[(*launches - i) % ff::kLaunchRing] = entries[entries.size() - i];
+        }
+    }
+    std::memcpy(spans, ring.data(), sizeof(ff::State::launch));
+    return HBFSIM_OK;
+#else
+    return HBFSIM_UNSUPPORTED;
+#endif
+}
+
+extern "C" int hbfsim_flash_trace_read(hbfsim_context* context, uint64_t first, uint64_t count,
+                                       uint64_t* times, uint32_t* launches)
+{
+    if (context == nullptr || count == 0) return HBFSIM_INVALID_ARGUMENT;
+#if defined(HBFSIM_ENABLE_CUDA_RUNTIME)
+    if (::cudaDeviceSynchronize() != cudaSuccess) return HBFSIM_CUDA_ERROR;
+    hbfsim::fast_settle::Descriptor d{};
+    if (!settle_descriptor(context, d)) return HBFSIM_UNSUPPORTED;
+    if (first > d.hull_pages || count > d.hull_pages - first) return HBFSIM_INVALID_ARGUMENT;
+    if (times != nullptr) {
+        if (context->flash_trace == nullptr) return HBFSIM_UNSUPPORTED;
+        if (::cudaMemcpy(times, static_cast<const std::uint64_t*>(context->flash_trace) + 2 * first,
+                         count * 2 * sizeof(std::uint64_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return HBFSIM_CUDA_ERROR;
+        }
+    }
+    if (launches != nullptr) {
+        std::vector<hbfsim::fast_settle::PageState> states(count);
+        if (::cudaMemcpy(states.data(),
+                         static_cast<const hbfsim::fast_settle::PageState*>(context->settle_states) + first,
+                         count * sizeof(states[0]), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return HBFSIM_CUDA_ERROR;
+        }
+        for (std::uint64_t i = 0; i < count; ++i) launches[i] = states[i].epoch;
+    }
     return HBFSIM_OK;
 #else
     return HBFSIM_UNSUPPORTED;

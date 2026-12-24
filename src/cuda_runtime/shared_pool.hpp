@@ -19,11 +19,12 @@ struct Link {
 // One owner-private file per job. Only initialization takes the file lock.
 // A process that exits leaves its reservations intact and no lock behind.
 class Queue {
-    static constexpr std::uint64_t magic = 0x484246504f4f4c01ULL; // HBFPOOL v1
+    static constexpr std::uint64_t magic = 0x484246504f4f4c02ULL; // HBFPOOL v2
     struct State {
         std::uint64_t version;
         Link link;
         std::uint64_t tail_ns;
+        std::uint64_t clients;  // attached now; one that crashed stays counted
     };
     State* state_;
     static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free);
@@ -48,7 +49,7 @@ public:
         if (p == MAP_FAILED) throw std::runtime_error("cannot map shared pool");
         state_ = static_cast<State*>(p);
         if (fresh) {
-            *state_ = State{magic, link, 0};
+            *state_ = State{magic, link, 0, 0};
         } else if (state_->version != magic || state_->link != link) {
             munmap(p, sizeof(State));
             throw std::runtime_error("shared pool version or link parameters differ");
@@ -58,10 +59,20 @@ public:
             munmap(p, sizeof(State));
             throw std::runtime_error("cannot unlock shared pool");
         }
+        std::atomic_ref(state_->clients).fetch_add(1);
     }
-    ~Queue() { munmap(state_, sizeof(State)); }
+    ~Queue()
+    {
+        std::atomic_ref(state_->clients).fetch_sub(1);
+        munmap(state_, sizeof(State));
+    }
     Queue(const Queue&) = delete;
     Queue& operator=(const Queue&) = delete;
+
+    std::uint64_t clients() const noexcept
+    {
+        return std::atomic_ref(state_->clients).load(std::memory_order_relaxed);
+    }
 
     // Return time from arrival through the end of the transfer, excluding
     // RTT. All clients supply timestamps from the same host monotonic clock.

@@ -138,6 +138,23 @@ int main()
     CHECK(fs::request_bytes_word(64) > fs::request_bytes_word(128));
     CHECK(fs::request_bytes_of_word(0) == 0);
 
+    // Memory without L2 copies: bytes loaded, never less than the pages.
+    CHECK(fs::pages_of_reads(10, 40'960, 12) == 10);
+    CHECK(fs::pages_of_reads(10, 40'961, 12) == 11);
+    CHECK(fs::pages_of_reads(10, 409'600, 12) == 100);
+    CHECK(fs::pages_of_reads(10, 64, 12) == 10);
+    CHECK(t.every_read == 0);
+    // Repeated reads: 1000 thousandths where unset, linear between points.
+    fs::RequestBandwidth r{};
+    CHECK(fs::repeated_transfer_pages(r, 10, 40'960, 12) == 10);
+    CHECK(fs::repeated_transfer_pages(r, 10, 163'840, 12) == 40);
+    r.repeat_milli[0] = 1000; r.repeat_milli[1] = 1200; r.repeat_milli[2] = 1600;
+    r.repeat_milli[3] = 2000; r.repeat_milli[4] = 2400;
+    CHECK(fs::repeated_transfer_pages(r, 100, 100 * 4096, 12) == 100);
+    CHECK(fs::repeated_transfer_pages(r, 100, 150 * 4096, 12) == 165);
+    CHECK(fs::repeated_transfer_pages(r, 100, 300 * 4096, 12) == 420);
+    CHECK(fs::repeated_transfer_pages(r, 100, 6400 * 4096, 12) == 15'360);
+
 #if defined(HBFSIM_TEST_DEVICE_HELPER_PTX)
     // The pass measures request sizes only when asked.
     hbfsim::ptx::TransformRequest request{};
@@ -152,6 +169,14 @@ int main()
     CHECK(on.output_ptx.find("match.any.sync.b64 %hbfsim_slq_") != std::string::npos);
     CHECK(on.output_ptx.find("mul.lo.u32 %hbfsim_slq_1, %hbfsim_slq_1, 16;") != std::string::npos);
     CHECK(on.output_ptx.find("red.relaxed.gpu.global.max.u64 [%hbfsim_slw_") != std::string::npos);
+#endif
+#if defined(HBFSIM_TEST_DEVICE_HELPER_PTX)
+    // Loads of memory the L2 cache does not keep claim their lines each time.
+    request.request_bytes = false;
+    CHECK(off.output_ptx.find("%hbfsim_slm_") == std::string::npos);
+    request.fast_every_read = true;
+    const auto each = hbfsim::ptx::transform_ptx(request);
+    CHECK(each.output_ptx.find("match.any.sync.b64 %hbfsim_slm_1, %hbfsim_slo_1, %hbfsim_slm_1;") != std::string::npos);
 #endif
     std::puts("request_bandwidth: all checks passed");
     return 0;

@@ -49,6 +49,24 @@ int hbfsim_prefetch_routed_async(void* ptr, size_t row_bytes, unsigned rows,
                                  const int* indices, unsigned count,
                                  struct CUstream_st* stream);
 
+/* The same for two row matrices that share their row numbers, for example
+ * both weight matrices of a layer's experts, in one kernel launch. second may
+ * be null with second_row_bytes 0. */
+int hbfsim_prefetch_rows_async(void* first, size_t first_row_bytes,
+                               void* second, size_t second_row_bytes,
+                               unsigned rows, const int* indices, unsigned count,
+                               struct CUstream_st* stream);
+
+/* The same with the choice of rows made on the device: bf16_scores is a
+ * tokens x rows matrix (BF16, row-major) of router scores, and every token
+ * names its 'best' highest rows. Meant for a few tokens: each launch ranks
+ * the scores in every block. */
+int hbfsim_prefetch_best_rows_async(void* first, size_t first_row_bytes,
+                                    void* second, size_t second_row_bytes,
+                                    unsigned rows, const void* bf16_scores,
+                                    unsigned tokens, unsigned best,
+                                    struct CUstream_st* stream);
+
 #ifdef __cplusplus
 }
 #endif

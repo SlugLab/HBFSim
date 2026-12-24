@@ -58,6 +58,14 @@ struct Case {
     std::uint64_t latency_ns{0};
 };
 
+// Delay of the 200 us, 1.536 TB/s pool of most cases: the longest chain of
+// page services (sense and a 3 ns transfer), or the batch of all pages (one
+// sense, 2,667 ps per page).
+std::uint64_t slow_delay(std::uint64_t chain, std::uint64_t pages)
+{
+    return std::max(chain * 200'003, 200'000 + (pages * 2'667 + 999) / 1000);
+}
+
 int failures = 0;
 std::ostringstream json;
 
@@ -109,10 +117,15 @@ void run_case(Fixture& f, const Case& c)
     double gpu[4] = {native2.gpu_ms, 0, 0, 0};
     std::uint64_t applied_delay_ns = c.delay_ns;
     for (auto mode : {RunMode::Zero, RunMode::Apply, RunMode::Accumulate}) {
-        const auto d = f.configure(c.pool, mode == RunMode::Zero,
+        auto d = f.configure(c.pool, mode == RunMode::Zero,
                                    mode == RunMode::Accumulate ? fs::Mode::Accumulate : fs::Mode::Apply,
                                    c.ranges, c.latency);
         const bool model = !c.latency.read_latency_ns.empty();
+        if (model) {
+            // As the settle step does: the stream starts with the fastest class.
+            const auto entries = fl::service_entries(f.pool_params, 1, c.latency.read_latency_ns);
+            d.sense_ns = fs::batch_sense_ns(d, fl::latency_of(*std::min_element(entries.begin(), entries.end())));
+        }
         expect((model ? fs::settle_delay_latency_ns(d, c.pages, c.latency_ns)
                       : fs::settle_delay_ns(d, c.pages, c.chain)) == c.delay_ns,
                std::string(c.name) + ": analytic delay of the descriptor");
@@ -266,13 +279,33 @@ void run_request_bandwidth(const std::string& ptx)
         const auto tag = std::string("request/") + (with_table ? "table" : "pool");
         expect(last.out == native.out, tag + ": output equals native");
         expect(last.record.pages == 1024, tag + ": pages " + std::to_string(last.record.pages));
-        const double want = with_table ? 8.388608 : 4.194304;
+        const double want = 0.02 + (with_table ? 8.388608 : 4.194304);  // one sense
         const double got = last.record.delay_ns / 1e6;
         expect(got >= want - 0.1 && got <= want + 0.01,
                tag + ": delay " + std::to_string(got) + " ms, expected about " + std::to_string(want) + " ms");
-        std::printf("request: %s delay %.4f ms (transfer %.4f ms)\n", with_table ? "table" : "pool", got, want);
+        std::printf("request: %s delay %.4f ms (batch %.4f ms)\n", with_table ? "table" : "pool", got, want);
         json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"request_bandwidth\",\"table\":"
              << (with_table ? "true" : "false") << ",\"delay_ns\":" << last.record.delay_ns << "}";
+    }
+    // Eight pages read by a million threads when the L2 cache keeps none of
+    // them (l2_cached false): the transfer covers every byte loaded.
+    for (const bool consume : {false, true}) {
+        Fixture g(ptx, consume, false, {}, false, true);
+        std::vector<void*> own{&g.data, &g.out};
+        g.request_table = {};
+        g.request_table.every_read = 1;
+        (void)g.configure(pool, false, fs::Mode::Apply, {{0, kDataPages}});
+        const auto plain = g.launch(RunMode::Native, "settle_reread", 4096, 256, own);
+        const auto last = g.launch(RunMode::Apply, "settle_reread", 4096, 256, own);
+        const auto bytes = last.accounting.in_range_intersection_bytes;
+        const double want = (bytes + 4095) / 4096 * 4096 / 1e6;
+        const auto tag = std::string("request/every read ") + (consume ? "wait" : "settle");
+        expect(last.out == plain.out, tag + ": output equals native");
+        expect(last.record.pages == 8 && bytes >= 100 * 8 * 4096, tag + ": pages and bytes");
+        expect(last.gpu_ms >= want - 0.1 && last.gpu_ms <= want + 0.3,
+               tag + ": kernel " + std::to_string(last.gpu_ms) + " ms, expected about " + std::to_string(want));
+        std::printf("request: every read, %s: %llu bytes, kernel %.4f ms (transfer %.4f ms)\n",
+                    consume ? "wait" : "settle", static_cast<unsigned long long>(bytes), last.gpu_ms, want);
     }
     // Two 64-byte rows per page and instruction: the request size is 64
     // bytes (bytes in one 128-byte line), not the 128 bytes the instruction
@@ -286,10 +319,10 @@ void run_request_bandwidth(const std::string& ptx)
         (void)f.configure(pool, false, fs::Mode::Apply, {{0, kDataPages}});
         const auto last = f.launch(RunMode::Apply, "settle_request_rows", 32, 256, args);
         expect(last.out == native_rows.out, "request/rows: output equals native");
-        const double got = last.record.delay_ns / 1e6, want = 10.48576;
+        const double got = last.record.delay_ns / 1e6, want = 0.02 + 10.48576;
         expect(got >= want - 0.1 && got <= want + 0.01,
-               "request/rows: delay " + std::to_string(got) + " ms, expected about 10.486 ms (64-byte requests)");
-        std::printf("request: rows delay %.4f ms (transfer %.4f ms)\n", got, want);
+               "request/rows: delay " + std::to_string(got) + " ms, expected about 10.506 ms (64-byte requests)");
+        std::printf("request: rows delay %.4f ms (batch %.4f ms)\n", got, want);
         json << (json.tellp() > 1 ? "," : "") << "{\"case\":\"request_rows\",\"delay_ns\":" << last.record.delay_ns << "}";
     }
 }
@@ -385,14 +418,16 @@ void run_wait_cap(Fixture& f)
     f.request_timeout_ns = 1'000'000;
     for (std::uint64_t cap : {0ULL, 2'000'000ULL}) {
         f.wait_cap_ns = cap;
-        (void)f.configure(five_ms, false, fs::Mode::Apply, {{0, kDataPages}});
+        const auto d = f.configure(five_ms, false, fs::Mode::Apply, {{0, kDataPages}});
         DeviceTimingState before{};
         ck(cuMemcpyDtoH(&before, f.state, sizeof(before)), "read state");
         const auto t0 = timeouts();
         const auto last = f.launch(RunMode::Apply, "settle_chain", 64, 256, args);
         const auto realized = last.state.realized_wait_ns - before.realized_wait_ns;
         const auto tag = std::string(cap == 0 ? "no_cap" : "cap");
-        expect(last.record.delay_ns == 5'000'000, tag + ": delay " + std::to_string(last.record.delay_ns));
+        const auto service = d.page_service_ns, batch = fs::transfer_ns(d, last.record.pages);
+        expect(last.record.delay_ns >= service && last.record.delay_ns <= std::max(service, batch),
+               tag + ": delay " + std::to_string(last.record.delay_ns));
         if (cap == 0) {
             expect(realized >= 5'000'000 && realized < 5'100'000,
                    tag + ": realized " + std::to_string(realized) +
@@ -462,17 +497,18 @@ void run_refetch()
 void run_epoch(Fixture& f)
 {
     const Pool slow{200'000, 1'536'000'000'000ULL};
-    const auto d = f.configure(slow, false, fs::Mode::Apply, {{0, kDataPages}},
-                               LatencyTable{0, {5'000}});
+    auto d = f.configure(slow, false, fs::Mode::Apply, {{0, kDataPages}},
+                         LatencyTable{0, {5'000}});
     unsigned k = 4;
     std::vector<void*> args{&f.data, &k, &f.out};
     const std::uint64_t pages = 2048;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> steps{
-        {5'000, 20'000}, {20'000, 80'000}, {200'000, 800'000}, {5'000, 20'000}};
+        {5'000, 20'012}, {20'000, 80'012}, {200'000, 800'012}, {5'000, 20'012}};
     std::uint64_t epoch = 1;
     for (const auto& [read_latency, expected_latency] : steps) {
         if (epoch > 1) f.publish(LatencyTable{0, {read_latency}});
         const auto launch = f.launch(RunMode::Apply, "settle_chain", 64, 256, args);
+        d.sense_ns = read_latency;  // the table's one class (batch_sense_ns)
         const auto want = fs::settle_delay_latency_ns(d, pages, expected_latency);
         const auto tag = "epoch/" + std::to_string(epoch);
         expect(want == expected_latency, tag + ": latency-bound by construction");
@@ -569,12 +605,12 @@ void run_interleaved()
         expect(r.delay_ns <= bound && r.delay_ns >= bound * 9 / 10 && r.realized_ns >= r.delay_ns,
                "interleaved: selected TSV queue controls the applied delay");
     };
-    check(8, 20'000);  // at peak bandwidth, the read latency dominates
+    check(8, 20'342);  // at peak bandwidth, the read latency dominates
     profile.pools[0].bandwidth_bytes_per_s = 32'768'000;  // 1 ms per stack page before HBM
-    check(1, 2'000'000);
-    check(8, 16'000'000);
+    check(1, 2'020'000);
+    check(8, 16'020'000);
     profile.pools[0].native_tsv_utilization = 0;
-    check(8, 8'000'000);
+    check(8, 8'020'000);
 
     const auto lane = [&](RunMode mode) {
         return f.launch(mode, "settle_lane", 1, 32, {&f.data, &f.out});
@@ -585,7 +621,7 @@ void run_interleaved()
                 false, fs::Mode::Apply, {{1, 1}});
     const auto single = lane(RunMode::Apply);
     expect(single.out == reference.out && single.record.pages == 1 &&
-               single.record.delay_ns >= 900'000 && single.record.delay_ns <= 1'000'000,
+               single.record.delay_ns >= 900'000 && single.record.delay_ns <= 1'020'000,
            "interleaved: the settling lane sees another lane's page");
 }
 
@@ -619,19 +655,19 @@ int main(int argc, char** argv)
             // A single returning warp owns the whole launch, including the
             // in-range byte counters. Repeated launches reuse the slot format.
             run_case(f, {"one_warp", slow, {{0, kDataPages}}, "settle_chain", 1, 32, 4,
-                         4, 4, 800'000});
+                         4, 4, slow_delay(4, 4)});
             // Latency-bound: 512 warps, 4 first touches each.
             run_case(f, {"chain4", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
-                         2048, 4, 800'000});
+                         2048, 4, slow_delay(4, 2048)});
             // Bandwidth-bound: 1,024 pages at 4,096 ns each.
             run_case(f, {"bandwidth", narrow, {{0, kDataPages}}, "settle_chain", 128, 256, 1,
-                         1024, 1, 1024ULL * 4096});
+                         1024, 1, 20'000 + 1024ULL * 4096});
             // 32 warps share each page: each page counted once.
             run_case(f, {"shared", slow, {{0, kDataPages}}, "settle_shared", 512, 256, 0,
-                         128, 1, 200'000});
+                         128, 1, slow_delay(1, 128)});
             // The access-cost K1 shape: 4,096 warps, one first touch each.
             run_case(f, {"wide", slow, {{0, kDataPages}}, "settle_chain", 512, 256, 1,
-                         4096, 1, 200'000});
+                         4096, 1, slow_delay(1, 4096)});
             {
                 // More blocks than fit at once: each later wave touches new
                 // pages after the earlier one ended and waits again, as a
@@ -661,7 +697,7 @@ int main(int argc, char** argv)
                 std::printf("waves: %d blocks per SM, %d SMs, %llu waves\n", per_sm, sms,
                             static_cast<unsigned long long>(waves_n));
                 Case c{"waves", slow, {{0, kAllocatedPages}}, "settle_waves", 512, 1024, 0,
-                       16384, waves_n, waves_n * 200'000};
+                       16384, waves_n, slow_delay(waves_n, 16384)};
                 run_case(f, c);
             }
             {
@@ -685,7 +721,7 @@ int main(int argc, char** argv)
                             sm_threads / 256, sms, static_cast<unsigned long long>(waves_n));
                 expect(per_sm < sm_threads / 256, "waves_smem: shared memory must bind below the thread limit");
                 Case c{"waves_smem", slow, {{0, kAllocatedPages}}, "settle_waves", 2048, 256, 0,
-                       16384, waves_n, waves_n * 200'000, 0, smem};
+                       16384, waves_n, slow_delay(waves_n, 16384), 0, smem};
                 run_case(f, c);
             }
             {
@@ -710,7 +746,7 @@ int main(int argc, char** argv)
                             regs, per_sm, sm_threads / 256, sms, static_cast<unsigned long long>(waves_n));
                 expect(per_sm < sm_threads / 256, "waves_regs: registers must bind below the thread limit");
                 Case c{"waves_regs", slow, {{0, kAllocatedPages}}, "settle_waves_regs", 2048, 256, 0,
-                       16384, waves_n, waves_n * 200'000};
+                       16384, waves_n, slow_delay(waves_n, 16384)};
                 run_case(f, c);
             }
             {
@@ -734,21 +770,21 @@ int main(int argc, char** argv)
                             static_cast<unsigned long long>(waves_n));
                 // k carries the number of busy blocks (kernel argument).
                 Case c{"waves_idle", slow, {{0, kAllocatedPages}}, "settle_waves_idle", 512, 1024,
-                       static_cast<std::uint32_t>(active), active * 32, waves_n, waves_n * 200'000};
+                       static_cast<std::uint32_t>(active), active * 32, waves_n, slow_delay(waves_n, active * 32)};
                 run_case(f, c);
             }
             // Pages in the hull that belong to no range are not counted.
             run_case(f, {"gap", slow, {{0, 1024}, {2048, 1024}}, "settle_chain", 64, 256, 4,
-                         1024, 4, 800'000});
+                         1024, 4, slow_delay(4, 1024)});
             // Model provider, latency per page: pages alternate 5 / 20 us
             // (2 classes, shift 0); each warp claims 4 consecutive pages, so
             // every warp sums 5 + 20 + 5 + 20 = 50 us (the fixed rule would
             // charge 4 x the pool's 200 us).
             {
                 Case c{"per_page", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
-                       2048, 4, 50'000};
+                       2048, 4, 50'012};
                 c.latency = LatencyTable{0, {5'000, 20'000}};
-                c.latency_ns = 50'000;
+                c.latency_ns = 50'012;
                 run_case(f, c);
             }
             // Classes in blocks of 4 pages (shift 2): warp w's 4 pages are
@@ -756,9 +792,9 @@ int main(int argc, char** argv)
             // the launch charges the largest warp, 80 us.
             {
                 Case c{"class_blocks", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
-                       2048, 4, 80'000};
+                       2048, 4, 80'012};
                 c.latency = LatencyTable{2, {5'000, 20'000}};
-                c.latency_ns = 80'000;
+                c.latency_ns = 80'012;
                 run_case(f, c);
             }
             run_epoch(f);
@@ -776,11 +812,11 @@ int main(int argc, char** argv)
             const Pool slow{200'000, 1'536'000'000'000ULL};
             const Pool narrow{20'000, 1'000'000'000ULL};
             run_case(f, {"l2last_chain4", slow, {{0, kDataPages}}, "settle_chain", 64, 256, 4,
-                         2048, 4, 800'000});
+                         2048, 4, slow_delay(4, 2048)});
             run_case(f, {"l2last_bandwidth", narrow, {{0, kDataPages}}, "settle_chain", 128, 256, 1,
-                         1024, 1, 1024ULL * 4096});
+                         1024, 1, 20'000 + 1024ULL * 4096});
             run_case(f, {"l2last_gap", slow, {{0, 1024}, {2048, 1024}}, "settle_chain", 64, 256, 4,
-                         1024, 4, 800'000});
+                         1024, 4, slow_delay(4, 1024)});
         }
         run_interleaved();
         run_refetch();

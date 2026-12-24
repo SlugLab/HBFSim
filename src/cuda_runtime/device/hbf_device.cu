@@ -7,6 +7,7 @@
 #include <hbfsim/fast_settle.hpp>
 #include <hbfsim/fast_settle_cache.hpp>
 #include <hbfsim/fast_prefilter.hpp>
+#include <hbfsim/graph_launches.hpp>
 
 static_assert(sizeof(hbfsim::device::DeviceTimingState) +
                   sizeof(hbfsim::device::DeviceWaitTrack) +
@@ -23,6 +24,14 @@ extern "C" __device__ unsigned long long __hbfsim_control_generation = 0;
 // header to find it. Keyed by the generation, which is unique per
 // activation, and checked against the state's own magic and generation.
 extern "C" __device__ unsigned long long __hbfsim_device_state_cache[3] = {};
+// In-kernel wait: the run's fast_settle::WaitView, written by the host while
+// no launch of the module runs. Empty in a module that is not bound.
+extern "C" __constant__ __align__(64) unsigned long long
+    __hbfsim_wait_view[sizeof(hbfsim::fast_settle::WaitView) / 8] = {};
+// Where kernels that run from a CUDA graph find the number of their launch:
+// hbfsim::graph_launches::View, written by the host when a graph is made.
+extern "C" __constant__ __align__(16) unsigned long long
+    __hbfsim_graph_launches[sizeof(hbfsim::graph_launches::View) / 8] = {};
 extern "C" __device__ hbfsim::device::EvalDelayConfig
     __hbfsim_eval_delay_config = {};
 extern "C" __device__ hbfsim::device::EvalDelayCounters
@@ -31,6 +40,8 @@ extern "C" __device__ hbfsim::device::AccessAccountingConfig
     __hbfsim_access_accounting_config = {};
 extern "C" __device__ hbfsim::device::AccessAccountingCounters
     __hbfsim_access_accounting_counters = {};
+extern "C" __device__ __align__(128) hbfsim::fast_settle::AccessBySm
+    __hbfsim_access_accounting_by_sm[hbfsim::fast_settle::kWaitSms] = {};
 extern "C" __device__ hbfsim::device::FirstFaultConfig
     __hbfsim_first_fault_config = {};
 extern "C" __device__ unsigned int __hbfsim_first_fault_claimed = 0;
@@ -181,13 +192,18 @@ __device__ std::uint64_t gpu_time_ns()
     return now;
 }
 
-// %gridid is the temporal launch number of this grid within the CUDA context;
-// it keys the per-launch charge filter (one charge per page per launch).
+// The number of this launch within the CUDA context: %gridid, or for a replay of
+// a CUDA graph the number it was given (hbfsim/graph_launches.hpp). It keys the
+// per-launch charge filter (one charge per page per launch).
 __device__ std::uint64_t grid_epoch()
 {
+    namespace gl = hbfsim::graph_launches;
     std::uint64_t id;
     asm volatile("mov.u64 %0, %%gridid;" : "=l"(id));
-    return id;
+    return gl::launch_number(id, __hbfsim_graph_launches[offsetof(gl::View, last) / 8], [](std::uint32_t i) {
+        // The entry does not change while the graph runs.
+        return reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(__hbfsim_graph_launches[0]))[i];
+    });
 }
 
 struct ArchPoolLookup {
@@ -743,6 +759,19 @@ __device__ RequestStatus poll_liveness(const SharedControlHeader* header,
     return RequestStatus::Pending;
 }
 
+// Longest nap between two polls of the host-mapped ring. Each poll is a PCIe
+// read, so it grows with the number of requests in flight; the old backoff
+// reached 1 ms and left a mostly idle ring waiting for sleeping warps.
+__device__ std::uint32_t ring_nap_cap_ns(const hbfsim::device::DeviceTimingState* state)
+{
+    if (state == nullptr) return kWaitBackoffCapNs;
+    const auto consumed = device_acquire(&state->completion_consumer);
+    const auto produced = device_acquire(&state->request_producer);
+    const auto nap = produced > consumed ? (produced - consumed) * 32 : 0;
+    return static_cast<std::uint32_t>(nap < 1024 ? 1024 : nap > 65536 ? 65536 : nap);
+}
+constexpr std::uint64_t kRingLivenessIntervalNs = 200'000;
+
 __device__ RequestStatus reserve_request(
     SharedControlHeader* header, hbfsim::device::DeviceTimingState* state,
     SharedRequestSlot* requests, SharedCompletionSlot* completions,
@@ -780,11 +809,19 @@ __device__ RequestStatus reserve_request(
         }
         admission = expected;
     }
+    // The GPU is the only producer, so a warp takes its ring position once and
+    // then waits for that slot. Competing for the position with compare-and-swap
+    // made every waiting warp re-read the host-mapped slot for each success,
+    // and the cost of a request grew with the number of warps in flight.
     auto position = state != nullptr
-                        ? device_acquire(&state->request_producer)
+                        ? device_fetch_add(&state->request_producer, 1)
                         : system_acquire(&header->request_producer);
+    auto next_admission_check = std::uint64_t{0};
     for (;;) {
-        if ((system_acquire(&header->admission_state) &
+        const auto check_ns = state != nullptr ? gpu_time_ns() : 0;
+        if (check_ns >= next_admission_check &&
+            (next_admission_check = check_ns + kRingLivenessIntervalNs,
+             system_acquire(&header->admission_state) &
              hbfsim::device::kAdmissionClosedBit) != 0) {
             state != nullptr
                 ? device_fetch_sub_release(&state->admission_count, 1)
@@ -819,11 +856,9 @@ __device__ RequestStatus reserve_request(
             static_cast<std::int64_t>(completion_sequence - position);
         if (request_difference == 0 && completion_difference == 0) {
             auto expected = position;
-            if (state != nullptr
-                    ? device_compare_exchange(&state->request_producer,
-                                              expected, position + 1)
-                    : system_compare_exchange(&header->request_producer,
-                                              expected, position + 1)) {
+            if (state != nullptr ||
+                system_compare_exchange(&header->request_producer,
+                                        expected, position + 1)) {
                 request_slot.value = request;
                 request_slot.value.request_id = position + 1;
                 request_slot.value.sequence = position;
@@ -837,13 +872,13 @@ __device__ RequestStatus reserve_request(
             position = expected;
             continue;
         }
-        if (request_difference > 0 && completion_difference > 0) {
-            position = state != nullptr
-                           ? device_acquire(&state->request_producer)
-                           : system_acquire(&header->request_producer);
+        if (state == nullptr && request_difference > 0 && completion_difference > 0) {
+            position = system_acquire(&header->request_producer);
             continue;
         }
         const auto liveness = poll_liveness(header, wait);
+        const auto nap_cap = ring_nap_cap_ns(state);
+        if (wait.sleep_ns > nap_cap) wait.sleep_ns = nap_cap;
         if (liveness != RequestStatus::Pending) {
             state != nullptr
                 ? device_fetch_sub_release(&state->admission_count, 1)
@@ -867,9 +902,7 @@ __device__ RequestStatus reserve_request(
             first_fault_record(header, state, header->control_generation, observed);
             return liveness;
         }
-        position = state != nullptr
-                           ? device_acquire(&state->request_producer)
-                           : system_acquire(&header->request_producer);
+        if (state == nullptr) position = system_acquire(&header->request_producer);
     }
 }
 
@@ -878,7 +911,18 @@ __device__ CompletionResult wait_for_completion(
     SharedCompletionSlot* completions, std::uint64_t ticket, WaitState& wait, std::uint64_t arrival_ns)
 {
     auto& slot = completions[ticket & (header->ring_capacity - 1)];
+    auto next_liveness = gpu_time_ns() + kRingLivenessIntervalNs;
+    wait.sleep_ns = 64;
     while (system_acquire(&slot.sequence) != ticket + 1) {
+        const auto now = gpu_time_ns();
+        if (now < next_liveness && now < wait.deadline_ns) {
+            __nanosleep(wait.sleep_ns);
+            const auto nap_cap = ring_nap_cap_ns(state);
+            wait.sleep_ns = wait.sleep_ns * 2 < nap_cap ? wait.sleep_ns * 2 : nap_cap;
+            continue;
+        }
+        next_liveness = now + kRingLivenessIntervalNs;
+        wait.sleep_ns = 64;
         const auto liveness = poll_liveness(header, wait);
         if (liveness != RequestStatus::Pending) {
             // fail_all publishes every exact terminal completion before its
@@ -1176,7 +1220,8 @@ __device__ CompletionResult resolve_arch_pool(
     hbfsim::arch::DeviceArchOps ops{};
     const auto outcome = hbfsim::arch::arch_access(
         ops, table, pool.index, media.logical_address / media.bytes,
-        media.bytes, operation, arrival, grid_epoch(), config->time_scale);
+        media.bytes, operation, arrival, grid_epoch(), config->time_scale,
+        range.base + (media.logical_address - range.file_offset));
     if (!outcome.valid) {
         return {.status = RequestStatus::Unsupported, .admitted = 0};
     }
@@ -1441,6 +1486,62 @@ __device__ CompletionResult resolve_fast_or_hybrid(
                ? device_fetch_add(&state->fast_modeled_ns, modeled_ns)
                : system_fetch_add(&header->fast_modeled_ns, modeled_ns));
     return fast_ready(state, arrival, target, wait_begin, wait_end);
+}
+
+struct LaunchPageOps {
+    __device__ std::uint64_t load(const std::uint64_t* address) { return device_acquire(address); }
+    __device__ bool compare_exchange(std::uint64_t* address, std::uint64_t& expected,
+                                     std::uint64_t desired)
+    {
+        return device_compare_exchange(address, expected, desired);
+    }
+};
+
+// One page group of a warp. With HBFSIM_COMPREHENSIVE_MERGE=launch_page a read
+// that another warp of this launch already sent waits for that request.
+__device__ CompletionResult resolve_request(
+    SharedControlHeader* header, const SharedControlHeader* config,
+    hbfsim::device::DeviceTimingState* state, const SharedRangeRecord& range,
+    const hbfsim::device::MediaDescriptor& media, std::uint32_t operation)
+{
+    constexpr std::uint32_t kFastModel = 1;
+    namespace lp = hbfsim::launch_pages;
+    lp::Claim claim{lp::Role::Separate, nullptr};
+    std::uint64_t key = 0;
+    if (state != nullptr && range.mode == 1 && operation == 0 && media.bytes != 0 &&
+        config->timing_model != kFastModel) {
+        const auto* table = reinterpret_cast<const lp::Table*>(
+            reinterpret_cast<const std::byte*>(state) + hbfsim::device::kDeviceStateBytes - sizeof(lp::Table));
+        if (table->magic == lp::kMagic) {
+            LaunchPageOps ops{};
+            key = lp::tag(grid_epoch(), range.range_id, media.logical_address / media.bytes);
+            claim = lp::claim(ops, *table, key);
+            if (claim.role == lp::Role::Follower) {
+                const auto deadline = hbfsim::device::saturating_add(gpu_time_ns(), config->request_timeout_ns);
+                std::uint32_t nap = 64;
+                for (;;) {
+                    const auto progress = lp::progress(ops, claim.entry, key);
+                    if (progress == lp::Progress::Done) {
+                        return {.status = RequestStatus::Ready, .admitted = 1};
+                    }
+                    if (progress == lp::Progress::Lost) break;
+                    if (gpu_time_ns() >= deadline) {
+                        return {.status = RequestStatus::Timeout, .admitted = 1};
+                    }
+                    __nanosleep(nap);
+                    if (nap < 1024) nap *= 2;
+                }
+            }
+        }
+    }
+    const auto result = range.mode == 1 && config->timing_model != 0
+                            ? resolve_fast_or_hybrid(header, config, state, range, media, operation)
+                            : resolve_leader(header, state, range, media, operation);
+    if (claim.role == lp::Role::Owner) {
+        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device>(claim.entry->done)
+            .store(key, cuda::memory_order_release);
+    }
+    return result;
 }
 
 }  // namespace
@@ -1771,9 +1872,7 @@ __hbfsim_resolve(std::uint64_t address, std::uint32_t bytes,
         }
 #endif
         else {
-            resolution = range->mode == 1 && config->timing_model != 0
-                         ? resolve_fast_or_hybrid(mutable_header, config, timing_state, *range, media, operation)
-                         : resolve_leader(mutable_header, timing_state, *range, media, operation);
+            resolution = resolve_request(mutable_header, config, timing_state, *range, media, operation);
         }
     }
     const auto status = __shfl_sync(
@@ -1866,6 +1965,40 @@ extern "C" __device__ void __hbfsim_fault(std::uint32_t status)
     asm volatile("trap;");
 }
 
+// A field of the run's view (fast_settle::WaitView) in constant memory.
+template <class T>
+__device__ __forceinline__ T wait_view_field(std::size_t offset)
+{
+    const auto word = __hbfsim_wait_view[offset / 8];
+    return static_cast<T>(sizeof(T) == 8 ? word : word >> (offset % 8 * 8));
+}
+
+// The queues that the claims of the in-kernel wait use, for code that takes
+// turns beside them. area null: the host published none for this generation
+// (the per-access path, or a link that a host service keeps).
+__device__ __forceinline__ hbfsim::fast_settle::SettleQueue settle_queue(std::uint64_t generation)
+{
+    using hbfsim::fast_settle::WaitView;
+    hbfsim::fast_settle::SettleQueue queue{};
+    if (generation == 0 || wait_view_field<std::uint64_t>(offsetof(WaitView, generation)) != generation) {
+        return queue;
+    }
+    queue.area = reinterpret_cast<hbfsim::fast_settle::Area*>(
+        static_cast<std::uintptr_t>(wait_view_field<std::uint64_t>(offsetof(WaitView, area))));
+    queue.shape = {wait_view_field<std::uint32_t>(offsetof(WaitView, turn)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, word_mask)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, word_shift)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, stack_turn)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, stack_mask)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, stack_shift)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, service)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, take)) != 0,
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, bank_mask)),
+                   wait_view_field<std::int32_t>(offsetof(WaitView, bank_hold)),
+                   wait_view_field<std::uint32_t>(offsetof(WaitView, bank_leave))};
+    return queue;
+}
+
 // Device half of an architecture-pool prefetch: for every page of
 // [address, address + bytes) inside one registered TIMING range whose pool sits
 // behind the HBM cache, reserve pool bandwidth now and record the fill's ready
@@ -1915,6 +2048,7 @@ static __device__ std::uint32_t prefetch_span(std::uint64_t address, std::uint64
         return kUnsupported;
     }
     hbfsim::arch::DeviceArchOps ops{};
+    auto queue = settle_queue(expected_generation);
     const auto first = (address - range->base) / range->page_bytes;
     const auto last = (address - range->base + bytes - 1) / range->page_bytes;
     const auto begin = hbfsim::device::media_descriptor(
@@ -1937,9 +2071,11 @@ static __device__ std::uint32_t prefetch_span(std::uint64_t address, std::uint64
             bool hit = false;
             if (lane < remaining && sets != 0) {
                 const auto key = page + offset + lane;
-                const auto set = hbfsim::arch::mix64(key + 1) % sets;
+                const auto set = hbfsim::arch::cache_set(pools.table->cache, key + 1);
                 if (__match_any_sync(pending, set) == (1U << lane)) {
-                    hit = hbfsim::arch::prefetch_hit(ops, *pools.table, pool.index, key);
+                    hit = hbfsim::arch::prefetch_hit(
+                        ops, *pools.table, pool.index, key,
+                        range->base + (first + offset + lane) * range->page_bytes);
                 }
             }
             pending &= ~__ballot_sync(~0U, hit);
@@ -1949,9 +2085,15 @@ static __device__ std::uint32_t prefetch_span(std::uint64_t address, std::uint64
             while (pending) {
                 const auto i = __ffs(pending) - 1;
                 pending &= pending - 1;
-                if (!hbfsim::arch::arch_prefetch_page(
-                        ops, *pools.table, pool.index, page + offset + i,
-                        begin.bytes, gpu_time_ns(), scale).valid) {
+                const auto at = range->base + (first + offset + i) * range->page_bytes;
+                queue.sequence = static_cast<std::uint32_t>(offset) + i;
+                const auto done =
+                    queue.area != nullptr
+                        ? hbfsim::arch::arch_prefetch_page(ops, *pools.table, pool.index, page + offset + i,
+                                                           begin.bytes, gpu_time_ns(), scale, at, queue)
+                        : hbfsim::arch::arch_prefetch_page(ops, *pools.table, pool.index, page + offset + i,
+                                                           begin.bytes, gpu_time_ns(), scale, at);
+                if (!done.valid) {
                     valid = false;
                     break;
                 }
@@ -2443,7 +2585,7 @@ __hbfsim_timing_future_issue_v1(std::uint64_t address,std::uint32_t bytes,
             hbfsim::arch::DeviceArchOps ops{};
             const auto outcome=pool.valid
                 ? hbfsim::arch::arch_access(ops,*pools.table,pool.index,page,media.bytes,0,
-                      arrival,grid_epoch(),h->time_scale)
+                      arrival,grid_epoch(),h->time_scale,address)
                 : hbfsim::arch::AccessOutcome{};
             if (!outcome.valid) {
                 status=tf::kUnsupported;
@@ -2717,14 +2859,25 @@ __device__ __noinline__ void settle_launch_cache_misses(settle::Area* area, std:
                                  settle::descriptor_cache_pool(area->descriptor.cache), pages);
 }
 
+__device__ __forceinline__ std::uint64_t settle_sense_ns(const settle::Area* area)
+{
+    // Both buffers' entries travel with the selector: one trip to memory.
+    const auto selector = device_load(&area->latency.selector);
+    const auto first = device_load(&area->latency.smallest[0]);
+    const auto second = device_load(&area->latency.smallest[1]);
+    return settle::batch_sense_ns(
+        area->descriptor, hbfsim::fast_latency::buffer_of_selector(selector) ? second : first);
+}
+
 // The settling thread requests one transfer for the launch. Mailboxes
 // are local to a context. The host compares arrivals on its monotonic
 // clock, independent of the origins of the GPUs' global timers.
 __device__ __noinline__ std::uint64_t shared_link_delay(
-    std::uint64_t address, std::uint64_t grid, std::uint64_t pages,
-    std::uint64_t elapsed, std::uint64_t rtt, const SharedControlHeader* header)
+    const settle::Area* area, std::uint64_t grid, std::uint64_t pages,
+    std::uint64_t elapsed, const SharedControlHeader* header)
 {
-    auto& m = reinterpret_cast<settle::LinkMailbox*>(address)[grid % settle::kLaunchSlots];
+    auto& m = reinterpret_cast<settle::LinkMailbox*>(
+        area->totals.shared_mailboxes)[grid % settle::kLaunchSlots];
     m.elapsed_ns = elapsed;
     system_release(&m.pages, pages);
     const auto start = gpu_time_ns();
@@ -2736,18 +2889,77 @@ __device__ __noinline__ std::uint64_t shared_link_delay(
         __nanosleep(128);
     }
     if (!m.duration_ns) asm volatile("trap;");  // host reservation failed
-    const auto end = hbfsim::arch::sat_add(m.duration_ns, rtt);
+    // The first page leaves its stack one sense latency after the start.
+    const auto end = hbfsim::arch::sat_add(
+        m.duration_ns, hbfsim::arch::sat_add(settle_sense_ns(area), area->descriptor.link_rtt_ns));
     return end > elapsed ? end - elapsed : 0;
+}
+
+// A cached launch shares the pool's queues with the prefetches issued before
+// it. Takes the launch's turns there, from the launch's start on, and returns
+// the time left until the last page arrives. Without earlier prefetches the queues are idle at the
+// launch's start and this is settle_transfer_delay's batch.
+// The link of a shared pool is its host's (shared_link_delay).
+__device__ __noinline__ std::uint64_t settle_queue_delay(settle::Area* area, std::uint64_t pages,
+                                                         std::uint64_t elapsed)
+{
+    const auto& d = area->descriptor;
+    auto& tails = reinterpret_cast<hbfsim::arch::ArchPoolTable*>(static_cast<std::uintptr_t>(d.arch_table))
+                      ->tails[settle::descriptor_cache_pool(d.cache)];
+    hbfsim::arch::DeviceArchOps ops{};
+    const auto now = gpu_time_ns();
+    const auto start = now - elapsed;
+    const auto queue = settle_queue(module_constant(&__hbfsim_control_generation));
+    if (queue.area != nullptr) {
+        const auto end = settle::pool_batch(ops, *area, queue.shape, d.stacks, start, pages);
+        return hbfsim::arch::wait_ns(
+            hbfsim::arch::sat_add(end, settle_sense_ns(area) + (d.has_link != 0 ? d.link_rtt_ns : 0)), now);
+    }
+    const auto per_stack = (pages + d.stacks - 1) / d.stacks;
+    const auto transfer = settle::ps_to_ns(settle::sat_mul64(per_stack, d.stack_transfer_ps));
+    std::uint64_t first = ~0ULL, end = 0;
+    for (std::uint32_t i = 0; i < d.stacks; ++i) {
+        const auto step = hbfsim::arch::reserve_tail(ops, &tails.stack_tail_ns[i], start, transfer);
+        first = step.start < first ? step.start : first;
+        end = hbfsim::arch::max_u64(end, step.end);
+    }
+    if (d.has_link != 0) {
+        if (area->totals.shared_mailboxes == 0) {
+            const auto step = hbfsim::arch::reserve_tail(
+                ops, &tails.link_tail_ns, first,
+                settle::ps_to_ns(settle::sat_mul64(pages, d.link_transfer_ps)));
+            end = hbfsim::arch::max_u64(end, step.end);
+        }
+        end = hbfsim::arch::sat_add(end, d.link_rtt_ns);
+    }
+    return hbfsim::arch::wait_ns(hbfsim::arch::sat_add(end, settle_sense_ns(area)), now);
+}
+
+// Whether this run computes delays without applying them.
+__device__ __noinline__ bool settle_zero_injected()
+{
+    const auto control_address = module_constant(&__hbfsim_control);
+    const auto generation = module_constant(&__hbfsim_control_generation);
+    const auto* header = reinterpret_cast<const SharedControlHeader*>(
+        static_cast<std::uintptr_t>(control_address));
+    if (const auto* state = cached_timing_state(control_address, generation)) {
+        const auto view = open_control_snapshot(control_snapshot_of(state), control_address, generation);
+        if (view.usable) header = view.header;
+    }
+    return (system_acquire(&header->reserved0) & hbfsim::control_flags::kZeroInjectedWait) != 0;
 }
 
 // Load the bandwidth parameters only while computing the transfer.
 // Holding the whole descriptor through re-fetch lookup and link service
 // can push a 1,024-thread kernel over the register limit.
+// queue: a cached launch, which waits behind earlier prefetches.
+template<bool queue>
 __device__ __noinline__ std::uint64_t settle_transfer_delay(
-    settle::Area* area, std::uint64_t grid, std::uint64_t request_word, std::uint64_t pages,
+    settle::Area* area, std::uint64_t request_word, std::uint64_t pages,
     std::uint64_t latency, std::uint64_t elapsed)
 {
     settle::Descriptor descriptor = area->descriptor;
+    descriptor.sense_ns = settle_sense_ns(area);
     // Pool bandwidth by request size (profile key bandwidth_by_request_bytes):
     // the per-page stack transfer at the launch's smallest request size.
     if (request_word != 0) {
@@ -2757,7 +2969,7 @@ __device__ __noinline__ std::uint64_t settle_transfer_delay(
     }
     std::uint64_t busiest = 0;
     if (descriptor.interleaved) {
-        auto* counts = area->stack_pages[grid % settle::kLaunchSlots];
+        auto* counts = area->stack_pages[grid_epoch() % settle::kLaunchSlots];
         std::uint64_t observed = 0;
         for (std::uint32_t i = 0; i < descriptor.stacks; ++i) {
             const auto count = device_load(&counts[i]);
@@ -2772,12 +2984,21 @@ __device__ __noinline__ std::uint64_t settle_transfer_delay(
         const auto extra = pages - observed;
         busiest += (extra + descriptor.stacks - 1) / descriptor.stacks;
     }
-    return settle::settle_delay_overlap_ns(descriptor, pages, latency, elapsed, busiest);
+    const auto delay = settle::settle_delay_overlap_ns(descriptor, pages, latency, elapsed, busiest);
+    if constexpr (queue) {
+        // A run that does not wait leaves the queues to the prefetches.
+        if (!settle_zero_injected())
+            return hbfsim::arch::max_u64(delay, settle_queue_delay(area, pages, elapsed));
+    }
+    return delay;
 }
 
 // Runs in one thread: the last warp of a launch to finish.
 // registers: the native kernel's registers per thread (0 = unknown).
-template<bool serial>
+// cached_module: built with the cache claim. The other modules never run on a
+// cached pool (__hbfsim_settle_enter traps), and without that step's code
+// their kernels keep the registers of a 1,024-thread block.
+template<bool serial, bool cached_module = false>
 __device__ __noinline__ void settle_launch(settle::Area* area,
                                            settle::LaunchSlot* slot,
                                            std::uint64_t grid,
@@ -2827,9 +3048,8 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     // (one value for a one-wave grid, one per wave otherwise). Separate
     // functions keep settle_launch's own register count (the settled
     // kernel's count includes it).
-    const bool cached = (area->descriptor.cache & settle::kDescriptorCacheOn) != 0;
-    const auto claim_ns = (cached || area->descriptor.interleaved)
-                              ? settle_launch_claim_ns(area, slot, resident) : 0;
+    const bool cached = cached_module && (area->descriptor.cache & settle::kDescriptorCacheOn) != 0;
+    const auto claim_ns = cached ? settle_launch_claim_ns(area, slot, resident) : 0;
     // Latency term: per wave of blocks, the largest latency of the warps
     // that claimed a page in it (fast_settle::wave_latency_sum_by); a wave
     // that found its pages fetched in this launch adds nothing. A grid of one
@@ -2928,11 +3148,24 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
             }
         }
     }
+    // Memory the L2 cache does not keep (RequestBandwidth::every_read): the
+    // transfer covers the bytes loaded, not the distinct pages. The byte count
+    // comes from the request accounting; without it the launch cannot be timed.
+    const bool every_read = area->request_bandwidth.every_read != 0 && pages != 0;
+    if (every_read) {
+        if (access_bytes == 0) asm volatile("trap;");
+        transfer_pages = settle::repeated_transfer_pages(area->request_bandwidth, transfer_pages, access_bytes,
+                                                         descriptor.page_shift);
+    }
     // In a cached launch pages counts new transfers. An earlier prefetch
     // may still have outstanding work even when every page is already tagged.
     auto delay = pages == 0
                      ? (cached ? latency : 0)
-                     : settle_transfer_delay(area, grid, request_word, transfer_pages, latency, elapsed);
+                     : cached && !consume
+                     ? settle_transfer_delay<cached_module>(area, request_word, transfer_pages, latency,
+                                                            elapsed)
+                     : settle_transfer_delay<false>(area, request_word, transfer_pages,
+                                                    consume && every_read ? 0 : latency, elapsed);
     // HBM cache: the launch's pages are its misses; account them in the pool
     // counters once per launch, as the per-access path accounts each demand
     // fill (fast_settle_cache.hpp).
@@ -2955,8 +3188,7 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     const bool zero = (flags & hbfsim::control_flags::kZeroInjectedWait) != 0;
     const auto mailboxes = area->totals.shared_mailboxes;
     if (mailboxes && transfer_pages && !zero) {
-        const auto remaining = shared_link_delay(mailboxes, grid, transfer_pages, elapsed,
-                                                 descriptor.link_rtt_ns, header);
+        const auto remaining = shared_link_delay(area, grid, transfer_pages, elapsed, header);
         // In wait mode the kernel already paid its local page service.
         // In computed-stall/settle mode the link overlaps the local term.
         delay = consume ? remaining : hbfsim::arch::max_u64(delay, remaining);
@@ -2972,7 +3204,7 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
             settle::serial_match(area->totals.serial_grid, grid, threads, pages, chain)) {
             matched_serial = true;
             origin = area->totals.serial_start_ns;
-            transfer = settle_transfer_delay(area, grid, request_word, pages, 0, 0);
+            transfer = settle_transfer_delay<false>(area, request_word, pages, 0, 0);
             (void)device_fetch_add(&area->totals.serial_launches, 1);
         }
     }
@@ -2982,7 +3214,8 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     if constexpr (serial) {
         if (matched_serial) delay = settle::serial_remaining_ns(latency, transfer, origin, begin);
     }
-    const bool apply = !zero && (!consume || mailboxes) && delay != 0 &&
+    // A wait-mode kernel has waited for first touches only.
+    const bool apply = !zero && (!consume || mailboxes || every_read) && delay != 0 &&
                        descriptor.mode == static_cast<std::uint32_t>(settle::Mode::Apply);
     auto end = begin;
     bool timed_out = false;
@@ -3044,6 +3277,11 @@ __device__ __noinline__ void settle_launch(settle::Area* area,
     record.waves = static_cast<std::uint32_t>(waves);
     cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device> ready(record.sequence);
     ready.store(sequence + 1, cuda::memory_order_release);
+    if (device_load(&area->flash.word) != 0) {
+        auto& span = area->flash.launch[sequence % hbfsim::fast_flash::kLaunchRing];
+        span[0] = begin - elapsed;
+        span[1] = end;
+    }
 
     if (access_accounting_enabled()) {
         // Settle mode counts the loads that read a registered page: each is
@@ -3132,11 +3370,10 @@ extern "C" __device__ __noinline__ HbfsimSettleView __hbfsim_settle_enter(std::u
                     ? *reinterpret_cast<const volatile std::uint64_t*>(&area->latency.selector)
                     : 0;
             if (area == nullptr || selector == 0 ||
-                ((registers & settle::kCacheEnterFlag) == 0 &&
-                 ((area->descriptor.cache & settle::kDescriptorCacheOn) != 0 ||
-                  area->descriptor.interleaved))) {
-                // No usable area, or a pool behind the HBM cache and a module
-                // built without the cache claim (it would charge every hit).
+                !settle::module_fits_pool(registers, area->descriptor.cache, area->descriptor.interleaved)) {
+                // No usable area, or a module built without the claim its
+                // pool needs (it would charge every hit of the HBM cache, or
+                // count no page for a stack).
                 fault = 1;
             } else {
                 // The latency table of this launch: the buffer the selector
@@ -3217,7 +3454,7 @@ __device__ __noinline__ std::uint64_t* settle_arena_entry(settle::Area* area, se
 // wave: this block's wave (fast_settle::block_wave), from the entry call.
 // Keep the ordinary exit free of serial-path live registers. A 1024-thread
 // block has at most 64 registers per thread on devices with 64K registers.
-template<bool serial>
+template<bool serial, bool cached_module = false>
 __device__ __forceinline__ void settle_exit_impl(
     std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
     std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
@@ -3268,7 +3505,7 @@ __device__ __forceinline__ void settle_exit_impl(
             slot->access_bytes = group_bytes;
         }
         // The caller is also the only reader of these reductions.
-        settle_launch<serial>(area, slot, grid, threads, registers);
+        settle_launch<serial, cached_module>(area, slot, grid, threads, registers);
         return;
     }
     // Request accounting (module-local, off unless the driver enabled it):
@@ -3324,7 +3561,7 @@ __device__ __forceinline__ void settle_exit_impl(
         }
     }
     __threadfence();
-    settle_launch<serial>(area, slot, grid, threads, registers);
+    settle_launch<serial, cached_module>(area, slot, grid, threads, registers);
 }
 
 extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
@@ -3333,6 +3570,15 @@ extern "C" __device__ __noinline__ void __hbfsim_settle_exit(
     std::uint32_t wave)
 {
     settle_exit_impl<false>(acc, pages, accesses, access_bytes, registers, area_address, wave);
+}
+
+// The exit of a module built with TransformRequest::fast_cache.
+extern "C" __device__ __noinline__ void __hbfsim_settle_cached_exit(
+    std::uint64_t acc, std::uint32_t pages, std::uint32_t accesses,
+    std::uint32_t access_bytes, std::uint32_t registers, std::uint64_t area_address,
+    std::uint32_t wave)
+{
+    settle_exit_impl<false, true>(acc, pages, accesses, access_bytes, registers, area_address, wave);
 }
 
 // Keep the computed stall until every guard succeeds. An unmarked stream,
@@ -3373,115 +3619,76 @@ extern "C" __device__ __noinline__ void __hbfsim_serial_exit(
 }
 
 
-// HBM cache claim of a settle module built with TransformRequest::fast_cache
-// (include/hbfsim/fast_settle_cache.hpp). Called by a thread right after its
-// claim's page-state exchange, with the load's address, the settle area and
-// the page's latency-table entry. Looks the page up in the architecture pool
-// table's HBM-cache tag array under the reference path's key (logical page =
-// (range file offset + page offset) / page bytes) and returns the entry to
-// add (miss: miss_entry; filled hit: 0; in-flight hit: the time left) and the
-// outcome (fast_settle::CacheClaimKind). A cache module on an area whose pool
-// the cache does not front charges every claim (kind Uncached).
+// The part of a claim that the inline code of a module built with
+// TransformRequest::fast_cache or fast_interleaved leaves to a call: every
+// claim of a cached pool but the plain hit (fast_settle_cache.hpp), and the
+// stack queue of a consume-point wait. word: the page's directory word as the
+// thread read it; page: its index in the hull. flags bit 0: another thread
+// claimed the page in this launch, only look; bit 1: a consume-point wait.
+// Returns the entry to add (miss: miss_entry; filled hit: 0; in-flight hit:
+// the time left), the outcome (fast_settle::CacheClaimKind) and the call's
+// duration in ns, which the settle step takes out of the kernel's own run.
 struct alignas(8) HbfsimSettleCacheResult {
     std::uint64_t entry;
     std::uint32_t kind;
-    std::uint32_t reserved;
+    std::uint32_t spent_ns;
 };
 static_assert(sizeof(HbfsimSettleCacheResult) == 16);
 
 extern "C" __device__ __noinline__ HbfsimSettleCacheResult __hbfsim_settle_cache(
-    std::uint64_t address, std::uint64_t area_address, std::uint64_t miss_entry, std::uint32_t lookup)
+    std::uint64_t area_address, std::uint64_t miss_entry, std::uint64_t word, std::uint32_t page,
+    std::uint32_t flags)
 {
-    // No warp collective in here: the calling lanes take different paths
-    // (hit, miss under the set lock, look-up), and a membermask taken at the
-    // entry is not the set of lanes that reach a later collective together
-    // (Qwen3-30B a1 deadlocked that way). Misses are accounted per launch by
-    // the settle step from the launch's page count, filled hits per warp at
-    // the exit (__hbfsim_settle_cache_exit); only the rare in-flight hits and
-    // evictions take an atomic here.
-    const auto call_begin = gpu_time_ns();
+    // No warp collective in here: the calling lanes take different paths, and
+    // a membermask taken at the entry is not the set of lanes that reach a
+    // later collective together (Qwen3-30B a1 deadlocked that way). Misses are
+    // accounted per launch by the settle step from the launch's page count,
+    // filled hits per warp at the exit (__hbfsim_settle_cache_exit).
+    const auto begin = gpu_time_ns();
     HbfsimSettleCacheResult result{miss_entry,
-                                   static_cast<std::uint32_t>(settle::CacheClaimKind::Failed), 0};
-    // Bit 0: lookup-only lane. Bit 1: a consume-point wait needs an
-    // actual stack reservation in addition to the per-launch count.
-    const bool wait = (lookup & 2U) != 0;
-    lookup &= 1U;
+                                   static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached), 0};
     auto* area = reinterpret_cast<settle::Area*>(static_cast<std::uintptr_t>(area_address));
-    const auto cache_word =
-        area != nullptr ? *reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor.cache) : 0;
-    const auto table_address =
-        area != nullptr ? *reinterpret_cast<const volatile std::uint64_t*>(&area->descriptor.arch_table) : 0;
-    const auto control_address = module_constant(&__hbfsim_control);
-    const auto generation = module_constant(&__hbfsim_control_generation);
-    const bool striped = area != nullptr && area->descriptor.interleaved;
-    if (striped && lookup) {
-        result.entry = 0;
-        result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
-    } else if (area != nullptr && ((!striped && (cache_word & settle::kDescriptorCacheOn) == 0) ||
-                                   table_address == 0)) {
-        result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
-    } else if (area != nullptr && control_address != 0 && generation != 0) {
-        // The range of the address: the device copy of the range table when
-        // it is usable, the host-mapped table otherwise.
-        const SharedRangeRecord* range = nullptr;
-        auto* state = settle_timing_state(control_address, generation);
-        if (state != nullptr) {
-            const auto view = open_control_snapshot(control_snapshot_of(state), control_address, generation);
-            if (view.usable) range = find_range(view.ranges, view.count, address);
-        }
-        if (range == nullptr) {
-            const auto* header = reinterpret_cast<const SharedControlHeader*>(
-                static_cast<std::uintptr_t>(control_address));
-            const auto count = system_acquire(&header->range_count);
-            if (count <= hbfsim::device::kRangeCapacity) {
-                const auto* ranges = reinterpret_cast<const SharedRangeRecord*>(
-                    reinterpret_cast<const std::byte*>(header) + header->range_offset);
-                range = find_range(ranges, count, address);
-            }
-        }
-        auto* table = reinterpret_cast<hbfsim::arch::ArchPoolTable*>(static_cast<std::uintptr_t>(table_address));
-        if (range != nullptr && range->mode == 1 && range->page_bytes != 0) {
-            const auto media = hbfsim::device::media_descriptor(*range, address, 1, 0);
-            const auto pool = hbfsim::arch::select_pool(*table, range->reserved1);
-            if (media.valid && media.bytes != 0 && pool.valid) {
-                hbfsim::arch::DeviceArchOps ops{};
-                if (striped) {
-                    const auto& d = area->descriptor;
-                    const auto stack = (media.logical_address / media.bytes) % d.stacks;
-                    ops.add64(&area->stack_pages[grid_epoch() % settle::kLaunchSlots][stack], 1);
-                    result.kind = static_cast<std::uint32_t>(settle::CacheClaimKind::Uncached);
-                    if (wait) {
-                        const auto now = gpu_time_ns();
-                        const auto arrival = (now - device_load(&area->totals.consume_base_ns)) * 1000;
-                        const auto step = hbfsim::arch::reserve_tail(
-                            ops, &area->stack_tail_ps[stack], arrival, d.stack_transfer_ps);
-                        result.entry = hbfsim::fast_latency::entry(hbfsim::arch::max_u64(
-                            hbfsim::fast_latency::latency_of(miss_entry),
-                            settle::ps_to_ns(step.end - arrival)));
-                    }
-                    result.reserved = static_cast<std::uint32_t>(gpu_time_ns() - call_begin);
-                    return result;
-                }
-                const auto claim = settle::cache_claim(ops, *table, pool.index,
-                                                       media.logical_address / media.bytes, media.bytes,
-                                                       gpu_time_ns(), miss_entry, false, lookup != 0);
-                result.entry = claim.entry;
-                result.kind = static_cast<std::uint32_t>(claim.kind);
-                if (lookup == 0) {
-                    auto& counters = table->counters[pool.index];
-                    if (claim.kind == settle::CacheClaimKind::InflightHit) {
-                        ops.add64(&counters.cache_inflight_hits, 1);
-                    } else if (claim.kind == settle::CacheClaimKind::Miss && claim.evicted) {
-                        ops.add64(&counters.cache_evictions, 1);
-                    }
+    // The descriptor and the table's shape do not change during a launch:
+    // ordinary, cached loads, issued together.
+    const auto& d = area->descriptor;
+    const auto directory = d.directory, cached = d.cache, table_address = d.arch_table;
+    const bool lookup = (flags & 1U) != 0;
+    hbfsim::arch::DeviceArchOps ops{};
+    if (directory != 0 && (cached & settle::kDescriptorCacheOn) != 0) {
+        auto& table = *reinterpret_cast<hbfsim::arch::ArchPoolTable*>(
+            static_cast<std::uintptr_t>(table_address));
+        const hbfsim::arch::TagArrayDesc cache = table.cache;
+        const auto claim = settle::directory_claim(
+            ops, cache, reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(directory)), page,
+            word, begin, miss_entry, lookup);
+        result.entry = claim.entry;
+        result.kind = static_cast<std::uint32_t>(claim.kind);
+        if (!lookup) {
+            auto& counters = table.counters[settle::descriptor_cache_pool(cached)];
+            if (claim.kind == settle::CacheClaimKind::InflightHit) {
+                ops.add64(&counters.cache_inflight_hits, 1);
+            } else if (claim.kind == settle::CacheClaimKind::Miss) {
+                if (claim.evicted) ops.add64(&counters.cache_evictions, 1);
+                if (d.interleaved != 0) {
+                    ops.add64(&area->stack_pages[grid_epoch() % settle::kLaunchSlots]
+                                                [hbfsim::arch::directory_stack(word)], 1);
                 }
             }
         }
+    } else if (directory != 0 && d.interleaved != 0 && !lookup && (flags & 2U) != 0) {
+        // Every stack has its own queue; the page is ready its sense latency
+        // after its place in it (arch_pool.hpp, pipelining rule).
+        const auto arrival = (begin - device_load(&area->totals.consume_base_ns)) * 1000;
+        const auto step = hbfsim::arch::reserve_tail(
+            ops, &area->stack_tail_ps[hbfsim::arch::directory_stack(word)], arrival,
+            d.stack_transfer_ps);
+        const auto own = settle::ps_to_ns(d.stack_transfer_ps);
+        const auto service = hbfsim::fast_latency::latency_of(miss_entry);
+        result.entry = hbfsim::fast_latency::entry(
+            (service > own ? service - own : 0) + settle::ps_to_ns(step.end - arrival));
     }
-    if (striped && !lookup) asm volatile("trap;");  // no logical page mapping
-    // The call's duration (ns) for the settle step's elapsed-time credit.
-    const auto spent = gpu_time_ns() - call_begin;
-    result.reserved = static_cast<std::uint32_t>(spent > 0xffffffffULL ? 0xffffffffULL : spent);
+    const auto spent = gpu_time_ns() - begin;
+    result.spent_ns = static_cast<std::uint32_t>(spent > 0xffffffffULL ? 0xffffffffULL : spent);
     return result;
 }
 
@@ -3560,9 +3767,7 @@ extern "C" __device__ __noinline__ HbfsimSettleView2 __hbfsim_settle_enter2(std:
                     : 0;
             if (area == nullptr || selector == 0 ||
                 (mode == 1 && area->descriptor.has_link != 0) ||
-                ((registers & settle::kCacheEnterFlag) == 0 &&
-                 ((area->descriptor.cache & settle::kDescriptorCacheOn) != 0 ||
-                  area->descriptor.interleaved))) {
+                !settle::module_fits_pool(registers, area->descriptor.cache, area->descriptor.interleaved)) {
                 // No usable area, or a linked pool, whose round trip and link
                 // queue the wait variant does not model per page.
                 fault = 1;

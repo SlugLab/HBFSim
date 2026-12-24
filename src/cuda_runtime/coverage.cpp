@@ -65,7 +65,9 @@ bool strict_instrumentation_policy()
     return value != nullptr && std::string_view(value) == "strict";
 }
 
-RangePolicy stricter_policy(RangePolicy left, RangePolicy right)
+}  // namespace
+
+RangePolicy stricter_range_policy(RangePolicy left, RangePolicy right) noexcept
 {
     if (left == RangePolicy::CapacityUnbacked ||
         right == RangePolicy::CapacityUnbacked) {
@@ -80,6 +82,13 @@ RangePolicy stricter_policy(RangePolicy left, RangePolicy right)
         return RangePolicy::TimingBacked;
     }
     return RangePolicy::None;
+}
+
+namespace {
+
+RangePolicy stricter_policy(RangePolicy left, RangePolicy right)
+{
+    return stricter_range_policy(left, right);
 }
 
 std::string module_key(const std::string& module_id, const std::string& kernel)
@@ -497,6 +506,12 @@ bool CoverageGate::has_ranges() const
 {
     std::shared_lock lock(mutex_);
     return !ranges_.empty();
+}
+
+std::vector<RegisteredRange> CoverageGate::ranges() const
+{
+    std::shared_lock lock(mutex_);
+    return ranges_;
 }
 
 bool CoverageGate::has_capacity_ranges() const

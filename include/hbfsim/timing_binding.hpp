@@ -15,6 +15,8 @@ using ModuleControlInitializer = bool (*)(ModuleHandle module,
                                           void* state) noexcept;
 using ModuleEraseCallback = void (*)(ModuleHandle module,
                                      void* state) noexcept;
+// Called for every module bound to the active generation.
+using BoundModuleVisitor = void (*)(ModuleHandle module, void* state) noexcept;
 enum class FutureInitialization { Ready, Unavailable, Quarantine };
 using FutureControlInitializer = FutureInitialization (*)(ModuleHandle,
     std::uintptr_t, std::uint64_t, const timing_future::Capabilities&,
@@ -69,6 +71,11 @@ class TimingBindingRegistry {
     [[nodiscard]] bool ready_for_active(ModuleHandle module,
                                         std::uintptr_t cuda_context,
                                         int device_ordinal) const noexcept;
+    void visit_bound(std::uint64_t generation, BoundModuleVisitor visit,
+                     void* state) const noexcept;
+    // All modules of a context, bound or not.
+    void visit_context(std::uintptr_t cuda_context, BoundModuleVisitor visit,
+                       void* state) const noexcept;
     [[nodiscard]] bool owns(std::uintptr_t owner,
                             std::uint64_t generation) const noexcept;
     [[nodiscard]] bool active_domain(std::uintptr_t cuda_context,

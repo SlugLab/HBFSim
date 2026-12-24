@@ -82,6 +82,26 @@ extern "C" __global__ void consume_reread(const uint4* __restrict__ data, unsign
     out[thread] = mix(buffer[threadIdx.x]) + 3 * mix(buffer[256 + threadIdx.x]);
 }
 
+// Every warp walks the same pages: in step i, lanes 0-7 copy from page i, which
+// is there, and lanes 8-31 from page i+1, which one of the warps has just asked
+// for. Part of each warp waits for another warp's claim, the rest does not.
+extern "C" __global__ void consume_straddle(const uint4* __restrict__ data, unsigned k, unsigned* out)
+{
+    __shared__ uint4 buffer[256];
+    const unsigned thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned lane = threadIdx.x % 32;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < k; ++i) {
+        copy16(&buffer[threadIdx.x], data + (i + 1) * 256ULL - 8 + lane);
+        commit();
+        wait_group<0>();
+        __syncthreads();
+        sum = sum * 31 + mix(buffer[threadIdx.x]);
+        __syncthreads();
+    }
+    out[thread] = sum;
+}
+
 // Each warp copies one page, computes for 'ns', then waits for the copy.
 extern "C" __global__ void consume_overlap(const uint4* __restrict__ data, unsigned ns, unsigned* out)
 {

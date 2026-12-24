@@ -11,6 +11,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <optional>
@@ -78,6 +79,15 @@ enum class RangePolicy : std::uint32_t {
 };
 
 [[nodiscard]] const char* range_policy_name(RangePolicy policy) noexcept;
+// Policy of an address inside two ranges.
+[[nodiscard]] RangePolicy stricter_range_policy(RangePolicy left,
+                                                RangePolicy right) noexcept;
+
+struct RegisteredRange {
+    std::uintptr_t begin{0};
+    std::uintptr_t end{0};
+    RangePolicy policy{RangePolicy::None};
+};
 
 struct ParameterMetadata {
     std::size_t index{0};
@@ -159,6 +169,12 @@ struct GateDecision {
     // Strict policy can require transformed execution without claiming that a
     // dynamic address intersected an HBF range.
     bool requires_instrumented_execution{false};
+    // CUDA graphs. "capture": the launch was recorded into a graph and did not
+    // run. "launch": one replay of a graph; its kernels, and those of them that
+    // read HBF ranges. Empty: neither, and the record has none of the three.
+    std::string graph;
+    std::size_t graph_kernels{0};
+    std::size_t graph_modeled{0};
 };
 
 [[nodiscard]] ModuleManifest module_manifest_from_json(const std::string& json);
@@ -181,6 +197,7 @@ class CoverageGate {
     [[nodiscard]] bool has_ranges() const;
     [[nodiscard]] bool has_capacity_ranges() const;
     [[nodiscard]] bool has_strict_ranges() const;
+    [[nodiscard]] std::vector<RegisteredRange> ranges() const;
     [[nodiscard]] GateDecision check_launch(const KernelLaunch& launch) const;
     [[nodiscard]] std::optional<ModuleManifest> manifest(const std::string& module,
                                                        const std::string& kernel) const;
@@ -189,11 +206,7 @@ class CoverageGate {
     [[nodiscard]] std::vector<ModuleManifest> module_manifests(const std::string& module) const;
 
   private:
-    struct AddressRange {
-        std::uintptr_t begin;
-        std::uintptr_t end;
-        RangePolicy policy;
-    };
+    using AddressRange = RegisteredRange;
 
     [[nodiscard]] RangePolicy policy_for(std::uintptr_t address) const;
 
@@ -211,6 +224,14 @@ class CoverageGate {
 // destruction, before fork(), and before switching to a new file when the one
 // at the path was removed or replaced. A failed write or fdatasync is
 // permanent: every later append() fails, so the gate rejects.
+//
+// append_allowed(), for the repeated decisions of a kernel, stores 16 bytes in
+// a queue instead: a file next to the coverage file (<path>.queue-<pid>),
+// mapped shared. The background thread writes the entries to the coverage file
+// as text, in order, within flush_interval; append() and flush() write them
+// first. An entry survives the process like a written record; when the process
+// ends without destroying the writer, scripts/recover_coverage.py moves what
+// is left into the coverage file.
 enum class CoverageSyncMode { Record, Buffered };
 
 struct CoverageWriterOptions {
@@ -224,6 +245,14 @@ struct CoverageWriterOptions {
 // HBFSIM_COVERAGE_FLUSH_MS (positive integers).
 [[nodiscard]] CoverageWriterOptions coverage_writer_options_from_environment();
 
+// The record of an allowed decision that is appended again and again: its text
+// after the address (coverage_record_tail), and where the writer's queue has it.
+struct CoverageText {
+    std::string tail;
+    std::uint64_t index{0};
+    std::uint64_t generation{0};  // 0: not in a queue
+};
+
 class CoverageWriter {
   public:
     explicit CoverageWriter(std::filesystem::path path = "coverage.json");
@@ -232,12 +261,15 @@ class CoverageWriter {
     CoverageWriter(const CoverageWriter&) = delete;
     CoverageWriter& operator=(const CoverageWriter&) = delete;
     void append(const GateDecision& decision);
+    void append_allowed(std::uintptr_t address, CoverageText& text);
     // Writes and synchronizes every pending record; throws on failure.
     void flush();
 
     struct Buffer;
 
   private:
+    void append_line(const std::string& line, bool allowed);
+
     std::filesystem::path path_;
     CoverageWriterOptions options_;
     mutable std::mutex mutex_;
@@ -246,6 +278,8 @@ class CoverageWriter {
 
 // The coverage.jsonl record of one decision (JSON object and newline).
 [[nodiscard]] std::string coverage_record_line(const GateDecision& decision);
+// The same record without its beginning, {"address":<number>.
+[[nodiscard]] std::string coverage_record_tail(const GateDecision& decision);
 
 [[nodiscard]] bool try_append_coverage(CoverageWriter& writer,
                                        const GateDecision& decision) noexcept;

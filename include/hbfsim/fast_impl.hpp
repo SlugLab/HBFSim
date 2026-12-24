@@ -56,7 +56,13 @@ struct Choice {
     // The named profile's pool is behind the HBM cache: build the settle
     // module with the cache claim (TransformRequest::fast_cache).
     bool cache{false};
+    // The pool has several stacks: claims count pages per stack
+    // (TransformRequest::fast_interleaved).
     bool interleaved{false};
+    // The GPU's L2 cache does not keep the pool's memory (pool key l2_cached).
+    bool uncached{false};
+    // The HBM cache replaces pages at random: no in-kernel wait.
+    bool random_cache{false};
 };
 
 // Profile-level reason settle mode cannot model the profile, or nullptr.
@@ -100,25 +106,31 @@ inline Choice choose(const char* impl, const char* refusal, bool profile_named)
 }
 
 // Where a settle module charges a page read (HBFSIM_FAST_CONSUME):
-//   unset, empty or "slack" the computed stall (default): the wait points of
-//                           the consume variant, no wait in the kernel; the
-//                           stall each would have caused is computed and
-//                           applied after the kernel
-//                           (TransformRequest::fast_consume_slack);
-//   "1" or "wait"           wait in the kernel where the data is first
-//                           needed (TransformRequest::fast_consume);
-//   "0" or "settle"         the settle rule after the kernel (no wait points).
+//   unset or empty   wait in the kernel where the data is first needed, for
+//                    the time the page becomes ready (TransformRequest::
+//                    fast_wait; the default). A kernel or pool this wait does
+//                    not cover, and a kernel that is one chain of dependent
+//                    loads, gets the computed stall;
+//   "1" or "wait"    the same, but what it does not cover waits with the
+//                    older consume-point wait (TransformRequest::fast_consume);
+//   "slack"          the computed stall: no wait in the kernel; the stall each
+//                    wait point would have caused is computed and applied after
+//                    the kernel (TransformRequest::fast_consume_slack);
+//   "0" or "settle"  the settle rule after the kernel (no wait points).
 // docs/perf/fast-timing-modes.md describes the modes and their measurements.
 struct ConsumeChoice {
     bool consume{false};
     bool slack{false};
+    bool wait{false};
+    bool automatic{false};  // the default: nothing was requested
 };
 inline ConsumeChoice consume_choice(const char* value)
 {
     const std::string_view v = value == nullptr ? std::string_view{} : std::string_view{value};
-    if (v == "1" || v == "wait") return {true, false};
+    if (v.empty()) return {false, false, true, true};
+    if (v == "1" || v == "wait") return {false, false, true, false};
     if (v == "0" || v == "settle") return {};
-    return {true, true};
+    return {true, true, false, false};
 }
 inline ConsumeChoice consume_from_environment()
 {
@@ -155,6 +167,35 @@ inline L2PriorityChoice l2_priority_from_environment()
     return l2_priority_choice(std::getenv("HBFSIM_HBF_L2_PRIORITY"), from_profile);
 }
 
+// Whether kernels with the in-kernel wait count their loads for the access
+// accounting (TransformRequest::fast_access_count): HBFSIM_FAST_ACCESS_COUNT=1,
+// which the vLLM launchers set for --request-accounting.
+inline bool access_count_from_environment()
+{
+    const char* value = std::getenv("HBFSIM_FAST_ACCESS_COUNT");
+    return value != nullptr && std::string_view{value} == "1";
+}
+
+// log2 of the page size of the pool that HBFSIM_FAST_PROFILE names; 12 (4 KiB)
+// when there is none to read. A kernel with the in-kernel wait is built for one
+// page size and traps under another.
+inline std::uint32_t page_shift_from_environment()
+{
+    const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
+    if (profile != nullptr && *profile != '\0') {
+        try {
+            const auto loaded = load_profile(profile);
+            if (loaded.pools.size() == 1 && loaded.pools.front().page_bytes != 0) {
+                std::uint32_t shift = 0;
+                while ((loaded.pools.front().page_bytes >> (shift + 1)) != 0) ++shift;
+                return shift;
+            }
+        } catch (...) {
+        }
+    }
+    return 12;
+}
+
 // Whether the pass measures request sizes (TransformRequest::request_bytes):
 // the profile HBFSIM_FAST_PROFILE names has a pool with
 // bandwidth_by_request_bytes (HBF profiles do not).
@@ -169,6 +210,49 @@ inline bool request_bytes_from_environment()
     } catch (...) {
     }
     return false;
+}
+
+// Whether every ordinary load claims its lines again (TransformRequest::
+// fast_every_read): the profile HBFSIM_FAST_PROFILE names has a pool the L2
+// cache does not keep (l2_cached false) charged in units of at most 512 bytes.
+inline bool every_read_from_environment()
+{
+    const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
+    if (profile == nullptr || *profile == '\0') return false;
+    try {
+        for (const auto& pool : load_profile(profile).pools) {
+            if (!pool.l2_cached && pool.page_bytes <= 512) return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+// Whether pages of one bank wait for each other (TransformRequest::fast_banks,
+// fast_settle::WaitRun::banks): an HBF pool, unless HBFSIM_FAST_BANKS=0 turns it
+// off or HBFSIM_FAST_FLASH=1 has bank queues of its own.
+inline bool bank_queues(const Profile& profile)
+{
+    const auto set = [](const char* name, std::string_view text) {
+        const char* value = std::getenv(name);
+        return value != nullptr && std::string_view{value} == text;
+    };
+    return profile.pools.size() == 1 && profile.pools.front().kind == arch::PoolKind::Hbf &&
+           profile.pools.front().l2_cached && !set("HBFSIM_FAST_BANKS", "0") && !set("HBFSIM_FAST_FLASH", "1");
+}
+// For the pass: kernels built for a pool behind the HBM cache serve the runs of
+// every placement, so they have the bank queues whatever the pool's kind.
+inline bool bank_queues_from_environment()
+{
+    const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
+    if (profile == nullptr || *profile == '\0') return false;
+    try {
+        auto loaded = load_profile(profile);
+        if (profile_cache(loaded)) loaded.pools.front().kind = arch::PoolKind::Hbf;
+        return bank_queues(loaded);
+    } catch (...) {
+        return false;
+    }
 }
 
 // Whether settle kernels may be running for a run that settle mode refuses
@@ -246,13 +330,24 @@ inline Choice choose_from_environment()
     const char* impl = std::getenv("HBFSIM_FAST_IMPL");
     const char* profile = std::getenv("HBFSIM_FAST_PROFILE");
     const char* refusal = nullptr;
-    bool cache = false, interleaved = false;
+    bool cache = false, interleaved = false, uncached = false, random_cache = false;
     if (profile != nullptr && *profile != '\0') {
         try {
             const auto loaded = load_profile(profile);
             refusal = profile_refusal(loaded);
             cache = profile_cache(loaded);
-            interleaved = loaded.pools.size() == 1 && loaded.pools.front().native_tsv_utilization.has_value();
+            // Claims count pages per stack on every pool of several stacks
+            // (fast_settle::Plan::striped), with or without native traffic
+            // on the stacks. FAST capacity has no such claim: a pool that
+            // does not require it then keeps the even split.
+            const char* capacity = std::getenv("HBFSIM_CAPACITY");
+            const bool declared = capacity != nullptr && std::string_view{capacity} == "1";
+            interleaved = loaded.pools.size() == 1 && !cache &&
+                          (loaded.pools.front().native_tsv_utilization.has_value() ||
+                           (loaded.pools.front().stacks > 1 && !declared));
+            uncached = loaded.pools.size() == 1 && !loaded.pools.front().l2_cached;
+            random_cache = cache && loaded.arch_hbm_cache &&
+                           loaded.arch_hbm_cache->policy == arch::ReplacementPolicy::Random;
         } catch (...) {
             refusal = "fast_profile_unreadable";
         }
@@ -260,6 +355,8 @@ inline Choice choose_from_environment()
     auto choice = choose(impl, refusal, profile != nullptr && *profile != '\0');
     choice.cache = choice.settle && cache;
     choice.interleaved = choice.settle && interleaved;
+    choice.uncached = choice.settle && uncached;
+    choice.random_cache = choice.settle && random_cache;
     return capacity_fallback(choice, impl, std::getenv("HBFSIM_CAPACITY"),
                              std::getenv("HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS"));
 }

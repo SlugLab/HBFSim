@@ -26,6 +26,7 @@ namespace fs = hbfsim::fast_settle;
 
 int failures = 0;
 bool slack_mode = false;
+bool ready_mode = false;  // --ready: the in-kernel wait for page ready times
 bool long_only = false;  // --long-only: only the 5 s case
 std::ostringstream json;
 
@@ -90,7 +91,8 @@ void run_case(Fixture& f, const Case& c, double expected_ms)
     // does not wait for it (docs/perf/fast-consume.md, known limit), so a
     // shared page can be charged less than one service; only the upper
     // bound holds there.
-    const double low = (!slack_mode && std::string(c.name) == "reread") ? -1.0
+    // The in-kernel wait for ready times (--ready) has no such limit.
+    const double low = (!slack_mode && !ready_mode && std::string(c.name) == "reread") ? -1.0
                                                                           : 0.85 * expected_ms - 0.02;
     expect(added >= low && added <= 1.15 * expected_ms + 0.03,
            std::string(c.name) + ": apply - zero = " + std::to_string(added) + " ms, expected " +
@@ -172,6 +174,7 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--json" && i + 1 < argc) json_path = argv[++i];
         if (std::string(argv[i]) == "--slack") slack_mode = true;
+        if (std::string(argv[i]) == "--ready") ready_mode = true;
         if (std::string(argv[i]) == "--long-only") long_only = true;
     }
     if (cuInit(0) != CUDA_SUCCESS) {
@@ -189,8 +192,13 @@ int main(int argc, char** argv)
         ck(cuDeviceGet(&device, 0), "device");
         ck(cuCtxCreate(&context, nullptr, 0, device), "context");
         {
-            Fixture f(read_file(HBFSIM_CONSUME_LIVE_PTX), true, slack_mode);
-            std::printf("mode: %s\n", slack_mode ? "slack (computed stall)" : "wait (consume point)");
+            const auto ptx = read_file(HBFSIM_CONSUME_LIVE_PTX);
+            Fixture f(ready_mode ? Fixture::wait_request(ptx)
+                                 : Fixture::build_request(ptx, true, slack_mode, {}, false, false, false, false));
+            expect(f.waits == ready_mode, "the module has the requested mode " + f.refusal);
+            std::printf("mode: %s\n", ready_mode   ? "wait for the page's ready time"
+                                      : slack_mode ? "slack (computed stall)"
+                                                   : "wait (consume point)");
             json << "[";
             const Pool slow{200'000, 1'536'000'000'000ULL};
             const Pool narrow{20'000, 1'000'000'000ULL};
@@ -241,6 +249,31 @@ int main(int argc, char** argv)
             run_case(f, {"pipeline", slow, "consume_pipeline", 64, 256, 4, 0, 2048}, 2 * L);
             // 512 pages on a 1 GB/s pool: 4,096 ns each through the queue.
             run_case(f, {"bandwidth", narrow, "consume_pair", 32, 256, ~0u, 0, 512}, 512 * 0.004096);
+            if (ready_mode) {
+                // Seven of eight warps read pages that are in HBM: only the
+                // others' pages take the pool's bandwidth.
+                std::vector<void*> args{&f.data, &f.out};
+                std::vector<std::uint64_t> hbm;
+                for (std::uint64_t page = 0; page < 512; ++page)
+                    if (page / 2 % 8 != 5) hbm.push_back(page);
+                const auto native = f.launch(RunMode::Native, "consume_pair", 32, 256, args);
+                double ms[2];
+                for (int zero = 1; zero >= 0; --zero) {
+                    (void)f.configure(narrow, zero == 1, fs::Mode::Apply, {{0, kDataPages}});
+                    f.place_in_hbm(hbm);
+                    std::vector<double> runs;
+                    for (int r = 0; r < 3; ++r) {
+                        const auto l = f.launch(zero ? RunMode::Zero : RunMode::Apply, "consume_pair", 32, 256, args);
+                        expect(l.out == native.out && l.record.pages == 64, "hbm: output and pages");
+                        runs.push_back(l.gpu_ms);
+                    }
+                    ms[zero] = median(runs);
+                }
+                const double added = ms[0] - ms[1], expected = 64 * 0.004096;
+                std::printf("hbm        64 of 512 pages in HBF: added %.4f ms, expected %.4f\n", added, expected);
+                expect(added >= 0.85 * expected && added <= 1.15 * expected + 0.03,
+                       "hbm: pages in HBM take no turns, added " + std::to_string(added) + " ms");
+            }
             // Per-page latency (model provider, 2 classes, shift 0): page 2w
             // is 50 us, page 2w+1 150 us; the pair's wait is the slower page,
             // 150 us, not the pool's 1 ms (the fixed provider's charge).
@@ -254,6 +287,22 @@ int main(int argc, char** argv)
             // Every block copies the same 16 pages, 4,096 blocks (several
             // waves): only the first wave waits, one service in all.
             run_case(f, {"reread", slow, "consume_reread", 4096, 256, ~0u, 0, 16}, L);
+            if (ready_mode) {
+                // Warps whose lanes wait for different claims must not lose
+                // each other (a warp that does hangs the launch).
+                unsigned steps = 64;
+                std::vector<void*> args{&f.data, &steps, &f.out};
+                const auto native = f.launch(RunMode::Native, "consume_straddle", 1024, 256, args);
+                (void)f.configure({20'000, 1'536'000'000'000ULL}, false, fs::Mode::Apply, {{0, kDataPages}});
+                double ms = 0;
+                for (int i = 0; i < 100; ++i) {
+                    const auto l = f.launch(RunMode::Apply, "consume_straddle", 1024, 256, args);
+                    expect(l.out == native.out && l.record.pages == steps + 1, "straddle: output and pages");
+                    ms = l.gpu_ms;
+                }
+                std::printf("straddle   %u steps of 0.02 ms: %.4f ms\n", steps, ms);
+                expect(ms >= steps * 0.02 && ms <= steps * 0.023, "straddle: one latency per step");
+            }
             run_long(f);
             json << "]";
         }

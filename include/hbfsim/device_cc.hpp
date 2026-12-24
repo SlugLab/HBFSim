@@ -7,6 +7,8 @@
 #include <dlfcn.h>
 
 #include <cstdlib>
+#include <fstream>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -87,6 +89,32 @@ inline int device_cc_from_environment()
     }
     dlclose(cuda);
     return copy_hint_device(devices);
+}
+
+// Whether a driver of this version text (/proc/driver/nvidia/version) compiles
+// PTX ISA 9.0, which has .pragma "frequency": 580 (CUDA 13) or later.
+inline bool compiles_block_frequency(const std::string& version)
+{
+    for (std::size_t at = 0; at < version.size(); ++at) {
+        if (version[at] < '0' || version[at] > '9') continue;
+        std::size_t end = at;
+        while (end < version.size() && version[end] >= '0' && version[end] <= '9') ++end;
+        if (end - at == 3 && end < version.size() && version[end] == '.') return version.compare(at, 3, "580") >= 0;
+        at = end;
+    }
+    return false;
+}
+
+// HBFSIM_FAST_BLOCK_FREQUENCY=0 or 1 decides, else the driver's version. It is
+// read from the kernel: bpftime loads the pass in a linker namespace of its own,
+// where libcuda would be loaded a second time and crash.
+inline bool block_frequency_from_environment()
+{
+    const char* forced = std::getenv("HBFSIM_FAST_BLOCK_FREQUENCY");
+    if (forced != nullptr && *forced != '\0') return *forced == '1';
+    std::ifstream file("/proc/driver/nvidia/version");
+    std::string line;
+    return std::getline(file, line) && compiles_block_frequency(line);
 }
 
 }  // namespace hbfsim::fast_impl

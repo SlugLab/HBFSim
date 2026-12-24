@@ -59,9 +59,11 @@ if(HBFSIM_ENABLE_CUDA AND BUILD_TESTING)
     add_dependencies(capacity_fast_live_test capacity_fast_live_ptx)
     if(DEFINED HBFSIM_GPU_LOCK AND HBFSIM_GPU_LOCK)
         add_test(NAME fast_capacity_live COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:capacity_fast_live_test>")
+        add_test(NAME fast_capacity_wait_live COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:capacity_fast_live_test>" --wait)
     else()
         add_test(NAME fast_capacity_live COMMAND capacity_fast_live_test)
+        add_test(NAME fast_capacity_wait_live COMMAND capacity_fast_live_test --wait)
     endif()
-    set_tests_properties(fast_capacity_live PROPERTIES
+    set_tests_properties(fast_capacity_live fast_capacity_wait_live PROPERTIES
         LABELS "tier-fast;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 300)
 endif()

@@ -127,7 +127,8 @@ struct alignas(64) Tables {
     std::uint64_t reserved0[6];
     std::uint64_t entries[2][kMaxClasses];
     std::uint64_t updates;    // publishes so far
-    std::uint64_t reserved1[7];
+    std::uint64_t smallest[2];  // per buffer: the smallest entry's latency
+    std::uint64_t reserved1[5];
 };
 static_assert(sizeof(Tables) == 64 + 2 * kMaxClasses * 8 + 64);
 // Byte offset of a table entry inside Tables, as the PTX pass emits it.
@@ -191,8 +192,11 @@ public:
         const auto selector = make_selector(epoch_of_selector(selector_) + 1, next, class_shift,
                                             static_cast<std::uint32_t>(entries.size()));
         const auto updates = updates_ + 1;
+        std::uint64_t smallest = kLatencyMask;
+        for (const auto value : entries) smallest = latency_of(value) < smallest ? latency_of(value) : smallest;
         if (!writer.write(kEntriesOffset + next * kMaxClasses * sizeof(std::uint64_t),
                           entries.data(), entries.size() * sizeof(std::uint64_t)) ||
+            !writer.write(offsetof(Tables, smallest) + next * sizeof(smallest), &smallest, sizeof(smallest)) ||
             !writer.write(offsetof(Tables, updates), &updates, sizeof(updates)) ||
             !writer.write(offsetof(Tables, selector), &selector, sizeof(selector))) {
             return false;

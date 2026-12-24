@@ -37,6 +37,7 @@ if(TARGET hbfsim_device_ptx AND TARGET hbfsim_launch_gate)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda_runtime/device/hbf_device.cuh"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/control_flags.hpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/arch_pool.hpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/graph_launches.hpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/hbfsim/timing_future_abi.hpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedPtxText.cmake"
         DEPFILE "${HBFSIM_PREFETCH_PTX}.d"
@@ -76,4 +77,28 @@ if(TARGET fake_cuda_lookup AND TARGET hbfsim_launch_gate)
     add_test(NAME prefetch_entry_export
         COMMAND sh -c "nm -D --defined-only \"$1\" | grep -qw hbfsim_prefetch_async"
                 prefetch_entry_export "$<TARGET_FILE:hbfsim_launch_gate>")
+endif()
+
+# GPU check of the row prefetch kernel and its GPU time.
+if(TARGET hbfsim_prefetch_ptx AND TARGET settle_live_ptx AND BUILD_TESTING)
+    add_executable(prefetch_rows_live_test tests/gpu/prefetch_rows_live_test.cpp)
+    target_link_libraries(prefetch_rows_live_test PRIVATE hbfsim_core CUDA::cuda_driver)
+    target_include_directories(prefetch_rows_live_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ptxpass_hbf"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_features(prefetch_rows_live_test PRIVATE cxx_std_20)
+    target_compile_definitions(prefetch_rows_live_test PRIVATE
+        "HBFSIM_SETTLE_LIVE_PTX=\"${HBFSIM_SETTLE_LIVE_PTX_FILE}\""
+        "HBFSIM_PREFETCH_LIVE_PTX=\"${HBFSIM_PREFETCH_PTX}\"")
+    set_target_properties(prefetch_rows_live_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/gpu")
+    add_dependencies(prefetch_rows_live_test settle_live_ptx hbfsim_prefetch_ptx)
+    if(DEFINED HBFSIM_GPU_LOCK AND HBFSIM_GPU_LOCK)
+        add_test(NAME prefetch_rows_live
+            COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:prefetch_rows_live_test>")
+    else()
+        add_test(NAME prefetch_rows_live COMMAND prefetch_rows_live_test)
+    endif()
+    set_tests_properties(prefetch_rows_live PROPERTIES
+        LABELS gpu SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 300)
 endif()

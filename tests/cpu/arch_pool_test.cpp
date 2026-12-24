@@ -68,6 +68,20 @@ struct SeqOps {
     {
         *p = std::max(*p, v);
     }
+    std::uint64_t fetch_or64(std::uint64_t* p, std::uint64_t v) const
+    {
+        const auto old = *p;
+        *p |= v;
+        return old;
+    }
+    std::uint64_t exchange64(std::uint64_t* p, std::uint64_t v) const
+    {
+        const auto old = *p;
+        *p = v;
+        return old;
+    }
+    void or64(std::uint64_t* p, std::uint64_t v) const { *p |= v; }
+    void and64(std::uint64_t* p, std::uint64_t v) const { *p &= v; }
     std::uint32_t load32(const std::uint32_t* p) const { return *p; }
     void store32(std::uint32_t* p, std::uint32_t v) const { *p = v; }
     void lock(std::uint32_t* p) const
@@ -160,6 +174,19 @@ struct AtomicOps {
                !word.compare_exchange_weak(observed, v, std::memory_order_relaxed,
                                            std::memory_order_relaxed)) {
         }
+    }
+    std::uint64_t fetch_or64(std::uint64_t* p, std::uint64_t v) const
+    {
+        return std::atomic_ref<std::uint64_t>(*p).fetch_or(v, std::memory_order_relaxed);
+    }
+    std::uint64_t exchange64(std::uint64_t* p, std::uint64_t v) const
+    {
+        return std::atomic_ref<std::uint64_t>(*p).exchange(v, std::memory_order_relaxed);
+    }
+    void or64(std::uint64_t* p, std::uint64_t v) const { (void)fetch_or64(p, v); }
+    void and64(std::uint64_t* p, std::uint64_t v) const
+    {
+        std::atomic_ref<std::uint64_t>(*p).fetch_and(v, std::memory_order_relaxed);
     }
     std::uint32_t load32(const std::uint32_t* p) const
     {
@@ -338,19 +365,20 @@ void test_transfer_and_service()
     check(read.latency_ns == 1000 && read.media_transfer_ns == 100 &&
               read.link_transfer_ns == 50 && read.link_rtt_ns == 400,
           "linked read parts");
-    check(read.service_ns == 1000 + 50 + 400, "service = max(tR, media) + link + rtt");
+    check(read.service_ns == 1000 + 100 + 400,
+          "service = tR + the slower of media and link + rtt");
     const auto program = arch::pool_service(pool, 16384, 1);
-    check(program.latency_ns == 5000 && program.service_ns == 5450,
+    check(program.latency_ns == 5000 && program.service_ns == 5500,
           "program uses program latency");
 
     pool.flags = arch::kPoolPresent;  // no link
     read = arch::pool_service(pool, 16384, 0);
     check(read.valid && read.link_transfer_ns == 0 && read.link_rtt_ns == 0 &&
-              read.service_ns == 1000,
-          "local pool service is max(tR, media)");
+              read.service_ns == 1100,
+          "local pool service is tR + media");
     pool.bandwidth_bytes_per_s = 1'000'000'000ULL;  // 16384 ns transfer
-    check(arch::pool_service(pool, 16384, 0).service_ns == 16384,
-          "bandwidth-bound service");
+    check(arch::pool_service(pool, 16384, 0).service_ns == 1000 + 16384,
+          "bandwidth-bound service still pays the sense");
     pool.stacks = 4;  // the same pool bandwidth split over 4 stacks
     check(arch::pool_service(pool, 16384, 0).media_transfer_ns == 4 * 16384,
           "one page uses one stack's share of the pool bandwidth");
@@ -519,26 +547,26 @@ void test_pool_schedule()
     const auto p2 = arch::reserve_pool(ops, table, 0, 2, 16384, 0, 0, 1);
     check(p0.valid && p1.valid && p2.valid, "schedules valid");
     check(p0.stack == 0 && p1.stack == 1 && p2.stack == 0, "page interleave");
-    check(p0.media_start == 0 && p0.media_end == 100 && p0.media_ready == 1000,
-          "p0 media: latency dominates");
-    check(p0.link_start == 1000 && p0.link_end == 1050 && p0.ready_ns == 1450,
-          "p0 link then rtt");
-    check(p1.media_start == 0 && p1.link_start == 1050 && p1.ready_ns == 1500,
+    check(p0.media_start == 1000 && p0.media_end == 1100 && p0.media_ready == 1100,
+          "p0 media: the sense, then the transfer");
+    check(p0.link_start == 1000 && p0.link_end == 1100 && p0.ready_ns == 1500,
+          "p0 link forwards the page while the stack sends it, then rtt");
+    check(p1.media_start == 1000 && p1.link_start == 1050 && p1.ready_ns == 1500,
           "p1 parallel media, serialized link");
-    check(p2.media_start == 100 && p2.media_end == 200,
-          "p2 queues behind p0 on stack 0");
-    check(p2.link_start == 1100 && p2.ready_ns == 1550, "p2 link queue");
+    check(p2.media_start == 1100 && p2.media_end == 1200,
+          "p2 queues behind p0 on stack 0, its sense overlaps p0's transfer");
+    check(p2.link_start == 1100 && p2.ready_ns == 1600, "p2 link keeps up with the stack");
     check(table.tails[0].stack_tail_ns[0] == 200 &&
               table.tails[0].stack_tail_ns[1] == 100 &&
-              table.tails[0].link_tail_ns == 1150,
-          "tails after three reservations");
+              table.tails[0].link_tail_ns == 150,
+          "tails count the request side of the pipeline");
 
     // time_scale multiplies every duration.
     arch::ArchPoolTable scaled{};
     scaled.pools[0] = linked_pool_params(1);
     const auto s0 = arch::reserve_pool(ops, scaled, 0, 0, 16384, 0, 10, 3);
-    check(s0.media_end == 10 + 300 && s0.media_ready == 10 + 3000 &&
-              s0.link_end == 3010 + 150 && s0.ready_ns == 3160 + 1200,
+    check(s0.media_start == 10 + 3000 && s0.media_end == 3010 + 300 &&
+              s0.link_end == 3310 && s0.ready_ns == 3310 + 1200,
           "time_scale applied to tR, transfers and rtt");
 
     // Without a link the ready time is the media ready time.
@@ -547,8 +575,8 @@ void test_pool_schedule()
     local.pools[0].flags = arch::kPoolPresent;
     const auto l0 = arch::reserve_pool(ops, local, 0, 0, 16384, 0, 0, 1);
     const auto l1 = arch::reserve_pool(ops, local, 0, 0, 16384, 0, 0, 1);
-    check(l0.ready_ns == 1000 && l1.ready_ns == 1000 && l1.media_start == 100,
-          "local pool: queued transfer hidden under tR");
+    check(l0.ready_ns == 1100 && l1.ready_ns == 1200 && l1.media_start == 1100,
+          "local pool: one sense for the batch, transfers in line");
     check(local.tails[0].link_tail_ns == 0, "local pool never touches link tail");
 
     check(!arch::reserve_pool(ops, local, 1, 0, 16384, 0, 0, 1).valid,
@@ -557,6 +585,49 @@ void test_pool_schedule()
           "out-of-range pool rejected");
     check(!arch::reserve_pool(ops, local, 0, 0, 16384, 0, 0, 0).valid,
           "zero time_scale rejected");
+}
+
+// The placements differ in where the pages come from, not in how a batch is
+// pipelined: a pool read directly and the same pool behind an equally fast
+// link (the daisy chain at 0 % hits) finish a batch at the same time, a
+// slower link takes over the stream, and batch_ns is the page-by-page result.
+void test_batches_agree_across_pools()
+{
+    constexpr std::uint64_t kPages = 6144, kStart = 5000;
+    arch::PoolParams direct{};
+    direct.read_latency_ns = 20'000;
+    direct.program_latency_ns = 100'000;
+    direct.bandwidth_bytes_per_s = 1'365'333'333'334ULL;  // 3 ns per 4 KiB page
+    direct.stacks = 1;
+    direct.page_bytes = 4096;
+    direct.flags = arch::kPoolPresent;
+    auto chain = direct;
+    chain.flags |= arch::kPoolHasLink | arch::kPoolSharedWithNative;
+    chain.link_bandwidth_bytes_per_s = direct.bandwidth_bytes_per_s;
+    auto remote = direct;
+    remote.flags |= arch::kPoolHasLink;
+    remote.link_bandwidth_bytes_per_s = 48'000'000'000ULL;  // 86 ns per page
+    remote.link_rtt_ns = 300;
+    const auto last = [&](const arch::PoolParams& p) {
+        arch::ArchPoolTable table{};
+        table.pools[0] = p;
+        SeqOps ops;
+        std::uint64_t end = 0;
+        for (std::uint64_t page = 0; page < kPages; ++page) {
+            end = std::max(end, arch::reserve_pool(ops, table, 0, page, 4096, 0, kStart, 1).ready_ns);
+        }
+        return end - kStart;
+    };
+    check(last(direct) == 20'000 + 3 * kPages, "direct pool: one sense, then the stream");
+    check(last(chain) == last(direct), "an equally fast link in series adds nothing");
+    check(last(remote) == 20'000 + 86 * kPages + 300, "a slower link sets the stream");
+    check(last(direct) == arch::batch_ns(20'000, 3 * kPages, 0, 0) &&
+              last(remote) == arch::batch_ns(20'000, 3 * kPages, 86 * kPages, 300),
+          "batch_ns is the page-by-page schedule");
+    // The same pages over 8 stacks of an eighth of the bandwidth each.
+    auto striped = direct;
+    striped.stacks = 8;
+    check(last(striped) == 20'000 + 24 * (kPages / 8), "even stripes keep the pool's bandwidth");
 }
 
 void test_pool_selection()
@@ -796,14 +867,14 @@ void test_access_uncached()
     SeqOps ops;
     auto a = arch::arch_access(ops, table, 0, 4, 16384, 0, 0, 1, 1);
     auto b = arch::arch_access(ops, table, 0, 4, 16384, 0, 0, 1, 1);
-    check(a.valid && a.charged && a.ready_ns == 1000, "uncached first access");
-    check(b.valid && b.charged && b.ready_ns == 1000 && b.service_ns == 1000,
+    check(a.valid && a.charged && a.ready_ns == 1100, "uncached first access");
+    check(b.valid && b.charged && b.ready_ns == 1200 && b.service_ns == 1100,
           "uncached repeat is charged again (no filter)");
     check(a.cache == arch::CacheOutcome::None && a.filter == arch::FilterOutcome::None,
           "no cache, no filter");
     check(table.counters[0].requests == 2 && table.counters[0].demand_requests == 2 &&
               table.counters[0].bytes == 2 * 16384 &&
-              table.counters[0].service_ns == 2000,
+              table.counters[0].service_ns == 2200,
           "uncached counters");
 }
 
@@ -813,15 +884,15 @@ void test_access_cached()
     auto& table = *image.table;
     check((table.flags & arch::kTableCacheEnabled) != 0, "cache enabled flag");
     SeqOps ops;
-    // Miss: media 100 ns hidden under tR 1000, link 50, rtt 400 -> 1450.
+    // Miss: tR 1000, media 100 with the link (50) inside it, rtt 400 -> 1500.
     auto miss = arch::arch_access(ops, table, 0, 9, 16384, 0, 0, 0, 1);
     check(miss.valid && miss.charged && miss.cache == arch::CacheOutcome::Miss &&
-              miss.ready_ns == 1450,
+              miss.ready_ns == 1500,
           "cache miss charges the pool");
     auto inflight = arch::arch_access(ops, table, 0, 9, 16384, 0, 700, 0, 1);
     check(inflight.valid && !inflight.charged &&
               inflight.cache == arch::CacheOutcome::InflightHit &&
-              inflight.ready_ns == 1450,
+              inflight.ready_ns == 1500,
           "demand access during the fill waits for ready_ns");
     auto hit = arch::arch_access(ops, table, 0, 9, 16384, 0, 2000, 0, 1);
     check(hit.valid && !hit.charged && hit.cache == arch::CacheOutcome::Hit &&
@@ -915,13 +986,13 @@ void test_prefetch()
               table.counters[0].prefetch_requests == 0,
           "probe misses without reserving or filling a page");
     auto p = arch::arch_prefetch_page(ops, table, 0, 12, 16384, 0, 1);
-    check(p.valid && p.issued && p.ready_ns == 1000,
+    check(p.valid && p.issued && p.ready_ns == 1100,
           "prefetch reserves the pool and records ready_ns in the tag");
     check(arch::prefetch_hit(ops, table, 0, 12),
           "in-flight prefetch hit does not replace the ready time");
     auto demand = arch::arch_access(ops, table, 0, 12, 16384, 0, 300, 0, 1);
     check(demand.cache == arch::CacheOutcome::InflightHit && !demand.charged &&
-              arch::wait_ns(demand.ready_ns, 300) == 700,
+              arch::wait_ns(demand.ready_ns, 300) == 800,
           "demand during a prefetch waits only for the remainder");
     auto again = arch::arch_prefetch_page(ops, table, 0, 12, 16384, 400, 1);
     check(again.valid && !again.issued, "prefetch of a present page is a no-op");
@@ -1070,8 +1141,8 @@ void test_interleaved_tsv()
     auto table = hbfsim::make_arch_pool_image(profile, 1, 0).table;
     SeqOps ops;
     const auto page = [&](auto index) { return arch::reserve_pool(ops, table, 0, index, 4096, 0, 0, 1); };
-    check(page(7).media_end == 43, "native reserve leaves 96 GB/s per stack");
-    check(page(8).media_end == 43 && page(15).media_end == 86, "only equal stripes serialize");
+    check(page(7).media_end == 20043, "native reserve leaves 96 GB/s per stack");
+    check(page(8).media_end == 20043 && page(15).media_end == 20086, "only equal stripes serialize");
 }
 
 void test_profile_rejections()
@@ -1208,6 +1279,7 @@ int main()
     test_tail_reservation_loop_free();
     test_tail_reservation_threads_earliest();
     test_pool_schedule();
+    test_batches_agree_across_pools();
     test_pool_selection();
     test_table_classification();
     test_tag_clock();

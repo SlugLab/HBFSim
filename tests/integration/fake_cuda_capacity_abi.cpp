@@ -293,4 +293,18 @@ cudaError_t CUDARTAPI cudaMemcpy(void* destination, const void* source,
                : cudaErrorInvalidValue;
 }
 
+// Used only by the resident capacity space (src/cuda_runtime/resident_space.cpp),
+// which no fake-driver test opens: present so that the runtime links.
+CUresult CUDAAPI cuEventCreate(CUevent*, unsigned int) { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult CUDAAPI cuEventRecord(CUevent, CUstream) { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult CUDAAPI cuEventSynchronize(CUevent) { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult CUDAAPI cuEventDestroy_v2(CUevent) { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult CUDAAPI cuMemHostAlloc(void**, std::size_t, unsigned int)
+{
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+CUresult CUDAAPI cuMemFreeHost(void*) { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult CUDAAPI cuCtxPushCurrent_v2(CUcontext) { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult CUDAAPI cuCtxPopCurrent_v2(CUcontext*) { return CUDA_ERROR_NOT_SUPPORTED; }
+
 }  // extern "C"

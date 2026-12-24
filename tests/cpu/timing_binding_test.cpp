@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -64,6 +65,19 @@ int main()
     CHECK(generation_a != 0);
     CHECK(bindings.owns(owner_a, generation_a));
     CHECK(!bindings.owns(0xb000, generation_a));
+    {
+        // Only the modules of the context that this generation runs in are
+        // told about its settle area; no other generation is.
+        std::vector<hbfsim::ModuleHandle> told;
+        const auto note = [](hbfsim::ModuleHandle module, void* list) noexcept {
+            static_cast<std::vector<hbfsim::ModuleHandle>*>(list)->push_back(module);
+        };
+        bindings.visit_bound(generation_a, note, &told);
+        CHECK(told == std::vector<hbfsim::ModuleHandle>{before_context});
+        bindings.visit_bound(generation_a + 1, note, &told);
+        bindings.visit_bound(0, note, &told);
+        CHECK(told.size() == 1);
+    }
     CHECK((initializer.values.at(before_context) ==
             std::pair<std::uintptr_t, std::uint64_t>{0xfeed'0000,
                                                      generation_a}));

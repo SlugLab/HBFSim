@@ -27,16 +27,19 @@
 // the unmodified module and passes to the exit call, so the waves are those
 // of the kernel being modeled, not of the instrumented one; without ptxas the
 // register limit is left out and the count is the fewest waves possible):
-//   delay = max(K x page service, ceil(P / stacks) x per-stack transfer,
-//               linked pool: P x link transfer + link round trip)
-// with every time multiplied by time_scale. page service is
-// arch::pool_service (max(tR, transfer) + link terms). This is the analytic
+//   delay = max(K x page service, batch of the P pages)
+//   batch = tR + max(fullest stack's pages x per-stack transfer,
+//                    linked pool: P x link transfer) + link round trip
+// with every time multiplied by time_scale. Both terms are the pipelining
+// rule of every pool (arch_pool.hpp): page service is arch::pool_service, a
+// batch of one page, and the batch is arch::batch_ns from the launch start. This is the analytic
 // value of the per-launch page filter with every request arriving at the
 // launch start; the GPU's own overlap of the wait with the kernel's work is
 // not modeled (the delay is added after the work), so a launch's modeled time
 // can exceed the in-kernel-wait model by at most that launch's native time.
 
 #include <hbfsim/arch_pool.hpp>
+#include <hbfsim/fast_flash.hpp>
 #include <hbfsim/fast_latency.hpp>
 #include <hbfsim/fast_settle_cache.hpp>
 
@@ -45,7 +48,9 @@
 
 #if !defined(__CUDACC_RTC__) && !defined(__CUDA_ARCH__)
 #include <algorithm>
+#include <bit>
 #include <utility>
+#include <map>
 #include <vector>
 #endif
 
@@ -83,6 +88,20 @@ inline constexpr std::uint32_t kWaveBuckets = 32;
 inline constexpr std::uint32_t kWaveArena = 1U << 16;
 inline constexpr std::uint64_t kWaveArenaBusy = ~0ULL;  // wave_arena_base being reserved
 
+inline constexpr std::uint32_t kWaitChannels = 32;
+inline constexpr std::uint32_t kWaitSms = 256;
+inline constexpr std::uint32_t kWaitLaunches = 32;  // see wait_slot()
+inline constexpr std::uint32_t kWaitWarps = 1U << 14;  // %smid << 6 | %warpid
+// Area::wait_pages: pages read from the pool, and pages that the HBM cache
+// held, had in flight, and evicted.
+inline constexpr std::uint32_t kWaitCounts = 4;
+inline constexpr std::uint32_t kWaitCountPages = 0;
+inline constexpr std::uint32_t kWaitCountHits = 1;
+inline constexpr std::uint32_t kWaitCountInflight = 2;
+inline constexpr std::uint32_t kWaitCountEvictions = 3;
+// The longest turn of a queue word, picoseconds.
+inline constexpr std::uint64_t kWaitLongestTurnPs = 128'000;
+
 enum class Mode : std::uint32_t { Apply = 0, Accumulate = 1 };
 
 struct alignas(64) Descriptor {
@@ -90,7 +109,7 @@ struct alignas(64) Descriptor {
     std::uint64_t generation;        // control generation it was built for
     std::uint64_t hull_begin;        // address of page 0
     std::uint64_t hull_pages;        // entries in page_states
-    std::uint64_t page_states;       // device address of uint32[hull_pages]
+    std::uint64_t page_states;       // device address of PageState[hull_pages]
     std::uint32_t page_shift;        // log2(page bytes)
     std::uint32_t mode;              // Mode
     std::uint32_t stacks;
@@ -108,7 +127,7 @@ struct alignas(64) Descriptor {
     std::uint32_t max_smem_per_sm;         // bytes; 0 = unknown (no limit)
     std::uint32_t reserved_smem_per_block; // bytes the driver keeps per block
     std::uint32_t max_regs_per_sm;         // 0 = unknown (no register limit)
-    std::uint32_t interleaved;  // share each stack with native traffic
+    std::uint32_t interleaved;  // claims count pages per stack (Plan::striped)
     // Consume variants: page service (low half) and per-page pool transfer
     // in ps (high half), fast_settle::consume_view (kConsumeViewOffset).
     std::uint64_t consume_view;
@@ -125,8 +144,129 @@ struct alignas(64) Descriptor {
     // claims use, and kDescriptorCacheOn when the pool is behind the cache.
     std::uint64_t arch_table;
     std::uint64_t cache;
+    std::uint64_t sense_ns;   // scaled read latency tR of the pool
+    // Page directory (arch_pool.hpp): device address of uint64[hull_pages],
+    // for a pool behind the HBM cache or with several stacks; 0 = none.
+    std::uint64_t directory;
+    std::uint64_t time_scale;
+    std::uint64_t reserved[5];
 };
-static_assert(sizeof(Descriptor) == 192);
+static_assert(sizeof(Descriptor) == 256);
+
+// What a kernel with the in-kernel wait (src/ptxpass_hbf/wait_emit.hpp) knows
+// about the run. It lies in the module's constant memory, __hbfsim_wait_view:
+// a kernel reads it without a memory round trip and without keeping it in
+// registers. The host writes it into every bound module whenever the range
+// table changes (hbfsim_launch_gate_publish_wait_view).
+struct alignas(64) WaitView {
+    std::uint64_t states;         // Descriptor::page_states
+    std::uint32_t first_page;     // hull_begin >> page_shift, low 32 bits
+    std::uint32_t pages;          // hull_pages
+    // Pipelining rule (arch_pool.hpp): a page is ready 'service' after the end
+    // of its transfer slot. Scaled sense latency plus round trip, units of 8 ns.
+    std::uint32_t service;
+    // The pool's queue (Area::wait_queue) serves the slower of the stacks
+    // together and the link. turn: one page on one word, 2^-3 ns; 0 = no queue.
+    std::uint32_t turn;
+    std::uint32_t table;          // not 0: look every page up in Area::latency
+    std::uint32_t zero_injected;  // not 0: do everything but wait
+    std::uint64_t area;           // device address of the settle area
+    std::uint64_t timing;         // device address of the DeviceTimingState
+    std::uint64_t generation;     // 0: not bound, or no settle area for this run
+    std::uint32_t page_shift;
+    std::uint32_t needs;          // kWaitNeeds*: what the kernel must be built for
+    std::uint32_t word_mask;      // words of the queue in use, less one
+    std::uint32_t word_shift;     // their log2
+    std::uint32_t transfer;       // a page's own transfer in a latency-table entry, ns
+    // All ones, or 0 in a run that does not wait: its kernels run ahead of the
+    // modeled pool, and a queue that kept their turns would delay later runs.
+    std::uint32_t take;
+    std::uint32_t stack_turn;     // one page on one word of its stack's queue, 2^-3 ns; 0 = none
+    std::uint32_t stack_mask;     // words of one stack, less one
+    std::uint32_t stack_shift;
+    std::uint32_t cache_ways;
+    std::uint64_t directory;      // page directory (arch_pool.hpp); 0 = none
+    std::uint64_t cache_sets;     // TagSet[cache_set_count]
+    std::uint64_t cache_entries;  // TagEntry[cache_set_count * cache_ways]
+    std::uint32_t cache_set_count;
+    std::uint32_t reserved0;
+    // kWaitNeedsReads: the pool's time for a request of 4 * i bytes from one
+    // 128-byte line, 2^-8 ns, and the factor (2^-8) when a launch reads a
+    // page's worth of bytes from the same page for the i-th time.
+    std::uint32_t read_cost[33];
+    std::uint32_t read_repeat[17];
+    // Banks (kWaitNeedsBanks, page_ready()), times in 2^-3 ns. A bank reads one
+    // page after another: the page's service time + bank_hold keeps the bank
+    // busy, and a page that waited for its bank is ready bank_leave + its service
+    // time after its read began.
+    std::uint32_t bank_mask;      // banks, less one; 0 = no bank queues
+    std::int32_t bank_hold;       // the page's transfer from its stack less the round trip
+    std::uint32_t bank_leave;     // the page's own transfer
+    std::uint32_t shared;         // not 0: other clients may use the pool's link (LinkMailbox)
+    // 1: a block takes its turn in the queue with its first copy. 0: with the
+    // commit, when it knows which of its pages are in HBM and take none.
+    std::uint32_t early_turn;
+    std::uint32_t reserved1[9];
+};
+static_assert(sizeof(WaitView) == 384);
+inline constexpr const char* kWaitViewSymbol = "__hbfsim_wait_view";
+inline constexpr std::uint32_t kWaitNeedsCache = 1U << 0;   // claims go through the HBM cache
+inline constexpr std::uint32_t kWaitNeedsStacks = 1U << 1;  // each stack has a queue of its own
+inline constexpr std::uint32_t kWaitNeedsReads = 1U << 2;   // every load is a request (l2_cached false)
+inline constexpr std::uint32_t kWaitNeedsBanks = 1U << 3;   // each bank reads one page at a time
+inline constexpr std::uint32_t kWaitNeedsLink = 1U << 4;    // the launch asks the host of a shared link
+
+// Banks of a pool. The specification's cube has 16 channels of 16 dies, with 32
+// banks per die assumed (docs/reference/flash-geometry.md): enough for 1.536
+// TB/s at 20 us, where 7,500 pages are being read at any time. A faster or
+// slower pool is given the banks that its bandwidth needs, at least these.
+inline constexpr std::uint32_t kCubeBanks = 16 * 16 * 32;
+inline constexpr std::uint32_t kBankTails = 1U << 18;
+
+// Access accounting of kernels with the in-kernel wait, a module global with
+// one entry per SM (kWaitSms). The launch gate adds the entries to the
+// module's AccessAccountingCounters.
+struct AccessBySm {
+    std::uint64_t accesses;
+    std::uint64_t bytes;
+    std::uint64_t requests;  // pages claimed
+    std::uint64_t reserved[13];
+};
+static_assert(sizeof(AccessBySm) == 128);
+inline constexpr char kAccessBySmSymbol[] = "__hbfsim_access_accounting_by_sm";
+// Adds an entry to a module's AccessAccountingCounters: these kernels serve
+// every access that reads a registered page.
+template <class Counters> void add_accesses(Counters& counters, const AccessBySm& sm)
+{
+    counters.in_range_accesses += sm.accesses;
+    counters.modeled_admitted_accesses += sm.accesses;
+    counters.service_completed_accesses += sm.accesses;
+    counters.in_range_intersection_bytes += sm.bytes;
+    counters.modeled_admitted_bytes += sm.bytes;
+    counters.service_completed_bytes += sm.bytes;
+    counters.service_requests += sm.requests;
+}
+
+// State of one page: 64 bits, updated as one word. The high half is the epoch
+// of the last launch that touched the page (0 none, kNever outside every
+// range). The low half belongs to the in-kernel wait: kReadyFlag | the page's
+// ready time in units of 8 ns (31 bits of %globaltimer >> 3), or the number of
+// the warp that is claiming the page. Settle and computed-stall modules use
+// the epoch half only.
+struct PageState {
+    std::uint32_t ready;
+    std::uint32_t epoch;
+};
+static_assert(sizeof(PageState) == 8);
+inline constexpr std::uint32_t kPageStateShift = 3;
+inline constexpr std::uint32_t kPageEpochOffset = 4;
+inline constexpr std::uint32_t kReadyFlag = 0x80000000U;
+inline constexpr std::uint32_t kReadyUnitShift = 3;  // 8 ns
+// a - b of two ready times (kReadyFlag ignored), in units, within +-8.6 s.
+HBFSIM_SETTLE_HD constexpr std::int32_t ready_after(std::uint32_t a, std::uint32_t b) noexcept
+{
+    return static_cast<std::int32_t>((a - b) << 1) >> 1;
+}
 
 // Registers are allocated to a warp in units of this many (sm_50 and later).
 inline constexpr std::uint64_t kRegisterAllocationUnit = 256;
@@ -136,6 +276,10 @@ inline constexpr std::uint64_t kRegisterAllocationUnit = 256;
 struct LinkMailbox {
     std::uint64_t pages, elapsed_ns, duration_ns;
 };
+// One more mailbox behind those of the launches: its 'pages' is not 0 while
+// other clients may use the link. Without them the queue that the kernels of
+// the in-kernel wait keep on the GPU is the link's, and they ask nobody.
+inline constexpr std::uint32_t kLinkPeersSlot = kLaunchSlots;
 
 // Running totals, written by the settling warp of each launch.
 struct alignas(64) Totals {
@@ -164,9 +308,11 @@ struct alignas(64) Totals {
     std::uint64_t reserved1;
 };
 static_assert(sizeof(Totals) == 128);
+// Fraction bits of Area::wait_queue and WaitView::turn.
+inline constexpr std::uint32_t kWaitQueueShift = 3;
 
-// Per-launch accumulation, indexed by %gridid modulo kLaunchSlots; the
-// settling warp clears it.
+// Per-launch accumulation, indexed by the launch number (graph_launches.hpp)
+// modulo kLaunchSlots; the settling warp clears it.
 struct alignas(64) LaunchSlot {
     std::uint64_t packed;   // first touches << 32 | threads arrived
     std::uint64_t chain;
@@ -302,9 +448,16 @@ inline bool refetch_insert(RefetchTable& t, std::uint32_t hash, std::uint32_t x,
 inline constexpr std::uint32_t kRequestBandwidthPoints = 8;
 struct RequestBandwidth {
     std::uint32_t count;
-    std::uint32_t reserved;
+    // Pool key l2_cached: false. The GPU keeps no copy of what it read, as
+    // for host memory over PCIe: the transfer covers every byte loaded.
+    std::uint32_t every_read;
     std::uint32_t bytes[kRequestBandwidthPoints];
     std::uint64_t stack_transfer_ps[kRequestBandwidthPoints];
+    // With every_read: how much longer the transfer of a byte takes when a
+    // launch loads its pages 1, 2, 4, 8 and 16 times (thousandths; 0 = 1000).
+    // Blocks that read the same rows at the same time do not share a request.
+    std::uint32_t repeat_milli[5];
+    std::uint32_t reserved;
 };
 
 // The per-page stack transfer at request size 'bytes': the largest point at
@@ -319,6 +472,35 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t request_stack_ps(const RequestBandwidth
         if (t.bytes[i] <= bytes) ps = t.stack_transfer_ps[i];
     }
     return ps;
+}
+
+// Pages' worth of transfer when every byte loaded crosses the link again,
+// also bytes another block or an earlier load of this launch has read.
+HBFSIM_SETTLE_HD constexpr std::uint64_t pages_of_reads(std::uint64_t pages, std::uint64_t bytes,
+                                                        std::uint32_t page_shift) noexcept
+{
+    const auto whole = (bytes >> page_shift) + ((bytes & ((1ULL << page_shift) - 1)) != 0 ? 1 : 0);
+    return whole > pages ? whole : pages;
+}
+
+// Transfer pages of a launch that loads 'bytes' from 'pages' distinct pages,
+// with the slowdown of repeated reads (linear between the points).
+HBFSIM_SETTLE_HD constexpr std::uint64_t repeated_transfer_pages(const RequestBandwidth& t, std::uint64_t pages,
+                                                                 std::uint64_t bytes,
+                                                                 std::uint32_t page_shift) noexcept
+{
+    const auto whole = pages_of_reads(pages, bytes, page_shift);
+    if (pages == 0) return whole;
+    std::uint32_t k = 0;
+    while (k < 4 && whole >= (pages << (k + 1))) ++k;
+    const std::uint64_t low = t.repeat_milli[k] != 0 ? t.repeat_milli[k] : 1000;
+    std::uint64_t milli = low;
+    if (k < 4) {
+        const std::uint64_t high = t.repeat_milli[k + 1] != 0 ? t.repeat_milli[k + 1] : 1000;
+        const auto part = (whole - (pages << k)) * 1000 / (pages << k);
+        milli = high > low ? low + (high - low) * part / 1000 : low - (low - high) * part / 1000;
+    }
+    return (whole * milli + 999) / 1000;
 }
 
 // LaunchSlot::request_bytes holds the launch's smallest request size as a
@@ -360,6 +542,175 @@ struct alignas(64) Area {
     // or a counter restarted at each CUDA registration.
     std::uint64_t stack_pages[kLaunchSlots][arch::kMaxStacks];
     std::uint64_t stack_tail_ps[arch::kMaxStacks];
+    // In-kernel wait: the pool's queue, in up to kWaitChannels words
+    // (WaitView::word_mask) that each stand for an equal share of its
+    // bandwidth. The warps of a grid use all words equally. A word is the time
+    // at which its share is free, in eighths of a %globaltimer ns. One word per
+    // L2 line: a single word would be the hottest address of the kernel and
+    // would slow the L2 slice that holds it. A slow pool uses fewer words, so
+    // that a word's turn stays short against the read latency.
+    std::uint64_t wait_queue[kWaitChannels][16];
+    // The same for each stack of a pool of several stacks: stack s has the
+    // words from s << WaitView::stack_shift on.
+    std::uint64_t stack_queue[kWaitChannels][16];
+    // Pages by SM, for the same reason; the host adds them up. By kWaitCount*.
+    std::uint64_t wait_pages[kWaitSms][kWaitCounts];
+    // In-kernel wait: the launch's critical wait. A block that starts in the
+    // slot of a block that finished continues that slot's chain, so the time
+    // waited in one warp slot of one SM adds up over the blocks that ran
+    // there; the launch's wait is the largest sum. Each word is epoch << 32 |
+    // units of 8 ns, for the last launches (wait_slot()).
+    std::uint64_t wait_launch[kWaitLaunches];
+    std::uint64_t wait_chain[kWaitLaunches][kWaitWarps];
+    // Flash effects of the claims (fast_flash.hpp); word 0 = none.
+    fast_flash::State flash;
+    // With bank queues: the turns of all pages, also of those that wait for a
+    // bank and have none in wait_queue. Same words and unit as wait_queue.
+    // [1] holds the latest completion (ns) of a page that waited on this word.
+    // Reset both entries when replay starts an independent burst.
+    std::uint64_t all_queue[kWaitChannels][16];
+    // In-kernel wait: when each bank is free (WaitView::bank_mask), in the
+    // unit of wait_queue. A page's bank is its number modulo the banks.
+    std::uint64_t bank_tail[kBankTails];
+};
+
+// The queues of the in-kernel wait for C++ code: prefetches and the settle step
+// of cached modules take their turns on the same words as the claims.
+struct QueueShape {
+    std::uint32_t turn, word_mask, word_shift;  // WaitView's fields
+    std::uint32_t stack_turn, stack_mask, stack_shift;
+    std::uint32_t service;
+    bool take;
+    std::uint32_t bank_mask;
+    std::int32_t bank_hold;
+    std::uint32_t bank_leave;
+};
+HBFSIM_SETTLE_HD constexpr QueueShape queue_shape(const WaitView& v) noexcept
+{
+    return {v.turn,        v.word_mask, v.word_shift,  v.stack_turn, v.stack_mask, v.stack_shift,
+            v.service,     v.take != 0, v.bank_mask,   v.bank_hold,  v.bank_leave};
+}
+
+// Takes 'count' turns on one word for requests at at_ns; returns the end of the
+// last one (ns). shift: log2 of the words that share the server, or 0 if the
+// caller gives every word its share of a batch.
+template <class Ops>
+HBFSIM_SETTLE_HD std::uint64_t queue_turn(Ops& ops, std::uint64_t* word, std::uint64_t at_ns, std::uint32_t turn,
+                                          std::uint32_t shift, std::uint64_t count, bool take)
+{
+    const auto at = at_ns << kWaitQueueShift;
+    const auto amount = count * turn;
+    ops.fetch_max64(word, at);
+    const auto before = ops.fetch_add64(word, take ? amount : 0);
+    // Behind other requests a word serves at its share of the bandwidth. On an
+    // idle queue the whole server is free.
+    const auto end = before > at ? before + amount : at + (amount >> shift);
+    return (end + (1U << kWaitQueueShift) - 1) >> kWaitQueueShift;
+}
+
+// The end of the transfer slots of 'count' pages of one stack that reach the
+// pool at at_ns. sequence: numbers the requests, to use all words equally.
+template <class Ops>
+HBFSIM_SETTLE_HD std::uint64_t pool_turn(Ops& ops, Area& area, const QueueShape& q, std::uint32_t stack,
+                                         std::uint64_t at_ns, std::uint32_t sequence, std::uint64_t count)
+{
+    auto end = at_ns;
+    if (q.turn != 0) {
+        end = queue_turn(ops, area.wait_queue[sequence & q.word_mask], at_ns, q.turn, q.word_shift, count, q.take);
+    }
+    if (q.stack_turn != 0) {
+        const auto word = (stack << q.stack_shift) + (sequence & q.stack_mask);
+        end = arch::max_u64(end, queue_turn(ops, area.stack_queue[word % kWaitChannels], at_ns, q.stack_turn,
+                                            q.stack_shift, count, q.take));
+    }
+    return end;
+}
+
+// When one page that is requested at at_ns is ready (ns), its bank included. A
+// page that finds its bank reading waits for it and leaves after its own read, but
+// not before the pool could have moved all pages requested up to now: more pages
+// than banks need the pool's bandwidth, too. Any other page takes the next slot
+// behind the pages that do not wait, and its bank stays busy until it has left.
+// (Agreement with MQSim: docs/reference/flash-geometry.md.)
+template <class Ops>
+HBFSIM_SETTLE_HD std::uint64_t page_ready(Ops& ops, Area& area, const QueueShape& q, std::uint32_t stack,
+                                          std::uint64_t page, std::uint64_t at_ns, std::uint32_t sequence)
+{
+    const auto at = at_ns << kWaitQueueShift;
+    const auto service = static_cast<std::uint64_t>(q.service) << (kReadyUnitShift + kWaitQueueShift);
+    const auto latency = service >> kWaitQueueShift;
+    auto* tail = &area.bank_tail[page & q.bank_mask];
+    auto earliest = at_ns;
+    if (q.bank_mask != 0) {
+        ops.fetch_max64(tail, at);
+        const auto start = ops.fetch_add64(tail, q.take ? service + static_cast<std::int64_t>(q.bank_hold) : 0);
+        auto* word = area.all_queue[sequence & q.word_mask];
+        const auto covered = ops.load64(word + 1);
+        const auto all = q.turn == 0 ? at_ns : queue_turn(ops, word, at_ns, q.turn, q.word_shift, 1, q.take);
+        if (start > at) {
+            // A waiting page gives up its early position in the pool, but it
+            // must still use its stack. Do not reserve another pool slot.
+            auto stack_only = q;
+            stack_only.turn = 0;
+            const auto transfer = pool_turn(ops, area, stack_only, stack, at_ns, sequence, 1);
+            const auto bank = (start + service + q.bank_leave + (1U << kWaitQueueShift) - 1) >> kWaitQueueShift;
+            const auto ready = arch::max_u64(bank, arch::max_u64(all, transfer) + latency);
+            if (q.take) ops.fetch_max64(word + 1, ready);
+            return ready;
+        }
+        // While a previously delayed page covers the end of this burst, an
+        // independent page may go first. Once the burst outlasts that page,
+        // its final completion has to cover the transfer of all pages again.
+        if (all + latency > covered) earliest = all;
+    }
+    const auto ready = arch::max_u64(earliest, pool_turn(ops, area, q, stack, at_ns, sequence, 1)) + latency;
+    if (q.bank_mask != 0 && q.take) {
+        ops.fetch_max64(tail, (ready << kWaitQueueShift) + static_cast<std::int64_t>(q.bank_hold));
+    }
+    return ready;
+}
+
+// The same for a whole launch: 'pages' pages, spread evenly over the stacks.
+template <class Ops>
+HBFSIM_SETTLE_HD std::uint64_t pool_batch(Ops& ops, Area& area, const QueueShape& q, std::uint32_t stacks,
+                                          std::uint64_t at_ns, std::uint64_t pages)
+{
+    auto end = at_ns;
+    const auto share = [&](std::uint64_t* word, std::uint32_t turn, std::uint64_t all, std::uint32_t words,
+                           std::uint32_t index) {
+        const auto count = all / words + (index < all % words ? 1 : 0);
+        if (count != 0) end = arch::max_u64(end, queue_turn(ops, word, at_ns, turn, 0, count, q.take));
+    };
+    for (std::uint32_t i = 0; q.turn != 0 && i <= q.word_mask; ++i) {
+        share(area.wait_queue[i], q.turn, pages, q.word_mask + 1, i);
+    }
+    const auto lanes = stacks * (q.stack_mask + 1);
+    for (std::uint32_t i = 0; q.stack_turn != 0 && i < lanes && i < kWaitChannels; ++i) {
+        share(area.stack_queue[i], q.stack_turn, pages, lanes, i);
+    }
+    return end;
+}
+
+// The queue policy of a prefetched page (arch::PoolFill).
+struct SettleQueue {
+    Area* area;
+    QueueShape shape;
+    std::uint32_t sequence;
+    template <class Ops>
+    HBFSIM_SETTLE_HD arch::PoolSchedule reserve(Ops& ops, arch::ArchPoolTable& table, std::uint32_t pool,
+                                                std::uint64_t page, std::uint32_t bytes, std::uint64_t now,
+                                                std::uint32_t) const
+    {
+        arch::PoolSchedule s{};
+        const auto& params = table.pools[pool];
+        s.service = arch::pool_service(params, bytes, 0);
+        if (!s.service.valid) return s;
+        s.stack = static_cast<std::uint32_t>(page % params.stacks);
+        s.ready_ns = page_ready(ops, *area, shape, s.stack, page, now, sequence);
+        s.media_ready = s.ready_ns - (static_cast<std::uint64_t>(shape.service) << kReadyUnitShift);
+        s.valid = true;
+        return s;
+    }
 };
 
 // Words the consume variants use in the settle area: the pool queue end
@@ -558,6 +909,15 @@ HBFSIM_SETTLE_HD constexpr std::uint32_t epoch_of(std::uint64_t grid) noexcept
     return static_cast<std::uint32_t>(grid % 0xfffffffeULL) + 1U;
 }
 
+// The slot of a launch in Area::wait_launch and wait_chain. Both are raised with
+// atomic maxima, so a slot only ever goes on to larger epochs. Launches from a
+// CUDA graph have the epochs of the upper half (graph_launches.hpp) and get the
+// upper half of the slots; a launch by the application can follow them.
+HBFSIM_SETTLE_HD constexpr std::uint32_t wait_slot(std::uint32_t epoch) noexcept
+{
+    return epoch % (kWaitLaunches / 2) + (epoch >> 31) * (kWaitLaunches / 2);
+}
+
 HBFSIM_SETTLE_HD constexpr std::uint64_t sat_mul64(std::uint64_t a,
                                                    std::uint64_t b) noexcept
 {
@@ -570,10 +930,21 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t ps_to_ns(std::uint64_t ps) noexcept
     return ps / 1000 + (ps % 1000 != 0 ? 1 : 0);
 }
 
-// Transfer time of a launch's pages: the fullest stack's pages times the
-// per-page stack transfer, or the link transfer of all pages plus one round
-// trip, whichever is longer. Per-page times are kept in picoseconds
-// (stack_transfer_ps, link_transfer_ps) and rounded up once per launch.
+// The sense latency a launch's batch starts with. Under a latency table with
+// several classes the stream can start as soon as a page of the fastest class
+// is sensed. smallest: the table's smallest page service
+// (fast_latency::Tables::smallest); 0 = no table, the pool's own latency.
+HBFSIM_SETTLE_HD constexpr std::uint64_t batch_sense_ns(const Descriptor& d,
+                                                        std::uint64_t smallest) noexcept
+{
+    const auto transfer = d.page_service_ns - d.sense_ns;
+    return smallest == 0 ? d.sense_ns : smallest > transfer ? smallest - transfer : 0;
+}
+
+// Time from a launch's start until the last of its pages is read, when it
+// asks for them all at once: arch::batch_ns of the fullest stack's transfers
+// and the link's. Per-page times are kept in picoseconds (stack_transfer_ps,
+// link_transfer_ps) and rounded up once per launch.
 HBFSIM_SETTLE_HD constexpr std::uint64_t transfer_ns(const Descriptor& d,
                                                      std::uint64_t pages,
                                                      std::uint64_t busiest = 0) noexcept
@@ -589,8 +960,8 @@ HBFSIM_SETTLE_HD constexpr std::uint64_t transfer_ns(const Descriptor& d,
     const auto link_pages = d.link_transfer_ps != 0
                                 ? ps_to_ns(sat_mul64(pages, d.link_transfer_ps))
                                 : sat_mul64(pages, d.link_transfer_ns);
-    const auto link = d.has_link != 0 ? arch::sat_add(link_pages, d.link_rtt_ns) : 0;
-    return arch::max_u64(media, link);
+    return arch::batch_ns(d.sense_ns, media, d.has_link != 0 ? link_pages : 0,
+                          d.has_link != 0 ? d.link_rtt_ns : 0);
 }
 
 // latency_ns: the launch's latency term, the largest warp accumulation of
@@ -714,6 +1085,27 @@ inline constexpr std::uint32_t wait_register_cap_sm120(
     return cap >= native_regs && cap <= 255 ? static_cast<std::uint32_t>(cap) : 0;
 }
 
+// Registers that the claims of new pages behind the HBM cache or on several
+// stacks need beside the kernel's own.
+inline constexpr std::uint32_t kCachedClaimRoom = 32;
+// A cap with that room, for a kernel whose cap leaves less: one resident block
+// after another is given up for it, down to two. Without the room ptxas keeps the
+// kernel's own values in memory, which costs more than the block (fused_moe with
+// 94 registers, five blocks and a cap of 96: 4 times the native time at 4,096
+// tokens; with four blocks and 128 registers 1.3 times).
+inline constexpr std::uint32_t roomier_register_cap(std::uint32_t cap, std::uint32_t native_regs,
+                                                    std::uint32_t threads) noexcept
+{
+    if (!cap || !threads) return cap;
+    const std::uint32_t block = (threads + 31) / 32 * 32;
+    for (auto blocks = 65536U / (cap * block); cap < native_regs + kCachedClaimRoom && blocks > 2;) {
+        --blocks;
+        const auto next = 65536U / (blocks * block) / 8 * 8;
+        cap = next > 248 ? 248 : next;
+    }
+    return cap;
+}
+
 // Computed-stall (slack) delay of one launch: the longest per-thread stall
 // times the waves (stall_chain_ns, already scaled), or the pool transfer of
 // the launch's pages that the kernel's own run time (elapsed_ns) did not
@@ -734,7 +1126,34 @@ struct RangeSpan {
     std::uint32_t mode;           // 1 = FAST timing range, 2 = capacity range
     std::uint64_t page_bytes;
     std::uint64_t pool_selector;  // SharedRangeRecord::reserved1
+    std::uint64_t file_offset{0};
 };
+
+// Whether the registered ranges leave out a part of an allocation, as when some
+// experts of a weight tensor stay in HBM. allocations: (begin, bytes) of the
+// allocation of each range. Allocators round large blocks up to 2 MiB.
+inline bool leaves_pages_out(const std::vector<RangeSpan>& ranges,
+                             const std::vector<std::pair<std::uint64_t, std::uint64_t>>& allocations)
+{
+    struct Coverage {
+        std::uint64_t first{UINT64_MAX}, end{}, bytes{};
+    };
+    std::map<std::pair<std::uint64_t, std::uint64_t>, Coverage> registered;
+    for (std::size_t i = 0; i < ranges.size() && i < allocations.size(); ++i) {
+        if (!allocations[i].second) continue;  // no backing allocation for this range
+        auto& c = registered[allocations[i]];
+        const auto& r = ranges[i];
+        c.first = std::min(c.first, r.base);
+        c.end = std::max(c.end, r.base + r.length);
+        c.bytes += r.length;
+    }
+    return std::any_of(registered.begin(), registered.end(), [](const auto& entry) {
+        const auto& [allocation, c] = entry;
+        // Registrations cannot overlap. A gap between two of them is
+        // inside the allocation, even if it is smaller than a rounding unit.
+        return c.end - c.first > c.bytes || allocation.second >= c.bytes + (2ULL << 20);
+    });
+}
 
 struct Plan {
     bool ok{false};
@@ -747,9 +1166,77 @@ struct Plan {
     // The pool is behind the HBM cache: claims look the page up in the
     // cache tag array (fast_settle_cache.hpp).
     bool cache{false};
+    // Claims count each launch's pages per stack: every pool of several
+    // stacks, whether or not the stacks carry native traffic too.
+    bool striped{false};
     // (first page, page count) of every registered range, by first page.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> registered;
 };
+
+// Pages [first, first + pages) of the hull hold the logical pages from
+// 'logical' on (media logical address / page bytes, arch_pool.hpp).
+struct DirectorySpan {
+    std::uint64_t first;
+    std::uint64_t pages;
+    std::uint64_t logical;
+    bool operator==(const DirectorySpan&) const = default;
+};
+// The directory's contents before any fill: one span per range. Empty when a
+// logical page number does not fit a directory word.
+inline std::vector<DirectorySpan> directory_spans(const Plan& plan, const RangeSpan* ranges,
+                                                  std::size_t count)
+{
+    std::vector<DirectorySpan> spans;
+    const std::uint64_t page = 1ULL << plan.shift;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& r = ranges[i];
+        const auto first = (r.base - plan.begin) >> plan.shift;
+        const auto last = (r.base + r.length - 1 - plan.begin) >> plan.shift;
+        const DirectorySpan s{first, last - first + 1, r.file_offset / page};
+        if (s.logical + s.pages >= arch::kDirectoryPageMask) return {};
+        spans.push_back(s);
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const DirectorySpan& a, const DirectorySpan& b) { return a.first < b.first; });
+    return spans;
+}
+inline std::vector<std::uint64_t> directory_image(const DirectorySpan& span, std::uint32_t stacks)
+{
+    std::vector<std::uint64_t> words(span.pages);
+    for (std::uint64_t i = 0; i < span.pages; ++i) {
+        const auto logical = span.logical + i;
+        words[i] = arch::directory_word(logical, static_cast<std::uint32_t>(logical % (stacks ? stacks : 1)));
+    }
+    return words;
+}
+// Moves the cache's contents to a directory laid out differently (a new hull
+// or new file offsets): each tag finds its page's new word, which takes the
+// tag's way, or loses its word when the page is no longer registered. words:
+// the image of every span, in the order of spans. A page found this way is
+// installed; its fill time is still in the tag.
+inline void rebind_directory(const arch::TagArrayDesc& cache, std::vector<arch::TagEntry>& entries,
+                             const std::vector<DirectorySpan>& spans,
+                             std::vector<std::vector<std::uint64_t>>& words)
+{
+    std::vector<std::pair<std::uint64_t, std::size_t>> by_logical;  // (first logical page, span)
+    for (std::size_t i = 0; i < spans.size(); ++i) by_logical.emplace_back(spans[i].logical, i);
+    std::sort(by_logical.begin(), by_logical.end());
+    for (std::size_t e = 0; e < entries.size(); ++e) {
+        auto& tag = entries[e].tag;
+        if (tag == 0) continue;
+        const auto page = arch::tag_page(tag);
+        tag = (page + 1) & arch::kDirectoryPageMask;
+        auto it = std::upper_bound(by_logical.begin(), by_logical.end(),
+                                   std::pair{page, SIZE_MAX});
+        if (it == by_logical.begin()) continue;
+        const auto& s = spans[(--it)->second];
+        if (page - s.logical >= s.pages) continue;
+        const auto at = page - s.logical;
+        words[it->second][at] |= arch::kDirectoryInstalled | arch::kDirectoryReferenced |
+                                 (static_cast<std::uint64_t>(e % cache.ways) << arch::kDirectoryWayShift);
+        tag = arch::directory_tag(page, s.first + at);
+    }
+}
 
 // accept_capacity: the context serves capacity ranges on the FAST path
 // (include/hbfsim/fast_capacity.hpp); their pages are planned like timing
@@ -826,6 +1313,8 @@ inline Plan plan_page_states(const RangeSpan* ranges, std::size_t count,
     plan.ok = true;
     plan.cache = (table.flags & arch::kTableCacheEnabled) != 0 &&
                  (table.pools[plan.pool].flags & arch::kPoolHbmCached) != 0;
+    // FAST capacity has no claim for several stacks: it keeps the even split.
+    plan.striped = table.pools[plan.pool].stacks > 1 && !accept_capacity;
     plan.begin = begin;
     plan.pages = pages;
     plan.shift = shift;
@@ -945,12 +1434,157 @@ inline bool describe(Descriptor& out, const Plan& plan,
                            pool.link_bandwidth_bytes_per_s),
                         time_scale)
             : 0;
-    d.interleaved = (pool.flags & arch::kPoolInterleaved) != 0;
+    d.interleaved = plan.striped ? 1U : 0U;
+    d.sense_ns = sat_mul64(service.latency_ns, time_scale);
+    d.time_scale = time_scale;
     // Interleaved wait claims already reserve the selected stack's queue.
     d.consume_view = d.interleaved ? consume_view(d) & 0xffffffffULL : consume_view(d);
     d.cache = descriptor_cache_word(plan.cache, plan.pool);
     out = d;
     return true;
+}
+
+// log2 of the words of a queue whose server moves one page in page_ps: as many
+// as keep a word's turn within kWaitLongestTurnPs, at most 1 << most.
+constexpr std::uint32_t wait_word_shift(std::uint64_t page_ps, std::uint32_t most) noexcept
+{
+    std::uint32_t shift = 0;
+    while (shift < most && page_ps <= (kWaitLongestTurnPs >> (shift + 1))) ++shift;
+    return shift;
+}
+
+// Costs of single requests to memory that the L2 cache does not keep, from the
+// profile's points (RequestBandwidth). The n-th read of a page in a launch
+// takes repeat[n]: n reads together take n times the profile's slowdown at n.
+inline void wait_read_costs(WaitView& v, const RequestBandwidth& t, std::uint64_t pool_ps, std::uint64_t link_ps,
+                            std::uint32_t stacks) noexcept
+{
+    const auto word = [](unsigned __int128 value) {
+        return static_cast<std::uint32_t>(value > 0xffffffU ? 0xffffffU : value);
+    };
+    for (std::uint32_t i = 0; i < 33; ++i) {
+        const std::uint64_t bytes = std::uint64_t{i} * 4;
+        const auto media = request_stack_ps(t, bytes, pool_ps) / (stacks == 0 ? 1 : stacks);
+        const unsigned __int128 page = media > link_ps ? media : link_ps;
+        v.read_cost[i] = word((page * bytes * 256 / 1000 + (1ULL << v.page_shift) / 2) >> v.page_shift);
+    }
+    const auto together = [&](std::uint32_t n) -> std::uint64_t {
+        std::uint32_t k = 0;
+        while (k < 4 && n >= (2U << k)) ++k;
+        const auto at = [&](std::uint32_t i) -> std::uint64_t {
+            return t.repeat_milli[i] != 0 ? t.repeat_milli[i] : 1000;
+        };
+        const std::uint64_t base = 1ULL << k;
+        const auto milli = k == 4 ? at(4) * base : at(k) * (2 * base - n) + at(k + 1) * (n - base);
+        return milli * 256 * n / (base * 1000);
+    };
+    for (std::uint32_t n = 1; n < 17; ++n) {
+        const auto sum = together(n), before = n == 1 ? 0 : together(n - 1);
+        v.read_repeat[n] = static_cast<std::uint32_t>(sum > before ? sum - before : 0);
+    }
+}
+
+// What the view needs beyond the descriptor.
+struct WaitRun {
+    std::uint64_t area{0};
+    std::uint64_t timing{0};
+    bool zero_injected{false};
+    bool latency_table{false};
+    const arch::TagArrayDesc* cache{nullptr};     // of a pool behind the HBM cache
+    const RequestBandwidth* requests{nullptr};    // the settle area's table
+    bool queued{true};  // false: the transfers moved earlier (fast_flash.hpp, lead_ns)
+    bool banks{false};  // pages of one bank wait for each other
+    bool shared{false};  // the pool's link is shared with other clients
+    bool hbm_pages{false};  // kernels may read a tensor's pages in HBM and in the pool together
+};
+
+// The pool's banks, a power of two; 0: more than the settle area keeps, a pool
+// that no such device could be.
+constexpr std::uint32_t pool_banks(const Descriptor& d) noexcept
+{
+    const std::uint64_t stacks = d.stacks == 0 ? 1 : d.stacks;
+    if (d.stack_transfer_ps == 0) return 0;
+    const auto reads = (static_cast<unsigned __int128>(d.sense_ns) * 1000 + d.stack_transfer_ps) * stacks /
+                       d.stack_transfer_ps;
+    std::uint64_t banks = kCubeBanks;
+    while (banks < reads && banks <= kBankTails) banks *= 2;
+    return banks > kBankTails ? 0 : static_cast<std::uint32_t>(banks);
+}
+
+// The in-kernel wait's view of a described run. An empty view, on which a
+// kernel built for the wait traps, stands for a run it does not cover.
+inline WaitView wait_view(const Descriptor& d, const WaitRun& run) noexcept
+{
+    WaitView v{};
+    const bool cached = (d.cache & kDescriptorCacheOn) != 0;
+    const bool reads = run.requests != nullptr && run.requests->every_read != 0;
+    if (d.magic != kDescriptorMagic || (cached && (run.cache == nullptr || d.directory == 0)) ||
+        (d.interleaved != 0 && d.directory == 0) || (reads && (cached || d.interleaved != 0))) {
+        return v;
+    }
+    const auto word = [](unsigned __int128 value) {
+        return static_cast<std::uint32_t>(value > 0x7fffffffU ? 0x7fffffffU : value);
+    };
+    const std::uint32_t stacks = d.stacks == 0 ? 1 : d.stacks;
+    v.states = d.page_states;
+    v.first_page = static_cast<std::uint32_t>(d.hull_begin >> d.page_shift);
+    v.pages = static_cast<std::uint32_t>(d.hull_pages > 0xffffffffU ? 0xffffffffU : d.hull_pages);
+    v.service = word((static_cast<unsigned __int128>(d.sense_ns) + d.link_rtt_ns + (1U << kReadyUnitShift) / 2) >>
+                     kReadyUnitShift);
+    v.transfer = word(d.page_service_ns - d.sense_ns - d.link_rtt_ns);
+    v.page_shift = d.page_shift;
+    // One page on all stacks together, or on the link if that is slower.
+    const unsigned __int128 media = d.stack_transfer_ps;
+    const unsigned __int128 pool = std::max(media, static_cast<unsigned __int128>(d.link_transfer_ps) * stacks);
+    const auto turn = [&](unsigned __int128 ps, std::uint32_t over, std::uint32_t shift) {
+        return word(((ps << shift << kWaitQueueShift) + 500ULL * over) / (1000ULL * over));
+    };
+    v.word_shift = wait_word_shift(static_cast<std::uint64_t>(pool / stacks), std::countr_zero(kWaitChannels));
+    v.word_mask = (1U << v.word_shift) - 1;
+    if (run.queued) v.turn = turn(pool, stacks, v.word_shift);
+    if (d.interleaved != 0) {
+        std::uint32_t most = 0;
+        while ((stacks << (most + 1)) <= kWaitChannels) ++most;
+        v.stack_shift = wait_word_shift(d.stack_transfer_ps, most);
+        v.stack_mask = (1U << v.stack_shift) - 1;
+        // A link slower than one stack hides every imbalance between them.
+        if (run.queued && d.link_transfer_ps < d.stack_transfer_ps) v.stack_turn = turn(media, 1, v.stack_shift);
+        if (v.stack_turn != 0) v.needs |= kWaitNeedsStacks;
+    }
+    if (cached) {
+        v.needs |= kWaitNeedsCache;
+        v.cache_sets = run.cache->sets_address;
+        v.cache_entries = run.cache->entries_address;
+        v.cache_set_count = run.cache->sets;
+        v.cache_ways = run.cache->ways;
+    }
+    v.directory = d.directory;
+    if (reads) {
+        v.needs |= kWaitNeedsReads;
+        wait_read_costs(v, *run.requests, d.stack_transfer_ps, d.link_transfer_ps, stacks);
+    }
+    if (const auto banks = run.banks && run.queued && !reads ? pool_banks(d) : 0U; banks != 0) {
+        constexpr auto unit = 1U << kWaitQueueShift;
+        v.needs |= kWaitNeedsBanks;
+        v.bank_mask = banks - 1;
+        v.bank_hold = static_cast<std::int32_t>(word(d.stack_transfer_ps * unit / 1000)) -
+                      static_cast<std::int32_t>(word(static_cast<unsigned __int128>(d.link_rtt_ns) * unit));
+        v.bank_leave = word(static_cast<unsigned __int128>(d.page_service_ns - d.sense_ns - d.link_rtt_ns) * unit);
+    }
+    if (run.shared) {
+        v.needs |= kWaitNeedsLink;
+        v.shared = 1;
+    }
+    v.early_turn = run.hbm_pages ? 0U : 1U;
+    v.table = run.latency_table ? 1U : 0U;
+    // Accumulate records without waiting; an in-kernel wait has no other record.
+    const bool waits = !run.zero_injected && d.mode == static_cast<std::uint32_t>(Mode::Apply);
+    v.zero_injected = waits ? 0U : 1U;
+    v.take = waits ? ~0U : 0U;
+    v.area = run.area;
+    v.timing = run.timing;
+    v.generation = d.generation;
+    return v;
 }
 
 #endif

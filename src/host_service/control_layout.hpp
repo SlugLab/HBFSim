@@ -1,5 +1,6 @@
 #pragma once
 
+#include <hbfsim/launch_pages.hpp>
 #include <hbfsim/control_flags.hpp>
 #include <hbfsim/protocol.hpp>
 
@@ -164,10 +165,10 @@ static_assert(sizeof(DeviceTimingState) == 128);
 
 // Device-only bookkeeping for critical_wait_ns, allocated right after the
 // DeviceTimingState. A warp's cumulative wait is kept in the slot of the
-// hardware warp slot it occupies (%smid x %warpid), tagged with the launch
-// (%gridid) and the warp's index in its grid; launch_max holds, per
-// launch (gridid modulo kWaitTrackLaunchSlots), the largest cumulative wait
-// seen so far, packed as (gridid tag << 40 | nanoseconds).
+// hardware warp slot it occupies (%smid x %warpid), tagged with the launch's
+// number (graph_launches.hpp) and the warp's index in its grid; launch_max holds,
+// per launch (number modulo kWaitTrackLaunchSlots), the largest cumulative wait
+// seen so far, packed as (number tag << 40 | nanoseconds).
 inline constexpr std::uint32_t kWaitTrackWarpsPerSm = 64;
 inline constexpr std::uint32_t kWaitTrackSms = 256;
 inline constexpr std::uint32_t kWaitTrackWarpSlots =
@@ -220,7 +221,8 @@ struct alignas(64) ControlSnapshot {
     SharedRangeRecord ranges[kRangeCapacity];
 };
 inline constexpr std::uint32_t kDeviceStateBytes =
-    sizeof(DeviceTimingState) + sizeof(DeviceWaitTrack) + sizeof(ControlSnapshot);
+    sizeof(DeviceTimingState) + sizeof(DeviceWaitTrack) + sizeof(ControlSnapshot) +
+    sizeof(hbfsim::launch_pages::Table);  // last: per-launch pages of the host service
 
 template <typename T>
 struct alignas(64) SharedRingSlot {

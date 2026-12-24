@@ -20,7 +20,7 @@ int failures = 0;
 // to_json at 915614f).
 std::string reference_line(const hbfsim::GateDecision& decision)
 {
-    const nlohmann::json object = {
+    nlohmann::json object = {
         {"allowed", decision.allowed},
         {"module_id", decision.module_id},
         {"kernel", decision.kernel},
@@ -38,6 +38,11 @@ std::string reference_line(const hbfsim::GateDecision& decision)
          decision.requires_instrumented_execution},
         {"opaque_unmodeled", decision.opaque_unmodeled},
     };
+    if (!decision.graph.empty()) {
+        object["graph"] = decision.graph;
+        object["graph_kernels"] = decision.graph_kernels;
+        object["graph_modeled"] = decision.graph_modeled;
+    }
     return object.dump() + '\n';
 }
 
@@ -73,6 +78,11 @@ int main()
     modeled.modeled = true;
     modeled.requires_instrumented_execution = true;
     expect_same(modeled, "modeled decision");
+    auto graph = modeled;
+    graph.graph = "launch";
+    graph.graph_kernels = 972;
+    graph.graph_modeled = 96;
+    expect_same(graph, "launch of a graph");
 
     hbfsim::GateDecision denied;
     denied.allowed = false;

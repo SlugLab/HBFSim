@@ -164,7 +164,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-rm -f -- "$HBFSIM_COVERAGE_PATH" "$HBFSIM_PASS_MANIFEST_PATH"
+rm -f -- "$HBFSIM_COVERAGE_PATH" "$HBFSIM_COVERAGE_PATH".queue-* "$HBFSIM_PASS_MANIFEST_PATH"
 if [[ -n ${HBFSIM_PRESTAGED_PASS_MANIFEST_PATH:-} ]]; then
     if [[ $HBFSIM_PRESTAGED_PASS_MANIFEST_PATH != /* ||
           ! -r $HBFSIM_PRESTAGED_PASS_MANIFEST_PATH ]]; then
@@ -215,6 +215,10 @@ set -e
 # launch gate. Restore the caller's preload before validation and cleanup so
 # wrapper-owned Python/rm/kill processes do not recursively bootstrap bpftime.
 export LD_PRELOAD="$original_preload"
+# Launch records a killed target left in its queue belong to the report too.
+if compgen -G "$HBFSIM_COVERAGE_PATH.queue-*" > /dev/null; then
+    python3 "$HBFSIM_ROOT/scripts/recover_coverage.py" "$HBFSIM_COVERAGE_PATH" || true
+fi
 if (( status != 0 )); then
     exit "$status"
 fi

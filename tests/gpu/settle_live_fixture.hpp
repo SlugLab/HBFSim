@@ -7,9 +7,11 @@
 #include "../../src/cuda_runtime/device/hbf_device.cuh"
 #include <hbfsim/arch_pool.hpp>
 #include <hbfsim/control_flags.hpp>
+#include <hbfsim/device_cc.hpp>
 #include <hbfsim/fast_latency.hpp>
 #include <hbfsim/fast_settle.hpp>
 #include <cuda.h>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -121,8 +124,24 @@ struct Fixture {
     // settle wait's safety cap (0 = none) that configure() writes.
     std::uint64_t request_timeout_ns{30'000'000'000ULL};
     std::uint64_t wait_cap_ns{0};
+    bool latency_table{false};  // the last configure() gave per-class latencies
     fl::Publisher publisher;
     AreaTableWriter writer;
+
+    // Flash effects (hbfsim/fast_flash.hpp) of the configuration configure()
+    // wrote last; page_latency and trace are device arrays or 0.
+    hbfsim::fast_flash::State set_flash(const hbfsim::fast_flash::Config& c, CUdeviceptr page_latency,
+                                        CUdeviceptr trace)
+    {
+        namespace ff = hbfsim::fast_flash;
+        if (!ff::valid(c)) throw std::runtime_error("flash configuration");
+        auto image = std::make_unique<ff::State>();
+        fs::Descriptor d{};
+        ck(cuMemcpyDtoH(&d, area, sizeof(d)), "read descriptor");
+        ff::fill(*image, c, page_latency, trace, d.stack_transfer_ps);
+        ck(cuMemcpyHtoD(area + offsetof(fs::Area, flash), image.get(), sizeof(*image)), "write flash");
+        return *image;
+    }
 
     // Publishes a new latency table while the configuration stays (as the
     // runtime's updater does between launches).
@@ -160,15 +179,25 @@ struct Fixture {
     std::uint32_t cache_sets{0}, cache_ways{0};
     CUdeviceptr cache_tags{};
     std::uint64_t cache_tags_bytes{0};
+    CUdeviceptr directory{};
+    std::vector<std::uint64_t> directory_image;  // its words before any fill
+    // Extra reverse mappings for eviction targets outside the active layer.
+    std::uint64_t directory_capacity{0};
     // cache_module: build the settle module with the cache claim
     // (TransformRequest::fast_cache).
     explicit Fixture(const std::string& ptx, bool consume = false, bool slack = false,
                      const std::string& l2_priority = {}, bool with_refetch = false,
                      bool request_bytes = false, bool cache_module = false,
-                     bool interleaved = false)
-        : refetch(with_refetch)
+                     bool interleaved = false, bool every_read = false, bool flash = false)
+        : Fixture(build_request(ptx, consume, slack, l2_priority, with_refetch, request_bytes,
+                                cache_module, interleaved, every_read, flash))
     {
-        ck(cuModuleLoadData(&native, ptx.c_str()), "load native PTX");
+    }
+    static hbfsim::ptx::TransformRequest build_request(
+        const std::string& ptx, bool consume, bool slack, const std::string& l2_priority = {},
+        bool with_refetch = false, bool request_bytes = false, bool cache_module = false,
+        bool interleaved = false, bool every_read = false, bool flash = false)
+    {
         hbfsim::ptx::TransformRequest request{};
         request.full_ptx = ptx;
         request.fast_settle = true;
@@ -179,15 +208,65 @@ struct Fixture {
         request.request_bytes = request_bytes;
         request.fast_cache = cache_module;
         request.fast_interleaved = interleaved;
+        request.fast_every_read = every_read;
+        request.fast_flash = flash;
+        request.fast_block_frequency = hbfsim::fast_impl::block_frequency_from_environment();
 #if defined(HBFSIM_SETTLE_LIVE_PTXAS)
         request.ptxas = HBFSIM_SETTLE_LIVE_PTXAS;
 #endif
+        return request;
+    }
+    // A caller-made request. own_data: allocate and fill the data array.
+    std::string transformed;
+    bool borrowed{false};  // data belongs to the caller
+    bool waits{false};     // the module has the in-kernel wait (fast_wait)
+    std::string refusal;   // why it has not the mode that was asked for
+    // The in-kernel wait. cache, stacks: as the pool needs; uncached: every load
+    // is a request (pool key l2_cached false; configure() with request_table).
+    struct WaitOptions {
+        bool cache{false};
+        bool stacks{false};
+        bool uncached{false};
+        bool flash{false};
+        bool banks{false};
+    };
+    static hbfsim::ptx::TransformRequest wait_request(const std::string& ptx, const WaitOptions& options)
+    {
+        auto request = build_request(ptx, false, false, {}, false, false, options.cache, options.stacks, false,
+                                     options.flash);
+        request.fast_wait = true;
+        request.fast_access_count = true;
+        request.fast_uncached = options.uncached;
+        request.fast_banks = options.banks;
+        return request;
+    }
+    static hbfsim::ptx::TransformRequest wait_request(const std::string& ptx) { return wait_request(ptx, {}); }
+    explicit Fixture(const hbfsim::ptx::TransformRequest& request, bool own_data = true,
+                     unsigned register_cap = 0)
+        : refetch(request.fast_refetch), borrowed(!own_data)
+    {
+        ck(cuModuleLoadData(&native, request.full_ptx.c_str()), "load native PTX");
         const auto result = hbfsim::ptx::transform_ptx(request);
         if (!result.modified) throw std::runtime_error("pass did not modify the module");
+        transformed = result.output_ptx;
+        // Optional single-kernel control. Keep the transformed instructions
+        // identical while changing the register bound passed to the driver.
+        if (register_cap) {
+            const std::string marker = ".maxnreg ";
+            auto at = transformed.find(marker);
+            if (at == std::string::npos || transformed.find(marker, at + 1) != std::string::npos)
+                throw std::runtime_error("expected one PTX register bound");
+            at += marker.size();
+            const auto end = transformed.find_first_not_of("0123456789", at);
+            if (end == at || end == std::string::npos) throw std::runtime_error("invalid PTX register bound");
+            transformed.replace(at, end - at, std::to_string(register_cap));
+        }
+        waits = result.wait_mode == "wait";
+        refusal = result.consume_refusal;
         char log[16384] = {};
         CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
         void* values[] = {log, reinterpret_cast<void*>(sizeof(log))};
-        const auto status = cuModuleLoadDataEx(&settled, result.output_ptx.c_str(), 2, options, values);
+        const auto status = cuModuleLoadDataEx(&settled, transformed.c_str(), 2, options, values);
         if (status != CUDA_SUCCESS) {
             std::fprintf(stderr, "%s\n", log);
             ck(status, "load settle PTX");
@@ -196,6 +275,7 @@ struct Fixture {
         ck(cuMemAlloc(&state, hbfsim::device::kDeviceStateBytes), "alloc state");
         ck(cuMemAlloc(&table, sizeof(hbfsim::arch::ArchPoolTable)), "alloc table");
         ck(cuMemAlloc(&area, sizeof(fs::Area)), "alloc area");
+        if (!own_data) return;
         ck(cuMemAlloc(&data, std::size_t{kAllocatedPages} * kPage), "alloc data");
         ck(cuMemAlloc(&out, out_threads * sizeof(unsigned)), "alloc out");
         std::vector<std::uint32_t> pattern(std::size_t{kAllocatedPages} * kPage / 4);
@@ -205,7 +285,7 @@ struct Fixture {
     }
     ~Fixture()
     {
-        for (auto p : {out, data, states, area, table, state, control, owners, cache_tags})
+        for (auto p : {out, borrowed ? CUdeviceptr{0} : data, states, area, table, state, control, owners, cache_tags, directory})
             if (p) cuMemFree(p);
         if (settled) cuModuleUnload(settled);
         if (native) cuModuleUnload(native);
@@ -303,7 +383,7 @@ struct Fixture {
             r.mode = 1;
             r.permissions = 1;
             r.page_bytes = kPage;
-            spans.push_back({r.base, r.length, r.mode, r.page_bytes, r.reserved1});
+            spans.push_back({r.base, r.length, r.mode, r.page_bytes, r.reserved1, r.file_offset});
         }
         ck(cuMemcpyHtoD(control, bytes.data(), bytes.size()), "write control");
 
@@ -311,13 +391,13 @@ struct Fixture {
         if (!plan.ok) throw std::runtime_error(std::string("plan: ") + plan.reason);
         if (plan.pages > states_capacity) {
             if (states) cuMemFree(states);
-            ck(cuMemAlloc(&states, plan.pages * 4), "alloc states");
+            ck(cuMemAlloc(&states, plan.pages * sizeof(fs::PageState)), "alloc states");
             states_capacity = plan.pages;
         }
-        std::vector<std::uint32_t> image(plan.pages, fs::kNever);
+        std::vector<fs::PageState> image(plan.pages, fs::PageState{fs::kNever, fs::kNever});
         for (const auto& [first, n] : plan.registered)
-            for (std::uint64_t p = first; p < first + n; ++p) image[p] = 0;
-        ck(cuMemcpyHtoD(states, image.data(), image.size() * 4), "write states");
+            for (std::uint64_t p = first; p < first + n; ++p) image[p] = {};
+        ck(cuMemcpyHtoD(states, image.data(), image.size() * sizeof(image[0])), "write states");
         fs::Descriptor d{};
         CUdevice device{};
         int sms = 0, sm_threads = 0, sm_blocks = 0, sm_smem = 0, block_reserved = 0, sm_regs = 0;
@@ -338,6 +418,21 @@ struct Fixture {
             throw std::runtime_error("describe");
         d.wait_cap_ns = wait_cap_ns;
         d.arch_table = table;
+        // Page directory, as the runtime builds it (context.cpp).
+        directory_image.clear();
+        if (plan.cache || plan.striped) {
+            directory_image.assign(std::max(plan.pages, directory_capacity), 0);
+            for (const auto& span : fs::directory_spans(plan, spans.data(), spans.size())) {
+                const auto words = fs::directory_image(span, t.pools[0].stacks);
+                std::copy(words.begin(), words.end(), directory_image.begin() + span.first);
+            }
+            if (directory) cuMemFree(directory);
+            ck(cuMemAlloc(&directory, directory_image.size() * 8), "alloc directory");
+            ck(cuMemcpyHtoD(directory, directory_image.data(), directory_image.size() * 8), "write directory");
+            t.directory = {directory, plan.begin, plan.pages, plan.shift, 0};
+            ck(cuMemcpyHtoD(table, &t, sizeof(t)), "write table directory");
+            d.directory = directory;
+        }
         fs::RefetchTable refetch_table{};
         if (refetch) {
             if (owners) cuMemFree(owners);
@@ -392,10 +487,87 @@ struct Fixture {
         accounting.enabled = 1;
         accounting.request_epoch = 1;
         put(settled, "__hbfsim_access_accounting_config", accounting);
+        latency_table = !latency.read_latency_ns.empty();
+        last_table = t;
+        last_plan = plan;
+        last_descriptor = d;
+        hbm_pages = false;
+        publish_view(zero);
         // Drop the helper's cached timing-state pointer.
         const unsigned long long cache[3] = {0, 0, 0};
         put(settled, "__hbfsim_device_state_cache", cache);
         return d;
+    }
+
+    // What the last configure() wrote.
+    hbfsim::arch::ArchPoolTable last_table{};
+    fs::Plan last_plan{};
+    fs::Descriptor last_descriptor{};
+    bool queued{true};  // false: the transfers moved earlier (fast_flash.hpp, lead_ns)
+    bool banks{false};  // pages of one bank wait for each other (request.fast_banks)
+    std::uint32_t bank_count{0};  // banks (a power of two) instead of the pool's own number; 0: the pool's
+    bool shared{false};  // the pool's link has other clients (request.fast_shared_link)
+    bool hbm_pages{false};  // place_in_hbm() since the last configure()
+    bool zero_view{false};  // the published view's
+
+    void publish_view(bool zero)
+    {
+        zero_view = zero;
+        auto view =
+            fs::wait_view(last_descriptor, {.area = area,
+                                            .timing = state,
+                                            .zero_injected = zero,
+                                            .latency_table = latency_table,
+                                            .cache = &last_table.cache,
+                                            .requests = &request_table,
+                                            .queued = queued,
+                                            .banks = banks,
+                                            .shared = shared,
+                                            .hbm_pages = hbm_pages});
+        if (bank_count != 0 && view.bank_mask != 0) view.bank_mask = bank_count - 1;
+        put(settled, fs::kWaitViewSymbol, view);
+    }
+
+    // Changes latency, bandwidth (also of the link, if the pool has one) and
+    // the wait flag of a configured fixture. The HBM cache keeps its pages.
+    void retune(fs::Descriptor& d, const Pool& pool, bool zero)
+    {
+        auto& t = last_table;
+        auto& params = t.pools[0];
+        params.read_latency_ns = pool.latency_ns;
+        params.bandwidth_bytes_per_s = pool.bandwidth;
+        if (pool.link_bandwidth != 0) {
+            params.link_rtt_ns = pool.link_rtt_ns;
+            params.link_bandwidth_bytes_per_s = pool.link_bandwidth;
+        }
+        ck(cuMemcpyHtoD(table + offsetof(hbfsim::arch::ArchPoolTable, pools), &params, sizeof(params)), "write pool");
+        const auto& plan = last_plan;
+        const fs::DeviceLimits limits{d.sm_count, d.max_threads_per_sm, d.max_blocks_per_sm,
+                                      d.max_smem_per_sm, d.reserved_smem_per_block, d.max_regs_per_sm};
+        fs::Descriptor next{};
+        if (!fs::describe(next, plan, t, 1, d.request_timeout_ns, static_cast<fs::Mode>(d.mode),
+                          d.generation, d.page_states, limits))
+            throw std::runtime_error("describe");
+        next.arch_table = d.arch_table;
+        next.directory = d.directory;
+        pool_params = params;
+        ck(cuMemcpyHtoD(area, &next, sizeof(next)), "write descriptor");
+        d = last_descriptor = next;
+        publish({});
+        latency_table = false;
+        set_zero(zero);
+    }
+
+    // Whether launches from now on wait.
+    void set_zero(bool zero)
+    {
+        const std::uint32_t flags = zero ? hbfsim::control_flags::kZeroInjectedWait : 0U;
+        ck(cuMemcpyHtoD(control + offsetof(SharedControlHeader, reserved0), &flags, sizeof(flags)), "flags");
+        ck(cuMemcpyHtoD(state + sizeof(DeviceTimingState) + sizeof(hbfsim::device::DeviceWaitTrack) +
+                            offsetof(hbfsim::device::ControlSnapshot, header) +
+                            offsetof(SharedControlHeader, reserved0),
+                        &flags, sizeof(flags)), "snapshot flags");
+        publish_view(zero);
     }
 
     template <class T> void put(CUmodule module, const char* name, const T& value)
@@ -415,6 +587,7 @@ struct Fixture {
         ck(cuMemsetD32(out, 0, out_threads), "clear out");
         hbfsim::device::AccessAccountingCounters counters_before{};
         if (mode != RunMode::Native) counters_before = counters();
+        const auto waited_before = mode != RunMode::Native && waits ? waited() : fs::LaunchRecord{};
         CUevent begin{}, end{};
         ck(cuEventCreate(&begin, CU_EVENT_DEFAULT), "event");
         ck(cuEventCreate(&end, CU_EVENT_DEFAULT), "event");
@@ -440,6 +613,13 @@ struct Fixture {
                             area + offsetof(fs::Area, records) + index * sizeof(fs::LaunchRecord),
                             sizeof(fs::LaunchRecord)), "read record");
             ck(cuMemcpyDtoH(&result.state, state, sizeof(result.state)), "read state");
+            if (waits) {
+                // No launch record: the pages and the critical wait add up.
+                result.record = waited();
+                result.record.pages -= waited_before.pages;
+                result.record.delay_ns -= waited_before.delay_ns;
+                result.record.realized_ns -= waited_before.realized_ns;
+            }
             const auto after = counters();
             const auto* a = reinterpret_cast<const std::uint64_t*>(&after);
             const auto* b = reinterpret_cast<const std::uint64_t*>(&counters_before);
@@ -449,11 +629,99 @@ struct Fixture {
         return result;
     }
 
+    // Pages that the modeled system keeps in HBM: their reads are not charged,
+    // as for pages outside the registered ranges.
+    template <class Pages>
+    void place_in_hbm(const Pages& pages)
+    {
+        std::vector<fs::PageState> image(last_plan.pages);
+        ck(cuMemcpyDtoH(image.data(), states, image.size() * sizeof(image[0])), "read states");
+        for (const auto page : pages) image.at(page) = {fs::kNever, fs::kNever};
+        ck(cuMemcpyHtoD(states, image.data(), image.size() * sizeof(image[0])), "write states");
+        hbm_pages = true;
+        if (waits) publish_view(zero_view);
+    }
+
+    // The area's totals, with the pages that kernels with the in-kernel wait read.
+    fs::Totals totals()
+    {
+        fs::Totals t{};
+        ck(cuMemcpyDtoH(&t, area + offsetof(fs::Area, totals), sizeof(t)), "read totals");
+        t.pages += wait_counts()[fs::kWaitCountPages];
+        return t;
+    }
+
+    // Sums of the in-kernel wait so far: pages claimed, critical wait.
+    std::array<std::uint64_t, fs::kWaitCounts> wait_counts()
+    {
+        std::uint64_t pages[fs::kWaitSms][fs::kWaitCounts];
+        ck(cuMemcpyDtoH(pages, area + offsetof(fs::Area, wait_pages), sizeof(pages)), "read pages");
+        std::array<std::uint64_t, fs::kWaitCounts> sum{};
+        for (const auto& sm : pages)
+            for (std::size_t i = 0; i < sum.size(); ++i) sum[i] += sm[i];
+        return sum;
+    }
+    fs::LaunchRecord waited()
+    {
+        fs::Totals totals{};
+        ck(cuMemcpyDtoH(&totals, area + offsetof(fs::Area, totals), sizeof(totals)), "read totals");
+        fs::LaunchRecord sum{};
+        sum.pages = wait_counts()[fs::kWaitCountPages];
+        sum.delay_ns = totals.delay_ns;
+        sum.realized_ns = totals.realized_ns;
+        return sum;
+    }
+
+    // The HBM cache's tags and directory words.
+    struct CacheState {
+        std::vector<hbfsim::arch::TagSet> sets;
+        std::vector<hbfsim::arch::TagEntry> entries;
+        std::vector<std::uint64_t> words;
+    };
+    CacheState cache_state()
+    {
+        CacheState s;
+        s.sets.resize(cache_sets);
+        ck(cuMemcpyDtoH(s.sets.data(), cache_tags, s.sets.size() * sizeof(hbfsim::arch::TagSet)), "read sets");
+        s.entries.resize(std::size_t{cache_sets} * cache_ways);
+        s.words.resize(directory_image.size());
+        ck(cuMemcpyDtoH(s.entries.data(), cache_tags + std::uint64_t{cache_sets} * sizeof(hbfsim::arch::TagSet),
+                        s.entries.size() * sizeof(hbfsim::arch::TagEntry)), "read tags");
+        ck(cuMemcpyDtoH(s.words.data(), directory, s.words.size() * 8), "read directory");
+        return s;
+    }
+    // The cache as configure() leaves it.
+    void empty_cache()
+    {
+        const auto bytes = std::uint64_t{cache_sets} * sizeof(hbfsim::arch::TagSet) +
+                           std::uint64_t{cache_sets} * cache_ways * sizeof(hbfsim::arch::TagEntry);
+        ck(cuMemsetD8(cache_tags, 0, bytes), "clear cache tags");
+        ck(cuMemcpyHtoD(directory, directory_image.data(), directory_image.size() * 8), "write directory");
+    }
+    void put_cache_state(const CacheState& s)
+    {
+        ck(cuMemcpyHtoD(cache_tags, s.sets.data(), s.sets.size() * sizeof(hbfsim::arch::TagSet)), "write sets");
+        ck(cuMemcpyHtoD(cache_tags + std::uint64_t{cache_sets} * sizeof(hbfsim::arch::TagSet), s.entries.data(),
+                        s.entries.size() * sizeof(hbfsim::arch::TagEntry)), "write tags");
+        ck(cuMemcpyHtoD(directory, s.words.data(), s.words.size() * 8), "write directory");
+    }
+
     // The pool table's counters (cache hits, misses, requests, ...).
     hbfsim::arch::PoolCounters pool_counters()
     {
         hbfsim::arch::ArchPoolTable t{};
         ck(cuMemcpyDtoH(&t, table, sizeof(t)), "read table");
+        if (waits && cache_sets != 0) {
+            // Kernels with the in-kernel wait count in the settle area.
+            struct {
+                void add64(std::uint64_t* p, std::uint64_t v) const { *p += v; }
+            } plain;
+            const auto counts = wait_counts();
+            fs::account_cache_misses(plain, t, 0, counts[fs::kWaitCountPages]);
+            t.counters[0].cache_hits += counts[fs::kWaitCountHits];
+            t.counters[0].cache_inflight_hits += counts[fs::kWaitCountInflight];
+            t.counters[0].cache_evictions += counts[fs::kWaitCountEvictions];
+        }
         return t.counters[0];
     }
 
@@ -465,6 +733,10 @@ struct Fixture {
         ck(cuModuleGetGlobal(&pointer, &size, settled, "__hbfsim_access_accounting_counters"),
            "accounting counters");
         ck(cuMemcpyDtoH(&value, pointer, sizeof(value)), "read accounting");
+        std::vector<fs::AccessBySm> by_sm(fs::kWaitSms);
+        ck(cuModuleGetGlobal(&pointer, &size, settled, fs::kAccessBySmSymbol), "accesses by SM");
+        ck(cuMemcpyDtoH(by_sm.data(), pointer, by_sm.size() * sizeof(fs::AccessBySm)), "read accesses by SM");
+        for (const auto& sm : by_sm) fs::add_accesses(value, sm);
         return value;
     }
 };

@@ -175,6 +175,21 @@ int main()
     CHECK(!fi::prefilter_owns_fast_area(nullptr, fi::choose("helper", nullptr, true)));
     CHECK(!fi::prefilter_owns_fast_area("", fi::choose("helper", nullptr, true)));
     CHECK(!fi::prefilter_owns_fast_area("0", fi::choose("helper", nullptr, true)));
+    // HBFSIM_FAST_CONSUME: where page reads are charged.
+    const auto unset = fi::consume_choice(nullptr), empty = fi::consume_choice("");
+    CHECK(unset.wait && unset.automatic && !unset.consume && empty.wait && empty.automatic);
+    const auto wait = fi::consume_choice("wait"), one = fi::consume_choice("1");
+    CHECK(wait.wait && !wait.automatic && one.wait && !one.automatic);
+    const auto slack = fi::consume_choice("slack");
+    CHECK(slack.consume && slack.slack && !slack.wait);
+    const auto settle = fi::consume_choice("settle");
+    CHECK(!settle.consume && !settle.wait);
+    // The page size the in-kernel wait is built for.
+    unsetenv("HBFSIM_FAST_PROFILE");
+    CHECK(fi::page_shift_from_environment() == 12);
+    setenv("HBFSIM_FAST_PROFILE", "/nonexistent/profile.json", 1);
+    CHECK(fi::page_shift_from_environment() == 12);
+    unsetenv("HBFSIM_FAST_PROFILE");
     std::puts("fast_impl_choice: all checks passed");
     return 0;
 }

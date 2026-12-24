@@ -104,10 +104,14 @@ if(HBFSIM_ENABLE_CUDA AND BUILD_TESTING)
     add_dependencies(shared_pool_live_test settle_live_ptx)
     if(HBFSIM_GPU_LOCK)
         add_test(NAME shared_pool_live COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:shared_pool_live_test>")
+        add_test(NAME wait_shared_pool_live COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:shared_pool_live_test>" --wait)
+        add_test(NAME shared_pool_ask_live COMMAND flock "${HBFSIM_GPU_LOCK}" "$<TARGET_FILE:shared_pool_live_test>" --ask)
     else()
         add_test(NAME shared_pool_live COMMAND shared_pool_live_test)
+        add_test(NAME wait_shared_pool_live COMMAND shared_pool_live_test --wait)
+        add_test(NAME shared_pool_ask_live COMMAND shared_pool_live_test --ask)
     endif()
-    set_tests_properties(shared_pool_live PROPERTIES LABELS "tier-fast;gpu"
+    set_tests_properties(shared_pool_live wait_shared_pool_live shared_pool_ask_live PROPERTIES LABELS "tier-fast;gpu"
         SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 300)
 endif()
 

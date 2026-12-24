@@ -283,9 +283,24 @@ int main(int argc, char** argv)
                     "zero wait requires UCIe backend or FAST timing");
             }
 #if defined(HBFSIM_ENABLE_MQSIM_RUNTIME)
-        engine = std::make_unique<hbfsim::MqsimOnlineEngine>(profile);
+        // MQSim takes 1.5 s to build for a pool of one stack, 12 s for eight, and
+        // FAST sessions send it nothing. For them it is built at the first
+        // request that needs it (a capacity miss without HBFSIM_CAPACITY=1).
+        const auto media = [&engine, &profile]() -> hbfsim::MqsimOnlineEngine& {
+            if (!engine) engine = std::make_unique<hbfsim::MqsimOnlineEngine>(profile);
+            return *engine;
+        };
+        const char* capacity_declared = std::getenv("HBFSIM_CAPACITY");
+        const bool fast_only = control.header()->timing_model == HBFSIM_MODEL_FAST &&
+            !thermal_requested && programs == nullptr &&
+            (capacity_declared == nullptr || std::string_view{capacity_declared} != "1");
+        if (!fast_only) (void)media();
+        // It starts its objects at the first event (0.2 s for 8,192 banks):
+        // do it before the daemon reports ready, not inside the first request.
+        if (control.header()->timing_model != HBFSIM_MODEL_FAST)
+            (void)media().next_event_ns();
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
-        thermal = hbfsim::host_service::ThermalHook::from_environment(*engine);
+        if (engine) thermal = hbfsim::host_service::ThermalHook::from_environment(*engine);
 #endif
         hbfsim::host_service::atomic_store(
             control.header()->reserved0,
@@ -302,11 +317,11 @@ int main(int argc, char** argv)
                                          std::chrono::microseconds(50));
                                  }, true, programs);
                          },
-                         .submit = [&](const hbfsim::HbfRequest& request) {
+                         .submit = [&, media](const hbfsim::HbfRequest& request) {
                              auto scheduled = request;
                              scheduled.arrival_ns = std::max(
                                  scheduled.arrival_ns,
-                                 engine->current_time_ns());
+                                 media().current_time_ns());
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
                              if (thermal) {
                                  scheduled = thermal->before_submit(scheduled);
@@ -315,6 +330,7 @@ int main(int argc, char** argv)
                              engine->submit(scheduled);
                          },
                          .run_next_completion = [&] {
+                             if (!engine) return std::optional<hbfsim::HbfCompletion>{};
                              auto completion = engine->run_next_completion();
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
                              if (thermal) {

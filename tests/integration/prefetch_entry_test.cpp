@@ -168,9 +168,32 @@ int child()
     CHECK(function != nullptr && function != plain_function);
     const char* routed_name = fakeCudaLastFunctionName();
     CHECK(routed_name != nullptr && std::strcmp(routed_name, "__hbfsim_prefetch_routed_v1") == 0);
-    CHECK(launched_stream == stream && grid[1] == 1);
+    CHECK(launched_stream == stream && grid[0] == 1 && grid[1] == 1 && block[0] == 512);
     CHECK(arguments[0] == kRangeBegin + 8192 && arguments[1] == 4096);
-    const int prefetch_launches = 3;
+    // Two matrices of the same rows: one launch for both. Each lies in one
+    // registered range, and the second is either whole or absent.
+    using rows_type = int (*)(void*, std::size_t, void*, std::size_t, unsigned, const int*, unsigned,
+                              CUstream_st*);
+    auto two = reinterpret_cast<rows_type>(dlsym(RTLD_DEFAULT, "hbfsim_prefetch_rows_async"));
+    CHECK(two != nullptr);
+    if (!two) return 1;
+    auto* second = reinterpret_cast<void*>(kRangeBegin + 65536);
+    CHECK(two(inside, 4096, second, 0, 2, ids, 1, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(two(inside, 4096, nullptr, 4096, 2, ids, 1, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(two(inside, 4096, reinterpret_cast<void*>(kRangeEnd - 4096), 4096, 2, ids, 1, stream) ==
+          HBFSIM_PREFETCH_OUTSIDE_RANGE);
+    CHECK(two(inside, 4096, second, 8192, 2, ids, 1, stream) == HBFSIM_PREFETCH_OK);
+    CHECK(std::strcmp(fakeCudaLastFunctionName(), "__hbfsim_prefetch_routed_v1") == 0);
+    // Router scores instead of indices: the kernel picks each token's rows.
+    using best_type = int (*)(void*, std::size_t, void*, std::size_t, unsigned, const void*, unsigned,
+                              unsigned, CUstream_st*);
+    auto best = reinterpret_cast<best_type>(dlsym(RTLD_DEFAULT, "hbfsim_prefetch_best_rows_async"));
+    CHECK(best != nullptr);
+    if (!best) return 1;
+    CHECK(best(inside, 4096, second, 8192, 2, ids, 1, 0, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(best(inside, 4096, second, 8192, 2, ids, 1, 3, stream) == HBFSIM_PREFETCH_INVALID_ARGUMENT);
+    CHECK(best(inside, 4096, second, 8192, 2, ids, 1, 1, stream) == HBFSIM_PREFETCH_OK);
+    const int prefetch_launches = 5;
 #endif
 
     // After the owner retires, the module's alias is cleared and calls fail.

@@ -97,6 +97,9 @@ public:
             throw std::runtime_error("missing or non-private shared pool socket");
     }
 
+    // Whether another client may use the link. A broker does not say.
+    bool shared() const noexcept { return !local_ || local_->clients() > 1; }
+
     std::uint64_t reserve_launch(std::uint64_t elapsed, std::uint64_t pages) noexcept
     {
         if (local_) {

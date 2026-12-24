@@ -43,6 +43,9 @@ struct LoadedModule {
     std::uintptr_t function{0};
     std::uintptr_t clock{0};
     std::uintptr_t routed{0};
+    // Kernels that number the launches of CUDA graphs (graph_replay.hpp).
+    std::uintptr_t graph_number{0};
+    std::uintptr_t launch_id{0};
 };
 
 // One loaded prefetch module per CUDA context. An entry is dropped when the

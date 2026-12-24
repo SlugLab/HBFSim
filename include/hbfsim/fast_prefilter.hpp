@@ -16,7 +16,7 @@
 //
 // State: one device allocation per context, a Descriptor followed by one
 // 64-bit word per cell of 2^shift bytes over [lo, lo + cells << shift). A word
-// holds 0 (never marked), the epoch (%gridid + 1) of the last launch that
+// holds 0 (never marked), the epoch (launch number + 1) of the last launch that
 // marked it, or kCellNever (always call). Accesses outside the hull use
 // Descriptor::oob_epoch as their word. The host (context.cpp) rebuilds the
 // allocation whenever the range table changes and publishes its address in

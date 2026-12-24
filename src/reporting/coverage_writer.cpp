@@ -4,13 +4,16 @@
 #include <json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <string_view>
 #include <optional>
+#include <unordered_map>
 
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,7 +32,7 @@ namespace {
 
 nlohmann::json to_json(const GateDecision& decision)
 {
-    return {
+    nlohmann::json record = {
         {"allowed", decision.allowed},
         {"module_id", decision.module_id},
         {"kernel", decision.kernel},
@@ -47,7 +50,15 @@ nlohmann::json to_json(const GateDecision& decision)
          decision.requires_instrumented_execution},
         {"opaque_unmodeled", decision.opaque_unmodeled},
     };
+    if (!decision.graph.empty()) {
+        record["graph"] = decision.graph;
+        record["graph_kernels"] = decision.graph_kernels;
+        record["graph_modeled"] = decision.graph_modeled;
+    }
+    return record;
 }
+
+constexpr std::string_view kAddressPrefix = "{\"address\":";
 
 // Appends value as a JSON string the way nlohmann::json::dump() (default
 // arguments) writes it.  Returns false for a byte >= 0x80: those strings go
@@ -101,12 +112,20 @@ std::string coverage_record_line(const GateDecision& decision)
     out.reserve(256 + decision.module_id.size() + decision.kernel.size());
     const auto boolean = [&](bool value) { out += value ? "true" : "false"; };
     bool ascii = true;
-    out += "{\"address\":";
+    out += kAddressPrefix;
     append_json_unsigned(out, decision.address);
     out += ",\"allowed\":";
     boolean(decision.allowed);
     out += ",\"cubin_only\":";
     boolean(decision.cubin_only);
+    if (!decision.graph.empty()) {
+        out += ",\"graph\":";
+        ascii = ascii && append_json_string(out, decision.graph);
+        out += ",\"graph_kernels\":";
+        append_json_unsigned(out, decision.graph_kernels);
+        out += ",\"graph_modeled\":";
+        append_json_unsigned(out, decision.graph_modeled);
+    }
     out += ",\"inspected_parameters\":";
     append_json_unsigned(out, decision.inspected_parameters);
     out += ",\"kernel\":";
@@ -136,7 +155,47 @@ std::string coverage_record_line(const GateDecision& decision)
     return out;
 }
 
+std::string coverage_record_tail(const GateDecision& decision)
+{
+    const auto line = coverage_record_line(decision);
+    // Keys are in alphabetical order, so the address is always the first one.
+    return line.substr(line.find_first_not_of("0123456789",
+                                              kAddressPrefix.size()));
+}
+
 namespace {
+
+// Records of remembered decisions wait here for the flusher thread, which
+// writes them to the coverage file as text. The queue is a file next to the
+// coverage file, mapped shared: an entry is in that file once it is stored, so
+// it survives the process, however that ends. The file holds all that is
+// needed to write the text (scripts/recover_coverage.py does so after a
+// killed process) and is removed when the writer is destroyed.
+constexpr std::uint64_t kQueueMagic = 0x3151564f43464248ULL;  // "HBFCOVQ1"
+constexpr std::size_t kQueueEntries = 4096;
+constexpr std::size_t kQueueTexts = 16384;
+constexpr std::size_t kQueueTextBytes = 32 * 1024 * 1024;
+
+struct QueueEntry {
+    std::uint64_t text;     // index in Queue::texts
+    std::uint64_t address;
+};
+struct QueueText {
+    std::uint64_t offset;   // in Queue::bytes
+    std::uint64_t length;
+};
+struct Queue {
+    std::uint64_t magic;
+    std::uint64_t entry_count;   // kQueueEntries
+    std::uint64_t text_count;    // kQueueTexts
+    std::uint64_t reserved;
+    // Entries [written, stored) are waiting; entry i is entries[i % count].
+    alignas(64) std::atomic<std::uint64_t> stored;
+    alignas(64) std::atomic<std::uint64_t> written;
+    alignas(64) QueueEntry entries[kQueueEntries];
+    QueueText texts[kQueueTexts];
+    char bytes[kQueueTextBytes];  // sparse: only what is used takes space
+};
 
 }  // namespace
 
@@ -165,6 +224,23 @@ struct CoverageWriter::Buffer {
     // so that a slow fdatasync never holds up the decisions being appended.
     // While it does, the records it covers are no longer counted in records.
     bool syncing{false};
+    Queue* queue{nullptr};
+    int queue_fd{-1};
+    std::string queue_path;
+    bool queue_unusable{false};
+    // Increased when the queue is closed: ids of its texts are void.
+    std::uint64_t queue_generation{1};
+    std::size_t queued_texts{0};
+    std::size_t queued_text_bytes{0};
+    std::unordered_map<std::string, std::uint64_t> text_ids;
+    // Entries stored since the last fdatasync began.
+    bool unsynced{false};
+    // The flusher waits for work without a deadline: wake it for the next entry.
+    bool idle{false};
+    // The flusher is writing entries without holding the mutex. Until it is
+    // done nobody else writes to fd or changes it.
+    bool writing{false};
+    std::condition_variable* written{nullptr};
 };
 
 namespace {
@@ -231,18 +307,46 @@ void sync_fd_locked(CoverageWriter::Buffer& buffer)
     buffer.records = 0;
 }
 
-// fdatasync of the records written since the last one.
-void flush_locked(CoverageWriter::Buffer& buffer)
+void write_queued_locked(CoverageWriter::Buffer& buffer,
+                         std::unique_lock<std::mutex>& lock);
+
+// Writes the waiting entries, then fdatasync of the records written since the
+// last one.
+void flush_locked(CoverageWriter::Buffer& buffer,
+                  std::unique_lock<std::mutex>& lock)
 {
     if (buffer.failed) throw std::runtime_error(buffer.error);
+    write_queued_locked(buffer, lock);
     // Records handed to a background sync still in progress are covered too:
     // fdatasync of fd makes everything written to the file durable.
-    if (buffer.records == 0 && !buffer.syncing) return;
+    if (buffer.records == 0 && !buffer.unsynced && !buffer.syncing) return;
     try {
         sync_fd_locked(buffer);
+        buffer.unsynced = false;
     } catch (const std::exception& failure) {
         fail_permanently(buffer, failure);
     }
+}
+
+void wait_until_written(CoverageWriter::Buffer& buffer,
+                        std::unique_lock<std::mutex>& lock)
+{
+    while (buffer.writing) buffer.written->wait(lock);
+}
+
+// The text of the waiting entries up to stored.
+std::string queued_text(const Queue& queue, std::uint64_t stored)
+{
+    std::string text;
+    for (auto index = queue.written.load(std::memory_order_relaxed);
+         index != stored; ++index) {
+        const auto& entry = queue.entries[index % kQueueEntries];
+        const auto& tail = queue.texts[entry.text];
+        text += kAddressPrefix;
+        append_json_unsigned(text, entry.address);
+        text.append(queue.bytes + tail.offset, tail.length);
+    }
+    return text;
 }
 
 // Makes fd refer to the file now at the path. A file removed or replaced
@@ -259,7 +363,7 @@ void open_current_file_locked(CoverageWriter::Buffer& buffer)
             status.st_dev == buffer.device && status.st_ino == buffer.inode) {
             return;
         }
-        if (buffer.records != 0) {
+        if (buffer.records != 0 || buffer.unsynced) {
             try {
                 sync_fd_locked(buffer);
             } catch (const std::exception& failure) {
@@ -281,10 +385,10 @@ void open_current_file_locked(CoverageWriter::Buffer& buffer)
     buffer.inode = status.st_ino;
 }
 
-// One write(2) of one record under the file lock, as append_durable_line
-// does. Once it returns the record is in the file: it survives _exit, exec and
-// signals; only an OS crash before the next fdatasync can lose it.
-void write_record_locked(CoverageWriter::Buffer& buffer, const std::string& line)
+// One write(2) of whole records under the file lock, as append_durable_line
+// does. Once it returns they are in the file: they survive _exit, exec and
+// signals; only an OS crash before the next fdatasync can lose them.
+void append_text(CoverageWriter::Buffer& buffer, const std::string& line)
 {
     int status;
     do {
@@ -307,13 +411,120 @@ void write_record_locked(CoverageWriter::Buffer& buffer, const std::string& line
     if (error != 0) fail_io("append", buffer.path, error);
 }
 
+// Writes every waiting entry to the coverage file. The caller holds the mutex.
+void write_queued_locked(CoverageWriter::Buffer& buffer,
+                         std::unique_lock<std::mutex>& lock)
+{
+    wait_until_written(buffer, lock);
+    if (buffer.failed) throw std::runtime_error(buffer.error);
+    if (buffer.queue == nullptr) return;
+    auto& queue = *buffer.queue;
+    const auto stored = queue.stored.load(std::memory_order_relaxed);
+    if (queue.written.load(std::memory_order_relaxed) == stored) return;
+    try {
+        open_current_file_locked(buffer);
+        append_text(buffer, queued_text(queue, stored));
+    } catch (const std::exception& failure) {
+        fail_permanently(buffer, failure);
+    }
+    queue.written.store(stored, std::memory_order_release);
+}
+
+void open_queue_locked(CoverageWriter::Buffer& buffer) noexcept
+{
+    buffer.queue_unusable = true;
+    std::string path;
+    try {
+        path = buffer.path.string() + ".queue-" + std::to_string(::getpid());
+    } catch (...) {
+        return;
+    }
+    // A leftover of an earlier process with this number is not ours to use.
+    (void)::unlink(path.c_str());
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    // The entries are written for the whole run; their blocks are reserved,
+    // because storing to a page the disk has no room for raises SIGBUS. The
+    // texts are reserved as they are added.
+    void* mapping = MAP_FAILED;
+    if (::ftruncate(fd, sizeof(Queue)) == 0 &&
+        ::posix_fallocate(fd, 0, offsetof(Queue, bytes)) == 0)
+        mapping = ::mmap(nullptr, sizeof(Queue), PROT_READ | PROT_WRITE,
+                         MAP_SHARED, fd, 0);
+    if (mapping == MAP_FAILED) {
+        ::close(fd);
+        (void)::unlink(path.c_str());
+        return;
+    }
+    auto* queue = static_cast<Queue*>(mapping);
+    queue->entry_count = kQueueEntries;
+    queue->text_count = kQueueTexts;
+    queue->magic = kQueueMagic;
+    buffer.queue = queue;
+    buffer.queue_fd = fd;
+    buffer.queue_path = std::move(path);
+    buffer.queue_unusable = false;
+}
+
+void close_queue(CoverageWriter::Buffer& buffer, bool remove) noexcept
+{
+    if (buffer.queue == nullptr) return;
+    ::munmap(buffer.queue, sizeof(Queue));
+    ::close(buffer.queue_fd);
+    if (remove) (void)::unlink(buffer.queue_path.c_str());
+    buffer.queue = nullptr;
+    buffer.queue_fd = -1;
+    buffer.queued_texts = buffer.queued_text_bytes = 0;
+    buffer.text_ids.clear();
+    ++buffer.queue_generation;
+}
+
 void flusher_loop(CoverageWriter::Buffer* buffer)
 {
     std::unique_lock lock(buffer->mutex);
     auto* wake = buffer->wake;
     while (!buffer->stop) {
-        if (buffer->records == 0 || buffer->failed) {
+        const auto stored = buffer->queue == nullptr || buffer->failed
+            ? 0 : buffer->queue->stored.load(std::memory_order_acquire);
+        if (stored != 0 &&
+            stored != buffer->queue->written.load(std::memory_order_relaxed)) {
+            // Take what is there now as text, without holding up launches.
+            bool opened = true;
+            try {
+                open_current_file_locked(*buffer);
+            } catch (const std::exception& failure) {
+                buffer->failed = true;
+                buffer->error = std::string("coverage flush failed earlier: ") +
+                                failure.what();
+                std::cerr << "hbfsim coverage writer: " << failure.what() << '\n';
+                opened = false;
+            }
+            if (!opened) continue;
+            buffer->writing = true;
+            lock.unlock();
+            std::string error;
+            try {
+                append_text(*buffer, queued_text(*buffer->queue, stored));
+            } catch (const std::exception& failure) {
+                error = failure.what();
+            }
+            lock.lock();
+            buffer->writing = false;
+            if (error.empty()) {
+                buffer->queue->written.store(stored, std::memory_order_release);
+            } else if (!buffer->failed) {
+                // Sticky: the next decision is rejected.
+                buffer->failed = true;
+                buffer->error = "coverage flush failed earlier: " + error;
+                std::cerr << "hbfsim coverage writer: " << error << '\n';
+            }
+            buffer->written->notify_all();
+            if (!error.empty()) continue;
+        }
+        if ((buffer->records == 0 && !buffer->unsynced) || buffer->failed) {
+            buffer->idle = true;
             wake->wait(lock);
+            buffer->idle = false;
             continue;
         }
         const auto deadline = buffer->oldest + buffer->flush_interval;
@@ -326,7 +537,7 @@ void flusher_loop(CoverageWriter::Buffer* buffer)
         const int fd = buffer->fd >= 0 ? ::dup(buffer->fd) : -1;
         if (fd < 0) {
             try {
-                flush_locked(*buffer);
+                flush_locked(*buffer, lock);
             } catch (const std::exception& failure) {
                 // Sticky: the next decision is rejected.
                 std::cerr << "hbfsim coverage writer: " << failure.what() << '\n';
@@ -334,6 +545,12 @@ void flusher_loop(CoverageWriter::Buffer* buffer)
             continue;
         }
         buffer->records = 0;
+        // Entries that came in while the others were written wait for the
+        // next round.
+        buffer->unsynced = buffer->queue != nullptr &&
+                           buffer->queue->stored.load(std::memory_order_relaxed) !=
+                               buffer->queue->written.load(std::memory_order_relaxed);
+        if (buffer->unsynced) buffer->oldest = std::chrono::steady_clock::now();
         buffer->syncing = true;
         lock.unlock();
         int status;
@@ -363,6 +580,7 @@ void start_flusher_locked(CoverageWriter::Buffer& buffer) noexcept
     }
     try {
         if (buffer.wake == nullptr) buffer.wake = new std::condition_variable;
+        if (buffer.written == nullptr) buffer.written = new std::condition_variable;
         buffer.flusher = new std::thread(flusher_loop, &buffer);
     } catch (...) {
         // No thread: flushes still happen on append, denial, flush() and exit.
@@ -387,12 +605,13 @@ void prepare_fork() noexcept
     auto& registry = fork_registry();
     registry.mutex.lock();
     for (auto* buffer : registry.buffers) {
-        buffer->mutex.lock();
+        std::unique_lock lock(buffer->mutex);
         try {
-            flush_locked(*buffer);
+            flush_locked(*buffer, lock);
         } catch (const std::exception& failure) {
             std::cerr << "hbfsim coverage writer: " << failure.what() << '\n';
         }
+        lock.release();  // held until fork() has returned
     }
 }
 
@@ -410,9 +629,14 @@ void after_fork_child() noexcept
         // Records written before fork() belong to the parent, which
         // synchronizes them (prepare_fork already did).
         buffer->records = 0;
+        buffer->unsynced = false;
         buffer->syncing = false;
+        buffer->idle = false;
+        // The queue is the parent's; the child opens its own.
+        close_queue(*buffer, false);
         buffer->flusher = nullptr;  // the thread exists only in the parent
         buffer->wake = nullptr;
+        buffer->written = nullptr;
         buffer->mutex.unlock();
     }
     registry.mutex.unlock();
@@ -508,52 +732,132 @@ CoverageWriter::~CoverageWriter()
         flusher->join();
         delete flusher;
     }
-    delete buffer_->wake;
-    buffer_->wake = nullptr;
-    std::lock_guard lock(buffer_->mutex);
+    std::unique_lock lock(buffer_->mutex);
+    bool complete = false;
     try {
-        flush_locked(*buffer_);
+        flush_locked(*buffer_, lock);
+        complete = true;
     } catch (const std::exception& failure) {
         std::cerr << "hbfsim coverage writer: " << buffer_->records
                   << " pending record(s) not confirmed durable: " << failure.what()
                   << '\n';
     }
+    // What could not be written stays in the queue file.
+    close_queue(*buffer_, complete);
+    delete buffer_->wake;
+    delete buffer_->written;
+    buffer_->wake = buffer_->written = nullptr;
     if (buffer_->fd >= 0) ::close(buffer_->fd);
 }
 
 void CoverageWriter::flush()
 {
     if (!buffer_) return;
-    std::lock_guard lock(buffer_->mutex);
-    flush_locked(*buffer_);
+    std::unique_lock lock(buffer_->mutex);
+    flush_locked(*buffer_, lock);
+}
+
+namespace {
+
+// The text's index in the queue, entered there at its first use; false when
+// there is no queue or no room.
+bool queue_text_locked(CoverageWriter::Buffer& buffer, CoverageText& text)
+{
+    if (buffer.queue == nullptr && !buffer.queue_unusable) open_queue_locked(buffer);
+    if (buffer.queue == nullptr) return false;
+    if (text.generation == buffer.queue_generation) return true;
+    const auto known = buffer.text_ids.find(text.tail);
+    if (known != buffer.text_ids.end()) {
+        text.index = known->second;
+    } else {
+        if (buffer.queued_texts == kQueueTexts ||
+            text.tail.size() > kQueueTextBytes - buffer.queued_text_bytes ||
+            ::posix_fallocate(buffer.queue_fd,
+                              static_cast<off_t>(offsetof(Queue, bytes) +
+                                                 buffer.queued_text_bytes),
+                              static_cast<off_t>(text.tail.size())) != 0)
+            return false;
+        std::memcpy(buffer.queue->bytes + buffer.queued_text_bytes,
+                    text.tail.data(), text.tail.size());
+        text.index = buffer.queued_texts;
+        buffer.queue->texts[text.index] = {buffer.queued_text_bytes,
+                                           text.tail.size()};
+        buffer.text_ids.emplace(text.tail, text.index);
+        ++buffer.queued_texts;
+        buffer.queued_text_bytes += text.tail.size();
+    }
+    text.generation = buffer.queue_generation;
+    return true;
+}
+
+}  // namespace
+
+void CoverageWriter::append_allowed(std::uintptr_t address, CoverageText& text)
+{
+    if (buffer_) {
+        auto& buffer = *buffer_;
+        std::unique_lock lock(buffer.mutex);
+        if (buffer.failed) throw std::runtime_error(buffer.error);
+        if (text.generation == buffer.queue_generation ||
+            queue_text_locked(buffer, text)) {
+            auto& queue = *buffer.queue;
+            const auto count_waiting = [&] {
+                return queue.stored.load(std::memory_order_relaxed) -
+                       queue.written.load(std::memory_order_relaxed);
+            };
+            auto waiting = count_waiting();
+            for (; waiting >= kQueueEntries; waiting = count_waiting())
+                write_queued_locked(buffer, lock);
+            const auto stored = queue.stored.load(std::memory_order_relaxed);
+            queue.entries[stored % kQueueEntries] = {text.index, address};
+            queue.stored.store(stored + 1, std::memory_order_release);
+            if (!buffer.unsynced) {
+                buffer.unsynced = true;
+                if (buffer.records == 0)
+                    buffer.oldest = std::chrono::steady_clock::now();
+                if (buffer.flusher == nullptr) start_flusher_locked(buffer);
+                if (buffer.idle) buffer.wake->notify_one();
+            } else if (waiting == kQueueEntries / 2 && buffer.flusher != nullptr) {
+                buffer.wake->notify_one();
+            }
+            return;
+        }
+    }
+    append_line(std::string(kAddressPrefix) + std::to_string(address) + text.tail,
+                true);
 }
 
 void CoverageWriter::append(const GateDecision& decision)
 {
-    const std::string line = coverage_record_line(decision);
+    append_line(coverage_record_line(decision), decision.allowed);
+}
+
+void CoverageWriter::append_line(const std::string& line, bool allowed)
+{
     if (!buffer_) {
         std::scoped_lock lock(mutex_);
         append_durable_line(path_, line);
         return;
     }
     auto& buffer = *buffer_;
-    std::lock_guard lock(buffer.mutex);
+    std::unique_lock lock(buffer.mutex);
     if (buffer.failed) throw std::runtime_error(buffer.error);
+    write_queued_locked(buffer, lock);
     // The record is in the file before the launch is approved; only the
     // fdatasync is batched. Opening (and creating) at the first record makes
     // an unusable path reject the first launch, as in record mode.
     open_current_file_locked(buffer);
     try {
-        write_record_locked(buffer, line);
+        append_text(buffer, line);
     } catch (const std::exception& failure) {
         fail_permanently(buffer, failure);
     }
     const auto now = std::chrono::steady_clock::now();
-    const bool first_pending = buffer.records == 0;
+    const bool first_pending = buffer.records == 0 && !buffer.unsynced;
     if (first_pending) buffer.oldest = now;
     ++buffer.records;
-    if (!decision.allowed || buffer.records >= buffer.flush_records) {
-        flush_locked(buffer);
+    if (!allowed || buffer.records >= buffer.flush_records) {
+        flush_locked(buffer, lock);
     } else if (now - buffer.oldest >= buffer.flush_interval) {
         // Old records: the flusher synchronizes them without holding up this
         // decision; without a flusher thread, synchronize here.
@@ -561,7 +865,7 @@ void CoverageWriter::append(const GateDecision& decision)
             buffer.wake->notify_one();
         } else {
             start_flusher_locked(buffer);
-            if (buffer.flusher == nullptr) flush_locked(buffer);
+            if (buffer.flusher == nullptr) flush_locked(buffer, lock);
         }
     } else if (first_pending) {
         start_flusher_locked(buffer);

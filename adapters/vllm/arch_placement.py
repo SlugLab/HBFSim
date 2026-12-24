@@ -9,8 +9,9 @@ Config schema v1:
    "placement": {"policy": "all" | "static_hot",
                  "hbm_budget_bytes": int | null, "hbm_budget_fraction": float | null,
                  "routing_counts_path": path | null},
-   "prefetch": {"policy": "none" | "same_layer" | "next_layer" | "routed_w2",
-                "min_routes": int},
+   "prefetch": {"policy": "none" | "same_layer" | "next_layer" | "routed_w2" | "early",
+                "min_routes": int,
+                "lookahead": 0 | 1, "routed_w2": bool, "measure_recall": bool},
    "routing_hook": "none" | "auto" | "select_experts" | "capturer",
    "record_routing": bool, "output_dir": path | null}
 
@@ -26,6 +27,15 @@ Prefetch: after the router of layer l returns top-k ids,
   same_layer  prefetches layer l's routed expert slices,
   next_layer  prefetches layer l+1's slices for the same ids (prediction = the
               previous layer's top-k).
+  early       routes before attention: layer l's own router weights applied to
+              the hidden state that enters the layer (lookahead 1: that enters
+              layer l-1) predict its experts, and both weight matrices of the
+              predicted experts are prefetched while attention runs.  The real
+              router still decides what is computed, so the output does not
+              change; what the prediction missed is read on demand, W2 behind
+              a prefetch after the router (routed_w2, default true).
+              measure_recall counts on the GPU how many routed experts were
+              predicted (extra kernels: not for timing runs).
   Calls go to the runtime API  int hbfsim_prefetch_async(void* ptr, size_t bytes,
   cudaStream_t stream)  found by symbol lookup (the launch gate exports it); when
   absent the policy degrades to a no-op and arch-runtime.json records
@@ -51,7 +61,7 @@ import hbfsim_placement as choice
 ENV = "HBFSIM_ARCH_CONFIG"
 PLACEMENTS = ("all", "static_hot")
 HOST_POLICIES = ("none", "same_layer", "next_layer")
-PREFETCH_POLICIES = (*HOST_POLICIES, "routed_w2")
+PREFETCH_POLICIES = (*HOST_POLICIES, "routed_w2", "early")
 ROUTING_HOOKS = ("none", "auto", "select_experts", "capturer")
 _EXPERT_ALIAS = re.compile(r"layers\.(\d+)\..*experts\.(w13_weight|w2_weight)$")
 _LAYER_MODULE = re.compile(r"layers\.(\d+)\.")
@@ -301,14 +311,7 @@ class RoutedW2:
             api.restype = ctypes.c_int
         self.api = api
         self.stream_getter = stream_getter or _current_stream
-        self.rows = {}
-        for item in slices:
-            if item.kind != "w2_weight":
-                continue
-            base, size, n = self.rows.get(item.layer, (item.address, item.size, 0))
-            if item.expert != n or item.address != base + n * size or item.size != size:
-                raise ValueError("routed_w2 requires contiguous expert weights")
-            self.rows[item.layer] = (base, size, n + 1)
+        self.rows = _row_matrices(slices, "w2_weight")
         self.stats = {"policy": "routed_w2", "api_status": "AVAILABLE",
                       "min_routes": self.min_routes, "route_calls": 0, "prefetch_calls": 0,
                       "missing_slices": 0, "api_errors": 0, "skipped_no_api": 0}
@@ -330,6 +333,150 @@ class RoutedW2:
             self.stats["api_errors"] += 1
             raise RuntimeError(f"routed_w2 launch failed ({status})")
         self.stats["prefetch_calls"] += 1
+
+
+def _row_matrices(slices: Iterable[Slice], kind: str) -> dict[int, tuple[int, int, int]]:
+    """(address, bytes per expert, experts) of each layer's stacked weight."""
+    rows: dict[int, tuple[int, int, int]] = {}
+    for item in slices:
+        if item.kind != kind:
+            continue
+        base, size, n = rows.get(item.layer, (item.address, item.size, 0))
+        if item.expert != n or item.address != base + n * size or item.size != size:
+            raise ValueError("prefetch by rows requires contiguous expert weights")
+        rows[item.layer] = (base, size, n + 1)
+    return rows
+
+
+class EarlyExperts:
+    """Prefetch the experts a layer will probably route to, before its attention.
+
+    The router of layer l reads post_norm(x + attention(x)), where x is the
+    hidden state that enters the layer. x alone already decides most of it, so
+    router(post_norm(x)) predicts the experts one attention earlier. The norm
+    divides each token by one number (RMS), which cannot reorder its scores:
+    the scores are x times the router weight scaled by the norm's weight, one
+    matrix product. The kernel behind the prefetch ranks the scores of a few
+    tokens itself; a long prefill takes torch.topk.
+    """
+
+    MAX_RANKED = 64  # tokens the prefetch kernel ranks itself
+
+    def __init__(self, slices: Iterable[Slice], library=None, stream_getter=None, *,
+                 lookahead: int = 0, routed_w2: bool = True, measure_recall: bool = False):
+        if lookahead not in (0, 1):
+            raise ValueError("lookahead must be 0 or 1")
+        slices = list(slices)
+        self.w13 = _row_matrices(slices, "w13_weight")
+        self.w2 = _row_matrices(slices, "w2_weight")
+        library = library or ctypes.CDLL(None)
+        rows = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint,
+                ctypes.c_void_p, ctypes.c_uint]
+        self.by_ids = library.hbfsim_prefetch_rows_async
+        self.by_ids.argtypes = [*rows, ctypes.c_void_p]
+        self.by_scores = library.hbfsim_prefetch_best_rows_async
+        self.by_scores.argtypes = [*rows, ctypes.c_uint, ctypes.c_void_p]
+        for function in (self.by_ids, self.by_scores):
+            function.restype = ctypes.c_int
+        self.stream_getter = stream_getter or _current_stream
+        self.lookahead, self.routed_w2, self.measure = lookahead, routed_w2, measure_recall
+        self.routers: dict[int, tuple[Any, int]] = {}
+        self.predicted: dict[int, Any] = {}
+        self.recall: dict[tuple[str, int], Any] = {}
+        self.stats = {"policy": "early", "api_status": "AVAILABLE", "lookahead": lookahead,
+                      "routed_w2": routed_w2, "route_calls": 0, "predict_calls": 0,
+                      "prefetch_calls": 0, "api_errors": 0, "skipped_no_api": 0}
+
+    def install(self, model: Any) -> int:
+        """Hooks the first norm of every MoE layer; returns the hooked layers."""
+        import torch
+
+        layers: dict[int, Any] = {}
+        for name, module in model.named_modules():
+            match = re.fullmatch(r"(?:.*\.)?layers\.(\d+)", name)
+            if match and hasattr(module, "input_layernorm"):
+                layers[int(match.group(1))] = module
+        for number, layer in layers.items():
+            gate = getattr(getattr(layer, "mlp", None), "gate", None)
+            if gate is None or number not in self.w13 or number not in self.w2:
+                continue
+            best = getattr(layer.mlp, "top_k", None) or getattr(layer.mlp.experts, "top_k")
+            scale = layer.post_attention_layernorm.weight.float()
+            weight = (gate.weight.float() * scale).to(torch.bfloat16).t().contiguous()
+            self.routers[number] = (weight, int(best))
+        hooked = 0
+        for number, layer in layers.items():
+            target = number + self.lookahead
+            if target not in self.routers:
+                continue
+
+            def hook(_module, inputs, output, _target=target):
+                # The hidden state that enters the layer: vLLM's paired norm
+                # returns it as the residual, a plain norm receives it.
+                hidden = output[1] if isinstance(output, tuple) else inputs[0]
+                self.predict(_target, hidden)
+
+            layer.input_layernorm.register_forward_hook(hook)
+            hooked += 1
+        return hooked
+
+    def predict(self, layer: int, hidden: Any) -> None:
+        import torch
+
+        weight, best = self.routers[layer]
+        scores = torch.matmul(hidden.reshape(-1, weight.shape[0]).to(weight.dtype), weight)
+        tokens = scores.shape[0]
+        self.stats["predict_calls"] += 1
+        if self.measure:
+            self.predicted[layer] = scores.topk(best, dim=-1).indices
+        matrices = (*self.w13[layer][:2], *self.w2[layer][:2], self.w13[layer][2])
+        if tokens <= self.MAX_RANKED:
+            status = self.by_scores(*matrices, scores.data_ptr(), tokens, best, self.stream_getter())
+        else:
+            ids = scores.topk(best, dim=-1, sorted=False).indices.to(torch.int32).contiguous()
+            status = self.by_ids(*matrices, ids.data_ptr(), ids.numel(), self.stream_getter())
+        self._launched(status)
+
+    def _launched(self, status: int) -> None:
+        self.stats["prefetch_calls"] += 1
+        if status:
+            self.stats["api_errors"] += 1
+            raise RuntimeError(f"early prefetch launch failed ({status})")
+
+    def on_route(self, layer: int, ids: Any) -> None:
+        self.stats["route_calls"] += 1
+        if self.measure and layer in self.predicted:
+            self._count(layer, ids)
+        if self.routed_w2 and layer in self.w2:
+            base, size, rows = self.w2[layer]
+            self._launched(self.by_ids(base, size, None, 0, rows, ids.data_ptr(), ids.numel(),
+                                       self.stream_getter()))
+
+    def _count(self, layer: int, ids: Any) -> None:
+        """Per layer and phase: routes, predicted routes; and, over the distinct
+        experts of the step, routed, predicted and both (their pages)."""
+        import torch
+
+        guess = self.predicted.pop(layer)
+        real = ids.reshape(guess.shape).long()
+        rows = self.w13[layer][2]
+        found = (real[:, :, None] == guess[:, None, :]).any(-1).sum()
+        used, wanted = (torch.zeros(rows, dtype=torch.bool, device=real.device).index_fill_(
+            0, x.reshape(-1), True) for x in (real, guess))
+        counts = torch.stack([torch.tensor(real.numel(), device=real.device), found, used.sum(),
+                              wanted.sum(), (used & wanted).sum()])
+        key = ("prefill" if real.shape[0] > self.MAX_RANKED else "decode", layer)
+        self.recall[key] = self.recall.get(key, 0) + counts
+
+    def summary(self) -> dict:
+        stats = dict(self.stats)
+        if self.measure:
+            names = ("routes", "routes_predicted", "experts", "experts_prefetched",
+                     "experts_predicted")
+            stats["recall"] = [dict(phase=phase, layer=layer,
+                                    **dict(zip(names, map(int, counts.tolist()))))
+                               for (phase, layer), counts in sorted(self.recall.items())]
+        return stats
 
 
 def _current_stream() -> int:
@@ -421,7 +568,7 @@ class ArchSession:
         self.storages: list[Any] = []
         self.placement: dict | None = None
         self.output_dir: pathlib.Path | None = None
-        self.engine: PrefetchEngine | RoutedW2 | None = None
+        self.engine: PrefetchEngine | RoutedW2 | EarlyExperts | None = None
         self.counts: dict[int, dict[int, int]] = {}
         self.hook = {"kind": config["routing_hook"], "wrapped_modules": 0, "calls": 0}
         self.tap: CapturerTap | None = None
@@ -484,8 +631,14 @@ class ArchSession:
             self.storages = list(storages)
         policy = self.config["prefetch"]["policy"]
         slices = expert_slices(self.storages)
+        options = self.config["prefetch"]
         if policy == "routed_w2":
-            self.engine = RoutedW2(slices, min_routes=self.config["prefetch"].get("min_routes", 1))
+            self.engine = RoutedW2(slices, min_routes=options.get("min_routes", 1))
+        elif policy == "early":
+            self.engine = EarlyExperts(slices, lookahead=options.get("lookahead", 0),
+                                       routed_w2=options.get("routed_w2", True),
+                                       measure_recall=options.get("measure_recall", False))
+            self.engine.stats["hooked_layers"] = self.engine.install(model)
         else:
             self.engine = PrefetchEngine(prefetch_table(slices), policy,
                                          _default_prefetch_api() if policy != "none" else None)
@@ -499,7 +652,8 @@ class ArchSession:
     def finalize(self) -> dict:
         summary = {"arch": self.config.get("arch"), "config_path": self.config["_path"],
                    "placement": self.placement, "routing_hook": dict(self.hook),
-                   "prefetch": dict(self.engine.stats) if self.engine else
+                   "prefetch": self.engine.summary() if isinstance(self.engine, EarlyExperts)
+                   else dict(self.engine.stats) if self.engine else
                    {"policy": self.config["prefetch"]["policy"], "api_status": "NOT_INSTALLED"},
                    "record_routing": bool(self.config.get("record_routing"))}
         if self.output_dir is not None and not self.finalized:

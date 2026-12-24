@@ -157,6 +157,7 @@ def test_loader_registers_static_hot_ranges_and_records_them(tmp_path, monkeypat
     assert manifest["arch_placement"]["resident_bytes"] == 0x800
     persisted = json.loads((tmp_path / "registration.json").read_text())
     assert persisted["arch_placement"]["policy"] == "static_hot"
+    assert persisted["registered_bytes"] == expert_bytes
 
 
 def test_load_model_calls_arch_hooks_around_registration(tmp_path, monkeypatch):
@@ -176,3 +177,18 @@ def test_load_model_calls_arch_hooks_around_registration(tmp_path, monkeypatch):
     instance._timing_config = config(tmp_path)
     assert instance.load_model(vllm_config=None, model_config=None) is model
     assert events == ["before", "delegate", "register", "after"]
+
+
+def test_direct_b_uses_profile_budget_and_reports_registered_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "custom.json"
+    path.write_text(json.dumps({"hbfsim_arch": {"id": "a2", "hbm_budget_fraction": 0.25}}))
+    monkeypatch.setenv("HBFSIM_PLACEMENT", "s")
+    monkeypatch.setenv("HBFSIM_FAST_PROFILE", "")
+    timing = loader.TimingConfig.from_mapping({"profile_path": str(path),
+                                               "report_dir": str(tmp_path)})
+    session = Session()
+    record = loader.register_model_storages(Model(), timing, session_factory=lambda _: session)
+    selected = 0x800 + LAYERS * E * (SLICE_W13 + SLICE_W2)
+    assert record["arch_placement"]["budget_bytes"] == selected // 4
+    assert record["selected_bytes"] == selected
+    assert record["registered_bytes"] == sum(n for _, n in session.registered) < selected

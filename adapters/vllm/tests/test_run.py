@@ -1,7 +1,10 @@
+import json
 import os
 import pathlib
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 
 ADAPTER = pathlib.Path(__file__).resolve().parents[1]
@@ -421,3 +424,199 @@ def test_single_hbf_hybrid_uses_matching_device(monkeypatch):
     monkeypatch.setattr(sys, "argv", base + ["i", "--comprehensive-ratio", "0.25"])
     with pytest.raises(SystemExit):
         run_module.parse_args()
+
+
+def test_decode_graphs_reach_the_engine_and_report(monkeypatch, tmp_path):
+    import json
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text('{"vocab_size": 1024}')
+    monkeypatch.setenv("HBFSIM_VLLM_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(run_module, "time_model_load", lambda timer: None)
+    settings = []
+
+    class Engine:
+        def __init__(self, **kwargs):
+            settings.append(kwargs)
+
+        def generate(self, prompts, sampling, **kwargs):
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[4, 8])])
+                    for _ in prompts]
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(
+        LLM=Engine, SamplingParams=SimpleNamespace))
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils",
+                        SimpleNamespace(EngineArgs=Engine))
+    for graphs in (False, True):
+        report = tmp_path / str(graphs)
+        monkeypatch.setattr(sys, "argv", [
+            "run.py", "--model", str(model), "--mode", "baseline",
+            "--report-dir", str(report), "--num-prompts", "3", "--output-len", "2",
+            *(["--cuda-graphs"] if graphs else [])])
+        assert run_module.main() == 0
+        assert settings[-1]["enforce_eager"] is not graphs
+        if graphs:
+            assert settings[-1]["compilation_config"] == {
+                "mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [3]}
+        else:
+            assert "compilation_config" not in settings[-1]
+        result = json.loads((report / "result.json").read_text())
+        assert result.get("cuda_graphs", False) is graphs
+
+
+def test_decode_graphs_reject_incompatible_requests(monkeypatch):
+    import pytest
+
+    for flags, reason in [
+            (["--hbf-timing-model", "hybrid"], "fast"),
+            (["--hbf-timing-model", "fast", "--output-len", "1"], "output-len"),
+            (["--hbf-timing-model", "fast", "--num-prompts", "8",
+              "--max-num-batched-tokens", "4"], "max-num-batched-tokens"),
+            (["--hbf-timing-model", "fast", "--request-accounting",
+              "--eval-delay-ns", "500"], "eval-delay-ns")]:
+        monkeypatch.setattr(sys, "argv", _timing_argv("--cuda-graphs", *flags))
+        args = run_module.parse_args()
+        with pytest.raises(SystemExit, match=reason):
+            run_module.validate_args(args)
+
+
+def test_recapture_replaces_native_graph_without_running_warmups():
+    import pytest
+
+    settings = SimpleNamespace(cudagraph_num_of_warmups=2)
+    model = SimpleNamespace(concrete_cudagraph_entries={1: "native"})
+    runner = SimpleNamespace(model=model, compilation_config=settings)
+    worker = SimpleNamespace(model_runner=runner)
+
+    def record():
+        assert not model.concrete_cudagraph_entries
+        assert settings.cudagraph_num_of_warmups == 0
+        model.concrete_cudagraph_entries[1] = "instrumented"
+
+    runner.capture_model = record
+    assert run_module.recapture_decode_graphs(worker) == 1
+    assert model.concrete_cudagraph_entries == {1: "instrumented"}
+    assert settings.cudagraph_num_of_warmups == 2
+
+    runner.capture_model = lambda: None
+    with pytest.raises(RuntimeError, match="no decode graph"):
+        run_module.recapture_decode_graphs(worker)
+    assert settings.cudagraph_num_of_warmups == 2
+    assert model.concrete_cudagraph_entries == {1: "instrumented"}
+
+
+
+_SETTLED = dict(schema="hbfsim-fast-settle-report-v1", mode="apply",
+                page_bytes=4096, pages=19, timeouts=0)
+
+
+def _fast_launcher(monkeypatch, tmp_path, payload, *flags):
+    for key in ("HBFSIM_FAST_PROFILE", "HBFSIM_COMPREHENSIVE_RATIO",
+                "HBFSIM_FAST_SETTLE_MODE", "HBFSIM_CAPACITY", "HBFSIM_PLACEMENT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HBFSIM_FAST_IMPL", "settle")
+
+    report = tmp_path / "report"
+    (tmp_path / "config.json").write_text('{"vocab_size": 1024}')
+    monkeypatch.setenv("HBFSIM_VLLM_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HBFSIM_INSTRUMENTATION_POLICY", "")
+    monkeypatch.setattr(run_module, "time_model_load", lambda timer: None)
+    events = []
+
+    class Session:
+        def close(self):
+            events.append("close")
+            if payload is not None:
+                (report / "fast-settle-report.json").write_text(payload)
+
+    session = Session()
+    monkeypatch.setitem(sys.modules, "hbfsim_loader", SimpleNamespace(
+        register=lambda: None, single_timing_session=lambda: session,
+        wait_stats_snapshot=lambda: _stats(5)))
+    monkeypatch.setitem(sys.modules, "triton_binding", SimpleNamespace(
+        install_triton_binding=lambda *a, **kw: SimpleNamespace(bound_count=1)))
+
+    class Engine:
+        def __init__(self, **kwargs):
+            pass
+
+        def generate(self, prompts, sampling, **kwargs):
+            events.append("generate")
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 2])])]
+
+        def __del__(self):
+            events.append("engine released")
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(
+        LLM=Engine, SamplingParams=SimpleNamespace))
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils",
+                        SimpleNamespace(EngineArgs=Engine))
+    monkeypatch.setattr(sys, "argv", _timing_argv(
+        "--model", str(tmp_path), "--report-dir", str(report),
+        "--hbf-timing-model", "fast", "--num-prompts", "1", "--output-len", "2", *flags))
+    return report, events
+
+
+def test_fast_launcher_flushes_pages_before_engine_teardown(monkeypatch, tmp_path):
+    """A vLLM-held model can outlive gc.collect(); the CLI must close the session."""
+    report, events = _fast_launcher(monkeypatch, tmp_path, json.dumps(_SETTLED))
+    assert run_module.main() == 0
+    assert events == ["generate", "close", "engine released"]
+    assert json.loads((report / "fast-settle-report.json").read_text())["pages"] == 19
+
+
+@pytest.mark.parametrize("payload", [
+    None, "{", "[]", "{}", json.dumps(dict(_SETTLED, timeouts=1)),
+    json.dumps(dict(_SETTLED, pages=False)), json.dumps(dict(_SETTLED, mode="accumulate")),
+])
+def test_graph_settle_rejects_missing_or_bad_report(monkeypatch, tmp_path, capsys, payload):
+    report, events = _fast_launcher(monkeypatch, tmp_path, payload, "--cuda-graphs")
+    report.mkdir()
+    (report / "result.json").write_text('{"scientific_status":"COMPLETE"}')
+    (report / "fast-settle-report.json").write_text(json.dumps(_SETTLED))
+    with pytest.raises(SystemExit) as error:
+        run_module.main()
+    assert error.value.code == 70
+    result = json.loads((report / "result.json").read_text())
+    assert result["scientific_status"] == "INCOMPLETE"
+    assert result["fast_settle_report_error"]
+    assert json.loads(capsys.readouterr().out)["scientific_status"] == "INCOMPLETE"
+    assert events.count("close") == 1
+    previous, = report.glob("previous-*/fast-settle-report.json")
+    assert json.loads(previous.read_text()) == _SETTLED
+
+
+def test_eager_auto_settle_needs_a_new_report(monkeypatch, tmp_path):
+    report, _ = _fast_launcher(monkeypatch, tmp_path, None)
+    monkeypatch.delenv("HBFSIM_FAST_IMPL")
+    monkeypatch.setenv("HBFSIM_FAST_PROFILE", str(ADAPTER.parents[1] / "configs/profiles/arch/a3.json"))
+    with pytest.raises(SystemExit) as error:
+        run_module.main()
+    assert error.value.code == 70
+    assert json.loads((report / "result.json").read_text())["scientific_status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("impl,profile", [
+    ("helper", "a3"), ("per-access", "a3"), ("auto", None), ("auto", "a3-single"),
+])
+def test_fast_helper_can_finish_without_settle(monkeypatch, tmp_path, impl, profile):
+    report, _ = _fast_launcher(monkeypatch, tmp_path, None, "--cuda-graphs")
+    monkeypatch.setenv("HBFSIM_FAST_IMPL", impl)
+    if profile:
+        monkeypatch.setenv("HBFSIM_FAST_PROFILE",
+                           str(ADAPTER.parents[1] / f"configs/profiles/arch/{profile}.json"))
+    assert run_module.main() == 0
+    assert json.loads((report / "result.json").read_text())["scientific_status"] == "COMPLETE"
+
+
+def test_graph_settle_allows_fresh_zero_pages_and_accumulate(monkeypatch, tmp_path):
+    payload = json.dumps(dict(_SETTLED, pages=0, mode="accumulate"))
+    report, _ = _fast_launcher(monkeypatch, tmp_path, payload, "--cuda-graphs")
+    monkeypatch.setenv("HBFSIM_FAST_SETTLE_MODE", "accumulate")
+    report.mkdir()
+    (report / "fast-settle-report.json").write_text(json.dumps(_SETTLED))
+    assert run_module.main() == 0
+    assert json.loads((report / "result.json").read_text())["scientific_status"] == "COMPLETE"
+    assert (report / "fast-settle-report.json").read_text() == payload

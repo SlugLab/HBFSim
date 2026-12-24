@@ -77,6 +77,15 @@ extern "C" int hbfsim_vllm_session_wait_stats(hbfsim_vllm_session* session,
     return hbfsim_get_wait_stats(session->context, out);
 }
 
+extern "C" int hbfsim_vllm_session_page_states(hbfsim_vllm_session* session,
+                                               hbfsim_page_states* out)
+{
+    if (session == nullptr || session->context == nullptr || out == nullptr) {
+        return HBFSIM_INVALID_ARGUMENT;
+    }
+    return hbfsim_fast_page_states(session->context, out);
+}
+
 extern "C" int hbfsim_vllm_session_close(hbfsim_vllm_session** session)
 {
     if (session == nullptr) {

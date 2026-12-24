@@ -2,6 +2,7 @@ import dataclasses
 import json
 import pathlib
 import sys
+import types
 
 import pytest
 
@@ -603,3 +604,88 @@ def test_nested_router_select_experts_reports_once():
     assert ap.install_select_experts_hook(model, callback) == 0
     assert router.select_experts(hidden_states=None, router_logits=[2, 5]) == (None, [2, 5])
     assert events == [(7, [2, 5])]
+
+
+class FakeAllocator:
+    """PyTorch's allocator: a request takes the free block with exactly its size, else new memory."""
+
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    def __init__(self, blocks):
+        self.blocks = [dict(address=a, size=s, state=state) for a, s, state in blocks]
+        self.reserved = 0
+        self.grown = 0x100000
+
+    def memory_snapshot(self):
+        return [{"segment_pool_id": (0, 0), "blocks": self.blocks},
+                {"segment_pool_id": (0, 7), "blocks": [dict(address=0x2000, size=64, state="inactive")]}]
+
+    def memory_reserved(self):
+        return self.reserved
+
+    def empty(self, size, dtype=None, device=None):
+        block = next((b for b in self.blocks if b["state"] == "inactive" and b["size"] == size), None)
+        if block is None:
+            self.reserved += size
+            self.grown += size
+            block = dict(address=self.grown, size=size, state="inactive")
+            self.blocks.append(block)
+        block["state"] = "active_allocated"
+        return FakeTensor(block)
+
+
+class FakeTensor:
+    def __init__(self, block):
+        self.block = block
+
+    def data_ptr(self):
+        return self.block["address"]
+
+    def numel(self):
+        return self.block["size"]
+
+    def __del__(self):
+        self.block["state"] = "inactive"
+
+
+def fake_torch(monkeypatch, blocks):
+    allocator = FakeAllocator(blocks)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(
+        cuda=allocator, empty=allocator.empty, uint8="uint8"))
+    return allocator
+
+
+def test_occupies_only_free_blocks_between_the_ranges(monkeypatch):
+    allocator = fake_torch(monkeypatch, [
+        (0x0800, 512, "inactive"),           # below the ranges, found first
+        (0x1000, 4096, "active_allocated"),  # a weight
+        (0x2000, 512, "inactive"), (0x2400, 2048, "inactive"),
+        (0x3000, 4096, "active_allocated"),
+        (0x4000, 2048, "inactive")])         # above
+    kept, left = loader_module.occupy_gaps(0x1000, 0x4000)
+    assert sorted(t.data_ptr() for t in kept) == [0x2000, 0x2400]
+    assert left == 0 and allocator.reserved == 0
+    states = {b["address"]: b["state"] for b in allocator.blocks}
+    assert states[0x0800] == states[0x4000] == "inactive"
+    kept.clear()
+    assert {b["state"] for b in allocator.blocks if b["address"] in (0x2000, 0x2400)} == {"inactive"}
+
+
+def test_gap_memory_is_bounded(monkeypatch):
+    fake_torch(monkeypatch, [(0x2000, 512, "inactive"), (0x2400, 2048, "inactive")])
+    kept, left = loader_module.occupy_gaps(0x1000, 0x4000, limit=1024)
+    assert [t.numel() for t in kept] == [512] and left == 2048
+
+
+def test_session_holds_the_gaps_until_it_closes(monkeypatch):
+    allocator = fake_torch(monkeypatch, [(0x2000, 512, "inactive")])
+    session = object.__new__(loader_module.NativeTimingSession)
+    session._handle, session._ranges, session._gap_tensors = None, [(0x1000, 0x1000), (0x3000, 0x1000)], []
+    monkeypatch.setenv("HBFSIM_OCCUPY_GAPS", "0")
+    assert session.occupy_gaps() == {"occupied_bytes": 0, "left_bytes": 0}
+    monkeypatch.delenv("HBFSIM_OCCUPY_GAPS")
+    assert session.occupy_gaps() == {"occupied_bytes": 512, "left_bytes": 0}
+    assert allocator.blocks[0]["state"] == "active_allocated"
+    session.close()
+    assert allocator.blocks[0]["state"] == "inactive"

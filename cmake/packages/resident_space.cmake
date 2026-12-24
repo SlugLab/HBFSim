@@ -8,6 +8,18 @@ target_include_directories(resident_space_test PRIVATE "${CMAKE_CURRENT_SOURCE_D
 target_compile_features(resident_space_test PRIVATE cxx_std_20)
 add_test(NAME resident_space COMMAND resident_space_test)
 
+# Planning and packing for the vLLM adapter (no GPU, no torch).
+find_program(HBFSIM_PYTHON3_EXECUTABLE NAMES python3)
+if(HBFSIM_PYTHON3_EXECUTABLE)
+    foreach(hbfsim_capacity_test IN ITEMS
+            adapters/vllm/tests/test_resident_experts.py
+            benchmarks/capacity/test_pack_experts.py)
+        get_filename_component(hbfsim_capacity_name "${hbfsim_capacity_test}" NAME_WE)
+        add_test(NAME capacity_${hbfsim_capacity_name}
+            COMMAND "${HBFSIM_PYTHON3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/${hbfsim_capacity_test}")
+    endforeach()
+endif()
+
 # GPU check (exit 77 without a device).
 if(HBFSIM_ENABLE_CUDA AND BUILD_TESTING)
     add_executable(resident_space_live_test tests/gpu/resident_space_live_test.cpp)

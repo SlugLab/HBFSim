@@ -112,6 +112,12 @@ def test_placement_is_canonical_without_evaluation_scripts(tmp_path):
     assert seen["HBFSIM_FAST_PROFILE"] == str(profiles / "a1.json")
 
 
+def test_accesses_are_counted_only_for_request_accounting(tmp_path):
+    tree = _tree(tmp_path)
+    assert "HBFSIM_FAST_ACCESS_COUNT" not in _run(tree)
+    assert _run(tree, "--request-accounting")["HBFSIM_FAST_ACCESS_COUNT"] == "1"
+
+
 def test_coverage_tmpfs_is_published_after_validation(tmp_path):
     tree = _tree(tmp_path)
     wrapper = tree["root"] / "scripts" / "run_with_bpftime.sh"

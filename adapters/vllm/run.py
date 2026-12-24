@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from typing import Any
@@ -130,6 +131,9 @@ def parse_args() -> argparse.Namespace:
     choice.add_argument(parser)
     parser.add_argument("--report-dir", required=True)
     parser.add_argument("--num-prompts", type=int, default=4)
+    parser.add_argument(
+        "--cuda-graphs", action="store_true",
+        help="capture decode for --num-prompts concurrent requests (default: eager)")
     parser.add_argument("--input-len", type=int, default=32)
     parser.add_argument("--output-len", type=int, default=32)
     parser.add_argument("--max-model-len", type=int, default=256)
@@ -302,6 +306,7 @@ def base_manifest(args: argparse.Namespace, cache: pathlib.Path) -> dict[str, An
         "profile": args.profile,
         "placement": args.placement,
         "num_prompts": args.num_prompts,
+        "cuda_graphs": args.cuda_graphs,
         "input_len": args.input_len,
         "output_len": args.output_len,
         "max_model_len": args.max_model_len,
@@ -353,6 +358,15 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("request accounting and eval delay require timing mode")
     if args.eval_delay_ns >= 0 and not args.request_accounting:
         raise SystemExit("eval-delay-ns requires --request-accounting")
+    if args.cuda_graphs:
+        if args.output_len < 2:
+            raise SystemExit("--cuda-graphs requires --output-len >= 2 for decode")
+        if args.num_prompts > args.max_num_batched_tokens:
+            raise SystemExit("--cuda-graphs requires --num-prompts <= --max-num-batched-tokens")
+        if args.mode == "timing" and args.hbf_timing_model != "fast":
+            raise SystemExit("--cuda-graphs in timing mode requires --hbf-timing-model fast")
+        if args.eval_delay_ns >= 0:
+            raise SystemExit("--eval-delay-ns needs individual launches, not --cuda-graphs")
     if args.warmup_native and args.mode != "timing":
         raise SystemExit("--warmup-native requires timing mode")
 
@@ -512,6 +526,29 @@ def warm_up_then_arm(llm: Any, prompts: list[dict[str, list[int]]], sampling: An
     return token_ids, seconds, None, time.perf_counter() - started
 
 
+def recapture_decode_graphs(worker: Any) -> int:
+    """Replace vLLM 0.15's native decode graphs after deferred Triton binding."""
+    runner = worker.model_runner
+    settings = runner.compilation_config
+    model = runner.model
+    # Keep the old graphs alive so the graph pool survives recapture. Another
+    # warmup would run instrumented kernels and charge pages before the request.
+    previous = model.concrete_cudagraph_entries
+    warmups = settings.cudagraph_num_of_warmups
+    model.concrete_cudagraph_entries = {}
+    settings.cudagraph_num_of_warmups = 0
+    try:
+        runner.capture_model()
+        if not model.concrete_cudagraph_entries:
+            raise RuntimeError("vLLM captured no decode graph after Triton binding")
+        return len(model.concrete_cudagraph_entries)
+    except BaseException:
+        model.concrete_cudagraph_entries = previous
+        raise
+    finally:
+        settings.cudagraph_num_of_warmups = warmups
+
+
 class GateRequestAccounting:
     """Request-scoped access to the preloaded launch gate's module snapshots."""
 
@@ -599,6 +636,43 @@ class GateRequestAccounting:
             self._eval_active = False
 
 
+def fast_settle_expected() -> bool:
+    """Match the FAST implementation selected by fast_impl.hpp for a valid profile."""
+    impl = os.environ.get("HBFSIM_FAST_IMPL")
+    if "HBFSIM_COMPREHENSIVE_RATIO" in os.environ or impl in ("helper", "per-access"):
+        return False
+    if impl == "settle":
+        return True
+    path = os.environ.get("HBFSIM_FAST_PROFILE")
+    if not path:
+        return False
+    try:
+        profile = json.loads(pathlib.Path(path).read_text())
+    except (OSError, ValueError):
+        return False  # The PTX pass uses the helper for unreadable profiles.
+    pools = profile.get("pools", [])
+    if len(pools) != 1 or profile.get("charge_filter") != "per_launch_page":
+        return False
+    if os.environ.get("HBFSIM_CAPACITY") == "1":
+        pool = pools[0]
+        if (("hbm_cache" in profile and pool.get("hbm_cached", True)) or
+                "native_tsv_utilization" in pool or
+                os.environ.get("HBFSIM_CAPACITY_PROGRAM_OBLIGATIONS", "") not in ("", "0")):
+            return False
+    return True
+
+
+def check_settle_report(path: pathlib.Path) -> None:
+    data = json.loads(path.read_text())
+    mode = ("accumulate" if os.environ.get("HBFSIM_FAST_SETTLE_MODE") == "accumulate"
+            else "apply")
+    if (not isinstance(data, dict) or data.get("schema") != "hbfsim-fast-settle-report-v1" or
+            data.get("mode") != mode or
+            any(type(data.get(k)) is not int for k in ("pages", "page_bytes", "timeouts")) or
+            data["pages"] < 0 or data["page_bytes"] <= 0 or data["timeouts"] != 0):
+        raise ValueError(f"invalid or timed-out FAST settle report: {path}")
+
+
 def main() -> int:
     phases = PhaseTimer()
     phases.add("process_start", process_age_seconds())
@@ -642,6 +716,18 @@ def main() -> int:
     triton_binder = None
     timing_enabled = (
         args.mode == "timing" and weight_policy["selection"] != "off")
+    fast = timing_enabled and args.hbf_timing_model == "fast"
+    needs_settle = fast and fast_settle_expected()
+    settle_path = report / "fast-settle-report.json"
+    output_path = report / "result.json"
+    if needs_settle:
+        # A successful close can still leave no report. Preserve old evidence
+        # outside the two paths that identify the current run.
+        old = [p for p in (output_path, settle_path) if p.is_file() or p.is_symlink()]
+        if old:
+            previous = pathlib.Path(tempfile.mkdtemp(prefix="previous-", dir=report))
+            for path in old:
+                path.rename(previous / path.name)
     with phases.measure("imports"), suppress_static_fatbin_scan(enabled=timing_enabled):
         if timing_enabled:
             import hbfsim_loader
@@ -671,13 +757,18 @@ def main() -> int:
         "max_model_len": args.max_model_len,
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "gpu_memory_utilization": args.gpu_memory_utilization,
-        "enforce_eager": True,
+        "enforce_eager": not args.cuda_graphs,
         "seed": args.seed,
         "disable_log_stats": True,
         "enable_prefix_caching": False,
         "attention_backend": "FLASHINFER",
         "load_format": load_format,
     }
+    if args.cuda_graphs:
+        engine_args["compilation_config"] = {
+            "mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [args.num_prompts],
+        }
     engine_arg_parameters = inspect.signature(EngineArgs).parameters
     if "moe_backend" in engine_arg_parameters:
         engine_args["moe_backend"] = args.moe_backend
@@ -704,6 +795,10 @@ def main() -> int:
         llm, prompts, sampling, args.warmup_requests, timing_enabled,
         timing_enabled and args.warmup_native, triton_binder)
     phases.add("registration", arm_seconds)
+    if args.cuda_graphs and timing_enabled and args.warmup_native:
+        with phases.measure("registration"):
+            manifest["recaptured_decode_graphs"] = llm.collective_rpc(
+                recapture_decode_graphs)[0]
 
     accounting = None
     accounting_snapshot = None
@@ -788,15 +883,27 @@ def main() -> int:
         access_status == "COMPLETE" and
         (args.eval_delay_ns < 0 or eval_status == "COMPLETE")
     )
-    manifest["scientific_status"] = "COMPLETE" if complete else "INCOMPLETE"
     if args.paired_wait_blocks:
         from paired_wait import run_blocks
         manifest["paired_wait"] = run_blocks(
             llm, prompts, sampling, token_ids, report, args.paired_wait_blocks)
+    elif fast:
+        # Close while the CUDA context is alive, before reporting success.
+        # Paired comparisons close and check each session in run_blocks.
+        with phases.measure("teardown"):
+            try:
+                hbfsim_loader.single_timing_session().close()
+                if needs_settle:
+                    check_settle_report(settle_path)
+            except (OSError, RuntimeError, ValueError) as error:
+                if not needs_settle:
+                    raise
+                complete = False
+                manifest["fast_settle_report_error"] = str(error)
+    manifest["scientific_status"] = "COMPLETE" if complete else "INCOMPLETE"
     phases.add("warmup", warmup_seconds)
     phases.add("request", generation_seconds)
     manifest["phases"] = phases.as_dict()
-    output_path = report / "result.json"
     output_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     print(json.dumps(manifest, indent=2, sort_keys=True))
     if not complete:

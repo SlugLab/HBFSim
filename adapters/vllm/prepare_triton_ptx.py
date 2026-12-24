@@ -148,7 +148,7 @@ def subprocess_transformer(plugin_path: pathlib.Path,
             manifest_path.resolve()
         )
         shared = (wait_shared_bytes(source, kernel)
-                  if source is not None and environment.get("HBFSIM_FAST_CONSUME") in ("wait", "1") else 0)
+                  if source is not None and environment.get("HBFSIM_FAST_CONSUME", "") in ("", "wait", "1") else 0)
         completed = subprocess.run(
             [sys.executable, str(pathlib.Path(__file__).resolve()),
              "--transform-one", "--pass-library", str(plugin_path.resolve()),

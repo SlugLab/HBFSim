@@ -20,16 +20,23 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def check_lone_client(report):
+    """The k0 cell is the only client of its pool. The queue on its GPU is then the link's, so it is attached to the
+    link and asks nobody (docs/perf/shared-hbf-pool.md). ctest shared_pool_ask_live covers several clients."""
+    require("shared_link_launches" in report, "not attached to the shared link")
+    require(report["shared_link_launches"] == 0, "a lone client made shared link reservations")
+
+
 def page_service_ns(pool):
     """Unloaded one-page service, independent of the exposed stall and overlap."""
     def transfer(bandwidth, stacks=1):
         return (pool["page_bytes"] * stacks * 10**9 + bandwidth - 1) // bandwidth
     bandwidth = int(pool["bandwidth_bytes_per_s"] * (1 - pool.get("native_tsv_utilization", 0)))
-    ns = max(pool["read_latency_ns"], transfer(bandwidth, pool["stacks"]))
+    stream = transfer(bandwidth, pool["stacks"])
     link = pool.get("link")
-    if link:
-        ns += transfer(link["bandwidth_bytes_per_s"]) + link["rtt_ns"]
-    return ns
+    if link:  # the link forwards the page while the stack sends it
+        stream = max(stream, transfer(link["bandwidth_bytes_per_s"]))
+    return pool["read_latency_ns"] + stream + (link["rtt_ns"] if link else 0)
 
 
 def check_binding(arch, receipt):
@@ -49,9 +56,18 @@ def check_binding(arch, receipt):
 def check_wait(run, counters, profile, zero):
     require(run["profile"] == str(profile) and run["triton_exact_bindings"] > 0,
             "wrong profile or no Triton binding")
-    require(counters and counters.get("critical_wait_ns", 0) > 0, "missing modeled stall")
+    require(counters, "missing wait counters")
     actual = counters["realized_wait_ns"]
     require(actual == 0 if zero else actual > 0, "unexpected realized wait")
+    # The in-kernel wait measures the stall by waiting, so the zero-injected control reports pages only.
+    require(zero or counters.get("critical_wait_ns", 0) > 0, "missing modeled stall")
+
+
+def check_stacks(report):
+    """Interleaved pages use eight stacks at half the TSV bandwidth. Only the settle step records the busiest stack."""
+    require(report["stacks"] == 8 and report["stack_transfer_ps"] == 42667 and report["pages"] > 0
+            and (report["wait_pages"] > 0 or 0 < report["busiest_stack_pages"] < report["pages"]),
+            "missing interleaved stack traffic or wrong TSV allocation")
 
 
 def check_k0(native, zero, nominal, profile):
@@ -157,13 +173,14 @@ def run_cell(out, kind, mode, name, model, wait_blocks=0):
         require((work / "shared.pool").stat().st_size > 0, "shared pool unused")
         if kind == "k0":
             report = json.loads((work / "k0.report/fast-settle-report.json").read_text())
-            require(report["shared_link_launches"] > 0, "no shared link reservations")
+            check_lone_client(report)
     if name == "interleaved" and kind == "k0":
         report = json.loads((work / "k0.report/fast-settle-report.json").read_text())
-        require(report["stacks"] == 8 and report["stack_transfer_ps"] == 42667
-                and 0 < report["busiest_stack_pages"] < report["pages"],
-                "missing interleaved stack traffic or wrong TSV allocation")
+        check_stacks(report)
     record = json.loads(result.read_text())
+    if kind == "qwen" and name:
+        report = json.loads((result.parent / "fast-settle-report.json").read_text())
+        require(report["pages"] > 0, "no modeled HBF pages")
     if kind == "k0" and name:
         pool = json.loads(Path(record["profile"]).read_text())["pools"][0]
         for case in record["cases"]:

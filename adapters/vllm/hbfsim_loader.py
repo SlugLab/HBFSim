@@ -403,6 +403,7 @@ class NativeTimingSession:
             )
         self._config = config
         self._ranges = []
+        self._gap_tensors = []
         _OPEN_SESSIONS.add(self)
 
     def is_open(self) -> bool:
@@ -467,6 +468,19 @@ class NativeTimingSession:
 
         self._ranges.append((address, size))
 
+    def occupy_gaps(self) -> dict[str, int]:
+        """Call after the last register_storage(). Keeps PyTorch from placing
+        other tensors between the registered ranges until close(): see
+        occupy_gaps(). HBFSIM_OCCUPY_GAPS=0 leaves the gaps free."""
+        self._gap_tensors = []
+        if os.environ.get("HBFSIM_OCCUPY_GAPS", "1") == "0" or not self._ranges:
+            return {"occupied_bytes": 0, "left_bytes": 0}
+        self._gap_tensors, left = occupy_gaps(
+            min(address for address, _ in self._ranges),
+            max(address + size for address, size in self._ranges))
+        return {"occupied_bytes": sum(t.numel() for t in self._gap_tensors),
+                "left_bytes": left}
+
     def cold_copy(self, report_dir: str) -> "NativeTimingSession":
         """Rebind the live model's exact ranges to a new, empty simulator."""
         if self.is_open() or not self._ranges:
@@ -475,12 +489,14 @@ class NativeTimingSession:
         try:
             for address, size in self._ranges:
                 other.register_storage(address, size)
+            other.occupy_gaps()
         except BaseException:
             other.close()
             raise
         return other
 
     def close(self) -> None:
+        self._gap_tensors = []
         if not getattr(self, "_handle", None) or not self._handle.value:
             return
         status = self._library.hbfsim_vllm_session_close(
@@ -497,6 +513,44 @@ class NativeTimingSession:
             self.close()
         except Exception:
             pass
+
+
+def occupy_gaps(low: int, high: int, limit: int = 256 << 20) -> tuple[list[Any], int]:
+    """Occupy the free blocks of PyTorch's allocator in [low, high).
+
+    Rewritten kernels look up every load between the lowest and the highest
+    registered address in the page states. A temporary tensor that PyTorch
+    places in a hole between two weights is therefore read through the claim
+    path, which costs GPU time that belongs to no HBF page. Returns the tensors
+    that hold the blocks and the free bytes that are left; limit bounds the
+    memory held.
+    """
+    import torch
+
+    def free() -> list[int]:
+        return sorted((block["size"] for segment in torch.cuda.memory_snapshot()
+                       if tuple(segment.get("segment_pool_id", (0, 0))) == (0, 0)
+                       for block in segment["blocks"]
+                       if block["state"] == "inactive" and low <= block["address"] < high),
+                      reverse=True)
+
+    kept: list[Any] = []
+    others = []  # equal blocks elsewhere, held until the ones inside are found
+    for size in free():
+        while sum(t.numel() for t in kept) + size <= limit:
+            reserved = torch.cuda.memory_reserved()
+            try:
+                tensor = torch.empty(size, dtype=torch.uint8, device="cuda")
+            except torch.cuda.OutOfMemoryError:
+                break
+            if low <= tensor.data_ptr() < high:
+                kept.append(tensor)
+                break
+            others.append(tensor)
+            if torch.cuda.memory_reserved() > reserved:  # no free block of this size was left
+                break
+    del others
+    return kept, sum(free())
 
 
 @dataclasses.dataclass
@@ -739,6 +793,7 @@ def register_model_storages(
         session = session_factory(config)
         for address, bytes_to_register in ranges:
             session.register_storage(address, bytes_to_register)
+        gaps = session.occupy_gaps() if hasattr(session, "occupy_gaps") else None
         manifest = {
             "schema_version": 2,
             "status": "REGISTERED_PENDING_INSTRUMENTATION",
@@ -750,6 +805,7 @@ def register_model_storages(
             "unique_storage_count": len(registered),
             "selected_bytes": sum(size for _, size in registered),
             "registered_bytes": sum(size for _, size in ranges),
+            "gaps": gaps,
             "profile_path": config.profile_path,
             "timing_model": config.timing_model,
             "ucie_placement": ({

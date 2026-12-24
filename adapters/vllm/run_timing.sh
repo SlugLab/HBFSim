@@ -23,6 +23,9 @@ while (( $# )); do
             has_ratio=x; args+=("$1"); shift ;;
         --placement) HBFSIM_PLACEMENT=${2:?missing placement}; shift 2 ;;
         --placement=*) HBFSIM_PLACEMENT=${1#*=}; shift ;;
+        # Counting accesses costs the default FAST kernels an instruction or two
+        # per load, so the pass leaves it out of runs that do not ask for it.
+        --request-accounting) export HBFSIM_FAST_ACCESS_COUNT=1; args+=("$1"); shift ;;
         --profile) profile=${2:?missing profile}; args+=("$1" "$2"); shift 2 ;;
         --profile=*) profile=${1#*=}; args+=("$1"); shift ;;
         *) args+=("$1"); shift ;;

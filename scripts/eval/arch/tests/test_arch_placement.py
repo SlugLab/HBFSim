@@ -135,14 +135,13 @@ def test_static_hot_keeps_nonexpert_and_hottest_experts_within_budget(tmp_path, 
             assert address + size <= r.address or r.address + r.size <= address
 
 
-def test_static_hot_merges_adjacent_slices(tmp_path, monkeypatch):
+def test_static_hot_preserves_adjacent_cuda_allocations(tmp_path, monkeypatch):
     write_config(tmp_path, monkeypatch, placement={"policy": "static_hot", "hbm_budget_bytes": 0x900})
     storages = moe_storages()
-    ranges, record = ap.plan_ranges(registered(storages), str(tmp_path))
-    # budget holds only the non-expert weights; each layer's w13+w2 storages are
-    # contiguous, so the expert bytes collapse to one range per layer
+    ranges, record = ap.plan_registrations(registered(storages), str(tmp_path))
+    # Adjacent w13 and w2 allocations must each be registered separately.
     assert record["resident_experts"] == []
-    assert len(ranges) == LAYERS
+    assert ranges == [(s.address, s.size) for s in storages[:2 * LAYERS]]
     assert record["routing_source"] == "uniform_order_assumed"
 
 
@@ -299,3 +298,121 @@ def test_session_records_routing_counts_and_runtime_summary(tmp_path, monkeypatc
 def test_after_model_load_without_config_is_a_noop(tmp_path):
     assert ap.after_model_load(FakeModel(), str(tmp_path), register_atexit=False) is None
     assert not (tmp_path / "arch-runtime.json").exists()
+
+
+def test_routed_w2_one_device_call_for_the_current_layer():
+    calls = []
+    def submit(*args):
+        calls.append(args)
+        return 0
+    slices = ap.expert_slices(moe_storages())
+    routed = ap.RoutedW2(slices, submit, stream_getter=lambda: 7)
+    ids = types.SimpleNamespace(is_cuda=True, dtype="torch.int32", is_contiguous=lambda: True,
+                                numel=lambda: 3, data_ptr=lambda: 0x4000)
+    routed.on_route(1, ids)
+    first = next(s for s in slices if s.kind == "w2_weight" and s.layer == 1)
+    assert calls == [(first.address, SLICE_W2, E, 0x4000, 3, 7)]
+    gated = ap.RoutedW2(slices, submit, stream_getter=lambda: 7, min_routes=4)
+    gated.on_route(1, ids)
+    assert len(calls) == 1 and gated.stats["route_calls"] == 1
+    ids.numel = lambda: 4
+    gated.on_route(1, ids)
+    assert len(calls) == 2
+    assert gated.stats["api_status"] == "AVAILABLE"
+    with pytest.raises(ValueError):
+        ap.PrefetchEngine({}, "routed_w2", None)
+
+
+class RowsLibrary:
+    """Stands in for the launch gate: records the row prefetches."""
+    def __init__(self):
+        self.calls = []
+        library = self
+
+        class Entry:
+            def __init__(self, name):
+                self.name = name
+
+            def __call__(self, *args):
+                library.calls.append((self.name, args))
+                return 0
+
+        self.hbfsim_prefetch_rows_async = Entry("ids")
+        self.hbfsim_prefetch_best_rows_async = Entry("scores")
+
+
+def early_model(torch, hidden=16):
+    class Norm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.rand(hidden) + 0.5)
+
+        def forward(self, x, residual=None):
+            if residual is not None:
+                x = x + residual
+            scaled = x / x.pow(2).mean(-1, keepdim=True).sqrt() * self.weight
+            return scaled if residual is None else (scaled, x)
+
+    class Moe(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = torch.nn.Linear(hidden, E, bias=False)
+            self.top_k = 2
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm, self.post_attention_layernorm, self.mlp = Norm(), Norm(), Moe()
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList(Layer() for _ in range(LAYERS))
+
+    torch.manual_seed(1)
+    return Model()
+
+
+def test_early_policy_routes_the_hidden_state_that_enters_the_layer():
+    torch = pytest.importorskip("torch")
+    slices = ap.expert_slices(moe_storages())
+    library, model = RowsLibrary(), early_model(torch)
+    early = ap.EarlyExperts(slices, library, stream_getter=lambda: 7, measure_recall=True)
+    assert early.install(model) == LAYERS
+    x, residual = torch.randn(3, 16), torch.randn(3, 16)
+    layer = model.layers[1]
+    layer.input_layernorm(x, residual)
+    # The scaled router ranks as router(post_norm(entering hidden state)).
+    expected = layer.mlp.gate(layer.post_attention_layernorm(x + residual)).topk(2).indices
+    assert torch.equal(early.predicted[1], expected)
+    name, args = library.calls[0]
+    row = {k: next(s for s in slices if s.kind == k and s.layer == 1) for k in ("w13_weight", "w2_weight")}
+    assert name == "scores"
+    assert args[:5] == (row["w13_weight"].address, SLICE_W13, row["w2_weight"].address, SLICE_W2, E)
+    assert args[6:] == (3, 2, 7)
+    # One launch before attention, one for the W2 the prediction missed.
+    real = expected.clone()
+    real[0, 0] = next(e for e in range(E) if e not in expected[0].tolist())
+    early.on_route(1, real.to(torch.int32))
+    assert [c[0] for c in library.calls] == ["scores", "ids"]
+    assert library.calls[1][1][:5] == (row["w2_weight"].address, SLICE_W2, None, 0, E)
+    recall = early.summary()["recall"]
+    assert [(r["phase"], r["layer"], r["routes"], r["routes_predicted"]) for r in recall] == \
+        [("decode", 1, 6, 5)]
+
+
+def test_early_policy_long_prefill_and_lookahead():
+    torch = pytest.importorskip("torch")
+    library, model = RowsLibrary(), early_model(torch)
+    early = ap.EarlyExperts(ap.expert_slices(moe_storages()), library, stream_getter=lambda: 7,
+                            lookahead=1, routed_w2=False)
+    assert early.install(model) == LAYERS - 1  # no layer enters before the first
+    hidden = torch.randn(ap.EarlyExperts.MAX_RANKED + 1, 16)
+    model.layers[0].input_layernorm(hidden)
+    name, args = library.calls[0]
+    w13 = next(s for s in ap.expert_slices(moe_storages()) if s.kind == "w13_weight" and s.layer == 1)
+    assert name == "ids" and args[0] == w13.address and args[6] == 2 * (ap.EarlyExperts.MAX_RANKED + 1)
+    early.on_route(1, None)
+    assert len(library.calls) == 1
+    with pytest.raises(ValueError):
+        ap.EarlyExperts([], library, lookahead=2)

@@ -28,6 +28,9 @@ int hbfsim_vllm_session_close(hbfsim_vllm_session** session);
 /* Wait counters of the session's context (hbfsim_get_wait_stats). */
 int hbfsim_vllm_session_wait_stats(hbfsim_vllm_session* session,
                                    hbfsim_wait_stats* out);
+/* Page placement array of the session's context (hbfsim_fast_page_states). */
+int hbfsim_vllm_session_page_states(hbfsim_vllm_session* session,
+                                    hbfsim_page_states* out);
 const char* hbfsim_vllm_status_string(int status);
 
 #ifdef __cplusplus

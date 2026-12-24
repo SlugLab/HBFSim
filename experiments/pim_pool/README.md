@@ -32,14 +32,15 @@ pinned bpftime commit even in a CPU build. The option defaults to `OFF`.
 ```sh
 git submodule update --init third_party/bpftime
 cmake -S . -B build-pim -DHBFSIM_ENABLE_CUDA=OFF -DHBFSIM_ENABLE_MQSIM=OFF -DHBFSIM_ENABLE_PIM_POOL=ON
-cmake --build build-pim -j1 --target hbfsim_pim_replay pim_pool_test pim_node_test hbfpim hbfsim_arch_pool_tests
-ctest --test-dir build-pim -R '^(pim_pool|pim_node|pim_live|pim_rpc|arch_pool)$' --output-on-failure
+cmake --build build-pim -j1 --target hbfsim_pim_replay hbfsim_pim_cluster pim_pool_test pim_node_test pim_cluster_test hbfpim hbfsim_arch_pool_tests
+ctest --test-dir build-pim -R '^(pim_(pool|node|live|rpc|cluster|cluster_cli|requests)|arch_pool)$' --output-on-failure
 export HBFPIM_LIB="$PWD/build-pim/libhbfpim.so"
 export PYTHONPATH="$PWD/adapters${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-The five CPU tests cover the shared timing primitives, the pool, the GPU
-group model, the live adapter and protocol error handling. For a first call,
+The eight CPU tests cover the shared timing primitives, the pool, the GPU
+group model, the live adapter, protocol error handling, the multi-host event
+loop, its command line and the trace converter. For a first call,
 send two tokens to the same eight experts. No checkpoint is required.
 
 ```sh
@@ -104,6 +105,74 @@ The example prints line counts of 206, 49, 7, 48 and 48 respectively, followed b
 | `mixed.csv` | Synthetic decode and prefill sharing a pool, independent of the supplied trace. |
 
 The driver expects the B16 fixture with header step,layer,row,e0,...,e7 and contiguous zero-based indices. Each layer has sixteen rows with eight distinct expert IDs from 0 to 127. GPU input has 48 lines, each with three whitespace-separated durations in ns for the first half, second half and full batch. The driver writes pool_ns.txt, weight_ns.txt and layers.csv for the first step. Use a fresh output directory. The API accepts other dimensions through Config. Synthetic examples use seed 2312, uniform sampling without replacement per token and a fresh stream per batch size.
+
+## Several hosts in front of one pool
+
+`hbfsim_pim_cluster` replays request arrivals on N GPU hosts and reports the
+time between tokens. Each host batches its own requests. In every layer it runs
+attention, sends one expert command the moment attention ends, computes its own
+half on the GPU, and starts the next layer when both halves are done.
+
+```sh
+python3 experiments/pim_pool/mooncake_requests.py conversation_trace.jsonl > requests.csv
+cluster="$PWD/build-pim/hbfsim_pim_cluster"
+load="hosts=8 rate=3 seconds=150 warm=90 dispatch=least"
+"$cluster" routes.csv timing.csv requests.csv mode=gpu $load
+"$cluster" routes.csv timing.csv requests.csv mode=pool stacks=12 $load
+"$cluster" routes.csv timing.csv requests.csv mode=own stacks=3 $load
+```
+
+| Input | Columns |
+|---|---|
+| routes | `step,layer,row,e0..e7`, recorded router output, every token in all layers |
+| timing | `batch,attn_ns,half_ns,full_ns`, GPU time of one layer. Interpolated between batches, never extrapolated above the largest. |
+| requests | `arrival_us,input,output,parent`. `parent` is the row of the request that holds the longest matching prefix, or -1. |
+
+| `mode` | Expert work |
+|---|---|
+| `gpu` | whole experts on the host GPU. Use its percentile as the deadline. |
+| `ideal` | half on the GPU, the pool answers at once. A lower bound for the next two. |
+| `pool` | one pool of `stacks` for all hosts, `link` and `rtt` |
+| `own` | one board of `stacks` per `share` hosts, `own_link` and `own_rtt` |
+| `overlap` | prints distinct experts per batch, as drawn and as recorded |
+
+- `dispatch=sticky` sends a request to the host of its parent and roots round
+  robin, so placement is the same in every mode. `least` picks the host with the
+  fewest active requests at arrival, which depends on the speed of the mode.
+- `cohorts=2` splits the requests of a host into two groups that share its GPU
+  first come, first served.
+- `parts=N` cuts a batch into at most N parts when that is predicted to be
+  faster. Each part runs its attention and sends its own command, so the board
+  works while the GPU runs attention of the next part. The GPU half stays one
+  job for the whole batch after the last command, and a part starts its next
+  layer when that job and its own reply are done. At every step the program plays one
+  layer twice on an idle copy of the box for 1 to N parts and takes the shortest second
+  period, so it does not foresee other hosts. The default 1 keeps the batch whole.
+  Compare `cohorts=1`, `cohorts=2` and `parts=3` for every mode and take the best
+  of each: a private board looks much worse than it is without `parts`.
+- `cables=1` gives every host of a box its own link of the stated speed. The
+  default is one link per box. Commands are served in the order in which they
+  leave the hosts.
+- `spill=N` with `dispatch=sticky` sends a request to the least loaded host
+  when its home host has at least N more active requests.
+- `tr=T` is the page sense time in ns, 4000 by default. Every command adds it once
+  on every stack it uses, also behind a queue, so many small commands on a wide box
+  pay it more often. `tr=1` shows how much of a result that charge causes.
+- `eighths=E` replaces `stacks`. A board of E/8 stacks is modeled as ceil(E/8)
+  equal stacks whose bandwidth, planes, operations and capacity are scaled down
+  together. `unit=64` counts in 1/64 stacks instead. `small=1` models E separate devices of 1/8 speed instead. That is
+  much slower when a batch touches fewer experts than there are devices.
+- `constant=B steps=S` replaces the arrivals by a fixed batch. `shape=same` and
+  `shape=shift` give all hosts identical requests, at the same time or rotated.
+- A request always follows the same recorded token sequence, whatever the mode.
+  Percentiles are over tokens whose step starts after `warm` seconds. The column
+  `queued` counts requests held back by the `cap` on active requests.
+
+Prefill, sampling, KV capacity and packet loss are not modeled, and GPU times
+have no jitter unless `jitter` is set. The event loop evaluates the pool with
+[fast_pool.hpp](fast_pool.hpp), which `pim_cluster_test` compares with
+`Pool::issue` on 1,920 random commands. The program predicts service times. It
+does not measure a deployment.
 
 ## Timing assumptions
 

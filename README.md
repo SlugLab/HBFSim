@@ -43,7 +43,7 @@ The [v1.0 release notes](docs/releases/v1.0.0.md) preserve the earlier measureme
 - [Hybrid](docs/reference/hybrid.md) lets you choose the fraction of timing requests sent to MQSim. [FAST Capacity](docs/reference/capacity-fast.md) handles hits on eligible read-only file mappings on the GPU.
 - [TMA](docs/reference/tma.md) can overlap a tiled read with independent work in one CTA. The consumer waits for both the native barrier and modeled service.
 - [HBF Pool](docs/perf/shared-hbf-pool.md) can share one demand queue across GPUs on separate hosts over SSH. Each GPU keeps its own cache.
-- [MoE expert commands](experiments/pim_pool/README.md) model one or eight logical GPUs sharing a remote HBF service. Each group sends one command per routed layer. The pool reads expert weights locally and returns a partial output vector. A separate CPU service can compute the vector from Qwen3-30B-A3B weights over TCP.
+- [MoE expert commands](experiments/pim_pool/README.md) model one or eight logical GPUs sharing a remote HBF service. Each group sends one command per routed layer. The pool reads expert weights locally and returns a partial output vector. A separate CPU service can compute the vector from Qwen3-30B-A3B weights over TCP. The program `hbfsim_pim_cluster` replays request arrivals from a public trace on several GPU hosts and reports the time between tokens in three setups: all hosts share one HBF box, each host or every few hosts have their own box, or the GPU computes everything ([Several hosts in front of one pool](experiments/pim_pool/README.md#several-hosts-in-front-of-one-pool)). It predicts service times from measured GPU times; it does not measure a deployment.
 - The [SASS workflow](scripts/sass_workflow.py) recovers observed entries with their original launch layouts and checks their outputs on the GPU before binding. See the [recovery guide](docs/reference/sass-recovery.md).
 - The standalone [HBF-IR prototype](tools/hbfir/README.md) instruments PTX and AMDGPU LLVM IR. AMD validation covers compilation and disassembly only.
 
@@ -143,7 +143,7 @@ HBFSim is used to evaluate various questions on real LLM workloads, for example:
 <a id="quickstart"></a>
 ## Quick start
 
-To simulate an expert command on a CPU, follow the [five tests and two-token example](experiments/pim_pool/README.md#build-and-test). The experimental CMake option `HBFSIM_ENABLE_PIM_POOL` defaults to `OFF`. The example requires neither a GPU nor a model download. Selecting the `hbf-pool` placement alone enables only the shared page link.
+To simulate an expert command on a CPU, follow the [eight tests and two-token example](experiments/pim_pool/README.md#build-and-test). The experimental CMake option `HBFSIM_ENABLE_PIM_POOL` defaults to `OFF`. The example requires neither a GPU nor a model download. Selecting the `hbf-pool` placement alone enables only the shared page link.
 
 On a [configured GPU host](docs/perf/deploy.md), build and check one placement
 or add a local model to compare output tokens across all five placements.

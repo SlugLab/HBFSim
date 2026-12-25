@@ -1846,6 +1846,11 @@ TransformResult transform_ptx(const TransformRequest& request)
         static const std::regex refused(
             R"(cp\.async\.mbarrier|cp\.async\.bulk|cp\.reduce\.async|@!?%[A-Za-z0-9_$]+\s+cp\.async\.(commit_group|wait_group|wait_all))");
         if (std::regex_search(request.full_ptx, refused)) return fallback("async_copy_completion_without_wait_group");
+        if (auto plain = wait::drop_row_labels(request.full_ptx); plain != request.full_ptx) {
+            auto other = request;
+            other.full_ptx = std::move(plain);
+            return transform_ptx(other);
+        }
         wait_plans = wait::plan_module(request.full_ptx);
         for (const auto& name : settle_entries(request)) {
             if (const auto& plan = wait_plans[name]; !plan.refusal.empty()) return fallback("wait_" + plan.refusal);

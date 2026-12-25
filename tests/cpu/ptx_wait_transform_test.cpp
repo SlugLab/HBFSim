@@ -544,6 +544,102 @@ void check_each_load()
     // The one boundary is the loop's label, with the loads in front of it.
     CHECK(shared.uses_in_loop == 2 && shared.boundaries == 1);
 }
+
+// Two rows of one matrix per pass, as in a recovered tensor-core kernel. One
+// last-page register for both would make every load claim its page on every pass.
+const std::string kTileUse =
+    "\tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f1, %f2, %f3, %f4}, "
+    "{%r1, %r2, %r3, %r4}, {%r5, %r6}, {%f1, %f2, %f3, %f4};\n";
+const std::string kTile = R"(.version 9.0
+.target sm_120
+.address_size 64
+
+.visible .entry tile_kernel(
+	.param .u64 tile_kernel_param_0,
+	.param .u64 tile_kernel_param_1
+)
+{
+	.reg .b32 	%r<40>;
+	.reg .f32 	%f<8>;
+	.reg .pred 	%p<4>;
+	.reg .b64 	%rd<20>;
+
+L_0000:
+	ld.param.u64 	%rd1, [tile_kernel_param_0];
+L_0010:
+	ld.param.u64 	%rd2, [tile_kernel_param_1];
+L_0020:
+	mov.b32 	%r30, 0;
+L_0030:
+	ld.global.v4.u32 	{%r1, %r2, %r3, %r4}, [%rd1];
+L_0040:
+	ld.global.v4.u32 	{%r5, %r6, %r7, %r8}, [%rd2];
+L_0050:
+	add.s64 	%rd1, %rd1, 16;
+L_0060:
+	add.s64 	%rd2, %rd2, 16;
+L_0070:
+)" + kTileUse + R"(L_0080:
+	add.s32 	%r30, %r30, 1;
+L_0090:
+	setp.lt.s32 	%p1, %r30, 100;
+L_00a0:
+	@%p1 bra 	L_0030;
+L_00b0:
+	st.global.f32 	[%rd2], %f1;
+L_00c0:
+	ret;
+}
+)";
+
+void check_matrix_rows()
+{
+    for (const bool each : {false, true}) {
+        auto request = request_for(kTile);
+        request.fast_wait_each_load = each;
+        const auto body = entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "tile_kernel");
+        for (const std::string row : {"%hbfsim_w_r0", "%hbfsim_w_r1"}) {
+            CHECK(count(body, ", " + row + ", %hwx_c;") == 1);
+            CHECK(count(body, "mov.u32 " + row + ", ") == 1);
+        }
+        CHECK(count(body, "%hbfsim_w_l") == 0);
+        // The rows of a group are a fixed number of pages apart. Were the group's turn on the
+        // word of its first page, all groups would share a few words of the queue.
+        CHECK(count(body, "add.u32 %hbfsim_w_c, %hbfsim_w_c, 5;") == 1);
+        CHECK(count(body, "and.b32 %hwx_u, %hbfsim_w_c, %hwx_u;") >= 1);
+#if defined(HBFSIM_TEST_PTXAS)
+        std::ofstream("wait_tile.ptx") << hbfsim::ptx::transform_ptx(request).output_ptx;
+        CHECK(std::system((std::string(HBFSIM_TEST_PTXAS) + " -arch=sm_120 wait_tile.ptx -o wait_tile.cubin").c_str()) == 0);
+#endif
+        // Any other loop keeps its one register.
+        request.full_ptx = replaced(kTile, kTileUse, "\tadd.s32 \t%r9, %r1, %r5;\n");
+        const auto other = entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "tile_kernel");
+        CHECK(count(other, "%hbfsim_w_r") == 0 && count(other, "%hbfsim_w_c") == 0 && count(other, ", %hbfsim_w_l, %hwx_c;") == 2);
+    }
+}
+
+// The lifter puts the address of the SASS row before every instruction as a label. One
+// that no branch names is no place where paths meet: the loads around it stay in flight
+// together, as in the native kernel, and wait at their first use.
+void check_row_labels()
+{
+    const std::string use = "// HBFSim FAST wait: use ";
+    for (const bool each : {false, true}) {
+        auto request = request_for(kTile);
+        request.fast_wait_each_load = each;
+        const auto body = entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "tile_kernel");
+        CHECK(count(body, use) == 1);
+        CHECK(body.find("%r7, %r8}, [%rd2];") < body.find(use) && body.find(use) < body.find("mma.sync"));
+        CHECK(count(body, "\nL_0030:\n") == 1 && count(body, "\nL_0040:\n") == 0);
+        // A row that a branch names keeps its label, and so does any other label.
+        request.fast_wait_each_load = false;
+        for (const std::string& text : {replaced(kTile, "L_0020:\n", "L_0020:\n\tsetp.eq.u64 \t%p2, %rd1, 0;\n\t@%p2 bra \tL_0040;\n"),
+                                        replaced(kTile, "L_0040:", "$L_0040:"), replaced(kTile, "L_0040:", "L_again:")}) {
+            request.full_ptx = text;
+            CHECK(count(entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "tile_kernel"), use) == 2);
+        }
+    }
+}
 #endif
 
 int main()
@@ -561,6 +657,8 @@ int main()
     return 0;
 #else
     check_each_load();
+    check_matrix_rows();
+    check_row_labels();
     {
         // The claims of a copy group hold the warp back: their time moves the group's
         // deadline if asked for. Pools that go page by page do it anyway.

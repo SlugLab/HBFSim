@@ -119,6 +119,11 @@ struct Plan {
     std::vector<Register> registers;
     std::map<std::string, std::uint32_t> nesting;  // loops around each of the kernel's labels
     bool loop_loads{false};       // an ordinary global load lies in a loop
+    // Ordinary loads in an innermost loop of tensor-core instructions, by line: the
+    // register of each one's last page. Such a loop reads several rows of a matrix
+    // at a time, and each row has its page.
+    std::map<std::size_t, std::uint32_t> rows;
+    std::uint32_t row_registers{0};  // the most in one loop
     // Loads that read on from one register at a constant step, by line (see
     // gather_loads()).
     struct Stream {
@@ -152,6 +157,11 @@ std::string mark_frequencies(const std::string& ptx, const std::map<std::string,
 // nothing in between forbids it. ptxas issues such loads together in the native
 // kernel; the page tests would keep them apart.
 std::string gather_loads(const std::string& ptx);
+
+// The module without the labels of the SASS lifter (sass/lifter: L_ and the address of
+// the row, before every instruction) that no statement names. They would end a basic
+// block at every instruction.
+std::string drop_row_labels(const std::string& ptx);
 
 // What the pool and the run ask for; see "Pools" above.
 struct Options {
@@ -228,7 +238,7 @@ private:
     std::string next_turn(const std::vector<Site>& sites, const std::string& pages, const std::string& start,
                           const std::string& all = {}) const;
     bool carries() const { return options_.each_load && !plan_.forward.empty(); }
-    bool counts_words() const { return plan_.copies != 0 || options_.reads; }
+    bool counts_words() const { return plan_.copies != 0 || plan_.row_registers != 0 || options_.reads; }
     std::string claim_inputs() const;
     std::string deadline(bool blocked, const std::vector<std::string>& also = {}) const;
     std::string wait_held(std::uint64_t id, const std::set<std::string>& used);

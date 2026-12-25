@@ -296,6 +296,31 @@ bool plain_load(const PtxMemoryOp& op, const std::string& line)
 
 }  // namespace
 
+std::string drop_row_labels(const std::string& ptx)
+{
+    static const std::regex row(R"(^L_[0-9a-f]{4,}:$)"), name(R"(\bL_[0-9a-f]{4,}\b)");
+    std::set<std::string> named;
+    bool rows = false;
+    std::istringstream input(ptx);
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with("L_") && std::regex_match(line, row)) {
+            rows = true;
+            continue;
+        }
+        if (line.find("L_") == std::string::npos) continue;
+        for (std::sregex_iterator at(line.begin(), line.end(), name), end; at != end; ++at) named.insert(at->str());
+    }
+    if (!rows) return ptx;
+    std::string out;
+    out.reserve(ptx.size());
+    std::istringstream again(ptx);
+    for (std::string line; std::getline(again, line);) {
+        if (line.starts_with("L_") && std::regex_match(line, row) && !named.contains(line.substr(0, line.size() - 1))) continue;
+        out += line + "\n";
+    }
+    return out;
+}
+
 std::string gather_loads(const std::string& ptx)
 {
     // What no load moves across: other accesses to memory, synchronization, clocks.
@@ -383,7 +408,7 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
     std::size_t number = 0;
     std::uint32_t copies = 0;
     std::map<std::string, std::size_t> labels;
-    std::vector<std::size_t> loads, copy_lines;
+    std::vector<std::size_t> loads, copy_lines, tiles;       // tiles: tensor-core instructions
     std::vector<std::pair<std::size_t, std::size_t>> spans;  // loops: first and last line
     std::vector<std::pair<std::size_t, std::string>> branches;
     bool indexed = false;                                    // a branch over a table of labels
@@ -423,6 +448,7 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
             labels.clear();
             loads.clear();
             copy_lines.clear();
+            tiles.clear();
             spans.clear();
             branches.clear();
             indexed = false;
@@ -459,6 +485,7 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
             } else if (std::regex_search(line, m, label)) {
                 labels[m[1]] = number;
             }
+            if (line.find("mma.sync") != std::string::npos) tiles.push_back(number);
             static const std::regex declaration(R"(^\s*\.reg\s+\.[a-z](32|64)\s+(%[A-Za-z_$]+)<)");
             if (std::regex_search(line, m, declaration)) {
                 families[m[2]] = m[1] == "64" ? 8 : 4;
@@ -523,13 +550,25 @@ std::map<std::string, Plan> plan_module(const std::string& ptx)
                         plan.nesting[text] = static_cast<std::uint32_t>(heads.size());
                     }
                     const auto in_loop = [&](std::size_t l) { return plan.loops.contains(l); };
-                    plan.loop_loads = std::any_of(loads.begin(), loads.end(), in_loop);
                     plan.copies_before_loops = !std::all_of(copy_lines.begin(), copy_lines.end(), in_loop);
                     // A value that a loop takes from outside, or from its last
                     // pass, lives until the loop ends. Inner loops first.
                     std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
                         return a.second - a.first < b.second - b.first;
                     });
+                    std::map<std::pair<std::size_t, std::size_t>, std::uint32_t> rows;
+                    for (const auto l : loads) {
+                        const auto within = [](std::size_t at) {
+                            return [at](const auto& s) { return s.first <= at && at <= s.second; };
+                        };
+                        const auto loop = std::find_if(spans.begin(), spans.end(), within(l));
+                        if (loop == spans.end() ||
+                            std::none_of(tiles.begin(), tiles.end(), [&](std::size_t t) { return within(t)(*loop); })) continue;
+                        plan.rows[l] = rows[*loop]++;
+                        plan.row_registers = std::max(plan.row_registers, rows[*loop]);
+                    }
+                    plan.loop_loads = std::any_of(loads.begin(), loads.end(),
+                                                  [&](std::size_t l) { return in_loop(l) && !plan.rows.contains(l); });
                     for (auto& [text, value] : values) {
                         for (const auto& [first, last] : spans) {
                             const bool inside = std::any_of(value.lines.begin(), value.lines.end(),
@@ -627,6 +666,8 @@ std::string Emitter::prologue()
     }
     if (plan_.split) code += ".reg .b32 %hbfsim_w_o;\nmov.b32 %hbfsim_w_o, 0;\n";
     if (plan_.loop_loads) code += ".reg .b32 %hbfsim_w_l;\nmov.b32 %hbfsim_w_l, -1;\n";
+    if (plan_.row_registers != 0) code += ".reg .b32 %hbfsim_w_r<" + text(plan_.row_registers) + ">;\n";
+    for (std::uint32_t i = 0; i < plan_.row_registers; ++i) code += "mov.b32 %hbfsim_w_r" + text(i) + ", -1;\n";
     if (carries()) code += ".reg .b32 %hbfsim_w_k;\nmov.b32 %hbfsim_w_k, 0;\n";
     for (std::uint32_t i = 0; i < plan_.depth; ++i) code += "mov.b32 " + queue(i) + ", 0;\n";
     for (std::uint32_t i = 0; i < plan_.copies; ++i) code += "mov.b32 %hbfsim_w_p" + text(i) + ", -1;\nmov.b32 %hbfsim_w_d" + text(i) + ", 0;\n";
@@ -1140,8 +1181,9 @@ std::string Emitter::return_turns(const std::vector<Site>& sites) const
 
 // The turn of a group's new pages. A kernel with copies counts its warps' turns
 // in %hbfsim_w_c, so that they use the words equally even if there are few
-// pages. Other kernels save the register and take the word by the page: every
-// page has one turn per launch.
+// pages, and so does one that reads rows of a matrix (Plan::rows): the first
+// pages of its groups are a fixed number of pages apart. Other kernels save the
+// register and take the word by the page: every page has one turn per launch.
 // all: where the turn among all pages goes (see all_turn()), or empty.
 std::string Emitter::next_turn(const std::vector<Site>& sites, const std::string& pages, const std::string& start,
                                const std::string& all) const
@@ -1525,6 +1567,8 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
     const Site site{"%hwl_p" + n, "%hwl_v" + n, {}};
     out += body(".reg .b64 " + site.state + ";\n.reg .b32 " +
                     site.page + ";\n", n);
+    const auto row = plan_.rows.find(line_);
+    const auto last = row == plan_.rows.end() ? std::string("%hbfsim_w_l") : "%hbfsim_w_r" + text(row->second);
     // The load goes first, so that the claim runs beside it, unless the load
     // overwrites its own address.
     const bool before = std::find(destinations.begin(), destinations.end(), op.base_register) != destinations.end();
@@ -1532,12 +1576,12 @@ std::string Emitter::load(const PtxMemoryOp& op, const std::string& native,
                              "mov.b64 " + site.state + ", -1;\n"
                              "setp.lt.u32 %hwx_c, " + site.page + ", %hbfsim_w_pages;\n" + guard(op, "%hwx_c") +
                              (in_loop && !options_.reads
-                                  ? "setp.ne.and.u32 %hwx_c, " + site.page + ", %hbfsim_w_l, %hwx_c;\n"
+                                  ? "setp.ne.and.u32 %hwx_c, " + site.page + ", " + last + ", %hwx_c;\n"
                                   : std::string{}) +
                              // From here on: whether the lane's load is a request.
                              (options_.reads && options_.each_load ? "@!%hwx_c mov.u32 " + site.page + ", 0;\n"
                                                                    : std::string{});
-    std::string code = in_loop && !options_.reads ? "mov.u32 %hbfsim_w_l, " + site.page + ";\n" : std::string{};
+    std::string code = in_loop && !options_.reads ? "mov.u32 " + last + ", " + site.page + ";\n" : std::string{};
     // %hwl_t: when the region's first page was read (ready units; 0: none).
     code += "setp.ne.u32 %hwx_p, %hwl_t" + region_ + ", 0;\n"
             "mov.u64 %hwx_x, %globaltimer;\n"

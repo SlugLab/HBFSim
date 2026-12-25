@@ -197,7 +197,7 @@ f5e07e119ab0b1441cb53fb4918ca50cc46c30688e4619c2c018286c5551ed9d  docs/proofs/ar
 d531376a3b6ec89e31e251e7560c410430fc067a808241c998b631ea4e567ab0  docs/proofs/artifacts/2026-10-06-ucie-release-cpu/recovery-v5/readelf-on-worker.START.json
 586186dc5733106cb1069bfcdc46865be977e2ead73c6a18ac5f8f13c05a6359  docs/proofs/artifacts/2026-10-06-ucie-release-cpu/recovery-v5/relink-on-daemon-boundary.FINISH.json
 b3b0ff60fd74d28e5535b990040bc6e12de44f48fa552a7479a5748ad950f16b  docs/proofs/artifacts/2026-10-06-ucie-release-cpu/recovery-v5/relink-on-daemon-boundary.START.json
-2608da9145013e5a8fb437687fc8524411f3a4e8510f7a0764a294192178174e  docs/ref_article/README.md
+5c9fc4e7c12d4a0642898ec79d93f871267a2178481582582e075ea9f2f87115  docs/ref_article/README.md
 82165625b30a2a1c7e055935d2b35d8ca82726bd812b480d4845a906396c16a6  docs/ref_article/yang2023-cxlmemsim.txt
 8b0e8916e7ba091067665b4c729917f018f84e6351507bf77c91fb8dbb889a58  docs/ref_article/yang2025-egpu-ebpf-ptx-injection.txt
 3266af0bfe3dc0fe21e8a16210b315665139abf7e8aafdfd28134ba01b84fea9  docs/reference/configuration-details.md

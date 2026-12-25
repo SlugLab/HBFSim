@@ -58,9 +58,11 @@ jobs:
       - name: Run the CPU test suite
         # context_lifecycle peaks at about 15 GB with the full MQSim profile.
         # Keep it in the local suite until a smaller CI fixture is available.
+        # live_clock compares real time with the time of a modeled device; a
+        # shared runner cannot promise the time it needs.
         run: |
           ctest --test-dir build --output-on-failure --no-tests=error \
-            -E '^context_lifecycle$'
+            -E '^(context_lifecycle|live_clock)$'
 
   repository-hygiene:
     name: Repository hygiene

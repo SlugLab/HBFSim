@@ -525,6 +525,13 @@ bool RequestDispatcher::poll_once()
             aggregate.service_ns += completion->service_ns;
             aggregate.modeled_completion_ns =
                 completion->modeled_completion_ns;
+            if (engine_.lookahead_ns) {
+                const auto taken_by = group.original.arrival_ns + *engine_.lookahead_ns;
+                aggregate.modeled_ns = std::max(
+                    aggregate.modeled_ns,
+                    completion->modeled_completion_ns -
+                        std::min(completion->modeled_completion_ns, taken_by));
+            }
         }
         if (group.next_action < group.prepared.media_action_count) {
             if (!submit_next(descriptor->first, group)) {

@@ -219,6 +219,7 @@ int main(int argc, char** argv)
         std::unique_ptr<hbfsim::host_service::RequestDispatcher> dispatcher;
         std::function<bool()> poll_once;
         std::optional<hbfsim::host_service::ServiceClock> scaled;
+        std::optional<hbfsim::host_service::LiveClock> live;
         std::uint64_t round_ns = 0, media_requests = 0;
         bool advanced = false;  // MQSim has reached the horizon of this round
         // HBFSIM_THERMAL_CONFIG selects the thermal hook of the MQSim reference
@@ -313,16 +314,24 @@ int main(int argc, char** argv)
             hbfsim::host_service::kControlCapabilityCapacityMedia |
                 zero_wait_flag | (requested_flags & hbfsim::control_flags::kHybridQuota),
             std::memory_order_release);
-        // HBFSIM_COMPREHENSIVE_CLOCK=scaled: MQSim follows the GPU clock,
-        // time_scale times slower, instead of running ahead.
+        // free: every poll runs MQSim until it is idle. Its clock then leads the
+        // GPU's, a read that comes later starts at that later time, and a queue
+        // in front of the device is lost. Only the time of the simulation is
+        // meaningful. live and scaled: MQSim follows the GPU clock, at the
+        // device's own speed or time_scale times slower.
         const char* service_clock = std::getenv("HBFSIM_COMPREHENSIVE_CLOCK");
         const std::string_view clock_name{service_clock ? service_clock : ""};
         if (clock_name == "scaled") {
             if (fast_only || thermal_requested || programs != nullptr)
                 throw std::invalid_argument("HBFSIM_COMPREHENSIVE_CLOCK=scaled is for timing reads of MQSim");
             scaled.emplace(profile.time_scale, 100'000);
+        } else if (clock_name == "live") {
+            if (fast_only || thermal_requested || programs != nullptr || profile.time_scale != 1)
+                throw std::invalid_argument("HBFSIM_COMPREHENSIVE_CLOCK=live is for timing reads of MQSim with time_scale 1");
+            const char* ahead = std::getenv("HBFSIM_COMPREHENSIVE_LOOKAHEAD_NS");
+            live.emplace(ahead != nullptr && *ahead != 0 ? std::stoull(ahead) : 20'000);
         } else if (!clock_name.empty() && clock_name != "free") {
-            throw std::invalid_argument("HBFSIM_COMPREHENSIVE_CLOCK must be free or scaled");
+            throw std::invalid_argument("HBFSIM_COMPREHENSIVE_CLOCK must be free, live or scaled");
         }
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
             control, hbfsim::host_service::RequestDispatcher::Engine{
@@ -341,6 +350,7 @@ int main(int argc, char** argv)
                                  scheduled.arrival_ns = scaled->schedule(
                                      request.arrival_ns, media().current_time_ns());
                              } else {
+                                 if (live) live->observe(request.arrival_ns, monotonic_ns());
                                  scheduled.arrival_ns = std::max(
                                      scheduled.arrival_ns,
                                      media().current_time_ns());
@@ -355,10 +365,10 @@ int main(int argc, char** argv)
                          },
                          .run_next_completion = [&] {
                              if (!engine) return std::optional<hbfsim::HbfCompletion>{};
-                             if (scaled) {
+                             if (scaled || live) {
                                  if (!advanced) {
-                                     engine->advance_to(std::max(scaled->horizon(round_ns),
-                                                                 engine->current_time_ns()));
+                                     const auto horizon = scaled ? scaled->horizon(round_ns) : live->horizon(monotonic_ns());
+                                     engine->advance_to(std::max(horizon, engine->current_time_ns()));
                                      advanced = true;
                                  }
                                  return engine->take_ready();
@@ -372,8 +382,9 @@ int main(int argc, char** argv)
                              return completion;
                          },
                          .finalize = {},
-                         .begin_round = [&] { if (scaled) { round_ns = monotonic_ns(); advanced = false; } },
-                         .bounded = scaled.has_value(),
+                         .begin_round = [&] { if (scaled || live) { round_ns = monotonic_ns(); advanced = false; } },
+                         .bounded = scaled || live,
+                         .lookahead_ns = live ? std::optional{live->ahead_ns()} : std::nullopt,
             }, programs);
 #else
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
@@ -464,7 +475,8 @@ int main(int argc, char** argv)
                 if (adaptive) last_progress_ns = monotonic_ns();
             } else {
                 gate_tick();
-                const auto pause = last_progress_ns
+                const auto pause = live && dispatcher->pending() ? 0   // the next completion is microseconds away
+                    : last_progress_ns
                     ? hbfsim::host_service::poll_sleep_ns(monotonic_ns() - last_progress_ns)
                     : 1'000'000;
                 if (pause) std::this_thread::sleep_for(std::chrono::nanoseconds(pause));

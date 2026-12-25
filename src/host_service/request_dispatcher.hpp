@@ -60,6 +60,9 @@ public:
         // An engine with a clock: nullopt means that no further completion is
         // due yet, and the round ends.
         bool bounded{false};
+        // An engine that may run this far ahead of the GPU. A request it takes
+        // later than that after the arrival has waited: the rest counts.
+        std::optional<std::uint64_t> lookahead_ns{};
     };
 
     RequestDispatcher(ControlView control, Engine engine,
@@ -67,6 +70,7 @@ public:
 
     // Returns true when a request was consumed or a completion was published.
     bool poll_once();
+    [[nodiscard]] bool pending() const noexcept { return !groups_by_ticket_.empty(); }
 
 private:
     friend class RequestDispatcherTestAccess;

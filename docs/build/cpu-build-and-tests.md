@@ -5,18 +5,21 @@ out of the README so that the README keeps only the commands a new user runs.
 
 ## Test results with CUDA disabled
 
-With `HBFSIM_ENABLE_CUDA=OFF`, configure succeeds, the build completes, and ctest registers 115
-tests. With a `ptxas` from CUDA 13.1 all 115 passed. `tma_ptxpass` is skipped when CMake finds a
+With `HBFSIM_ENABLE_CUDA=OFF`, configure succeeds, the build completes, and ctest registers 118
+tests. With a `ptxas` from CUDA 13.1 all 118 passed. `tma_ptxpass` is skipped when CMake finds a
 `ptxas` older than CUDA 13.0. [CONTRIBUTING.md](../../CONTRIBUTING.md) gives the
 reason for the skip and what the CUDA-dependent tests check in this configuration.
 
-Two tests depend on the machine:
+Three tests depend on the machine:
 
 - `vmem_tuning` checks the calibration against its source CSV. The CSV is not in the repository. Without
   it (and without `HBFSIM_VMEM_SOURCE_CSV`) the test skips this check and still passes.
 - `context_lifecycle` builds a context from the `cd8p-vmem-p50` profile (1.92 TB, 4 KiB pages). The MQSim
   engine for this geometry used to need about 15 GB. MQSim now builds its page tables where requests
   touch them (test `mqsim_memory`), and the test passes with a memory limit of 6 GB. CI still excludes it.
+- `live_clock` runs readers in real time against the daemon, so the host must need less time per read than
+  the modeled drive. It is skipped in a build without optimisation and with fewer than four processors.
+  Run it on a machine that has processors to spare. CI excludes it.
 
 CI runs all other tests; see the
 [CI configuration](../../.github/workflows/ci.yml) and [TODO](../../TODO.md).

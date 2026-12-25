@@ -27,6 +27,11 @@ if(HBFSIM_ENABLE_MQSIM)
     add_test(NAME request_size COMMAND request_size_test)
     set_tests_properties(request_size PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+    # Reads of a device slower than the host, in real time against the daemon.
+    add_executable(live_clock_test tests/integration/live_clock_test.cpp)
+    target_link_libraries(live_clock_test PRIVATE hbfsim_core)
+    add_test(NAME live_clock COMMAND live_clock_test "$<TARGET_FILE:hbfsimd>")
+    set_tests_properties(live_clock PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 120)
     # The page tables of a device are built where requests touch them. One stack
     # of 512 GiB, eight stacks, and the largest geometry of the service profiles.
     add_executable(mqsim_memory_test tests/integration/mqsim_memory_test.cpp)

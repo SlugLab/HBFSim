@@ -88,6 +88,24 @@ hold back later requests. Give `ring_capacity` as many entries as a launch has r
 to 1,048,576 (256 MiB of host memory). Every load waits for its data
 in this path, and the kernel's own work counts at full speed only through the Native run.
 
+## Predict the time on a slow device
+
+By default (`HBFSIM_COMPREHENSIVE_CLOCK` unset or `free`) the daemon runs MQSim until it is idle
+at every poll. MQSim's clock then leads the GPU's, a read that comes later starts at that later
+time, and a queue in front of the device is lost. The host needs microseconds per read, far
+longer than HBF needs per page, so such a run measures the time of the simulation, not of HBF.
+
+For a device slower than the host, such as a drive read through page faults, set
+
+```sh
+export HBFSIM_COMPREHENSIVE_CLOCK=live     # "time_scale": 1
+```
+
+MQSim now stays with the GPU's clock and the kernel time is the prediction. The daemon may run
+`HBFSIM_COMPREHENSIVE_LOOKAHEAD_NS` (default 20,000) ahead, so that a completion reaches the GPU
+before its time. A read that arrives in between keeps its full latency. The device must need
+longer per read than MQSim (about 10 us on a server core); otherwise use `scaled`.
+
 ## What the ratio counts
 
 The ratio applies to service requests from timing ranges after warp grouping.

@@ -103,12 +103,12 @@ for each of the ten from the file itself is outstanding work:
 - `jeong2014-dynamic-program-erase-scaling`
 - `jouppi2023-tpu-v4-optically-reconfigurable`
 - `juravsky2024-hydragen-shared-prefix-attention`
-- `kim2024-duplex-moe-attention-accelerator`
 - `liu2012-retention-relaxation-nand-ssd`
 - `luo2018-3d-nand-early-retention-loss`
-- `pope2023-efficiently-scaling-transformer-inference`
+- `pope2022-efficiently-scaling-transformer-inference`
 - `sandisk2025-hbf-fact-sheet`
 - `yuan2024-llm-inference-roofline-survey`
+- `yun2024-duplex-moe-attention-accelerator`
 
 ---
 

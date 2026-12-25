@@ -140,6 +140,8 @@ int main()
     CHECK(!media_descriptor(malformed, 0x1000, 1, 0).valid);
     CHECK(valid_ring_capacity(2));
     CHECK(valid_ring_capacity(4096));
+    CHECK(valid_ring_capacity(1'048'576));
+    CHECK(!valid_ring_capacity(2'097'152));
     CHECK(!valid_ring_capacity(3));
     CHECK(saturating_add(std::numeric_limits<std::uint64_t>::max() - 1, 2) ==
           std::numeric_limits<std::uint64_t>::max());

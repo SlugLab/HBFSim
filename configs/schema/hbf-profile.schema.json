@@ -35,6 +35,7 @@
     "chips_per_channel": { "type": "integer", "minimum": 1 },
     "read_command_ns": { "type": "integer", "minimum": 0 },
     "page_buffers_per_bank": { "type": "integer", "minimum": 0 },
+    "request_bytes": { "type": "integer", "minimum": 64 },
     "planes_per_die": { "type": "integer", "minimum": 1 },
     "pages_per_block": { "type": "integer", "minimum": 1 },
     "channel_width_bits": { "type": "integer", "minimum": 1 },

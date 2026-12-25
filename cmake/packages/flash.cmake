@@ -12,12 +12,21 @@ endif()
 add_test(NAME fast_flash COMMAND fast_flash_test)
 set_tests_properties(fast_flash PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
+add_executable(service_clock_test tests/cpu/service_clock_test.cpp)
+target_compile_features(service_clock_test PRIVATE cxx_std_20)
+add_test(NAME service_clock COMMAND service_clock_test)
+
 if(HBFSIM_ENABLE_MQSIM)
     add_executable(flash_geometry_test tests/integration/flash_geometry_test.cpp)
     target_link_libraries(flash_geometry_test PRIVATE hbfsim_core)
     add_test(NAME flash_geometry COMMAND flash_geometry_test)
     set_tests_properties(flash_geometry PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 180)
+    add_executable(request_size_test tests/integration/request_size_test.cpp)
+    target_link_libraries(request_size_test PRIVATE hbfsim_core)
+    add_test(NAME request_size COMMAND request_size_test)
+    set_tests_properties(request_size PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
     # The page tables of a device are built where requests touch them. One stack
     # of 512 GiB, eight stacks, and the largest geometry of the service profiles.
     add_executable(mqsim_memory_test tests/integration/mqsim_memory_test.cpp)

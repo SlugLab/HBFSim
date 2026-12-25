@@ -66,6 +66,10 @@ public:
     // deadline_ns and return nullopt. Never advance beyond the horizon.
     // Unlike run_next_completion(), nullopt here does not mean lost work.
     std::optional<HbfCompletion> run_next_completion_until(std::uint64_t deadline_ns);
+    // The same in two steps, for many completions per step of the clock:
+    // advance exactly to deadline_ns, then take what is complete by then.
+    void advance_to(std::uint64_t deadline_ns);
+    std::optional<HbfCompletion> take_ready();
     [[nodiscard]] std::size_t pending() const noexcept;
     [[nodiscard]] std::uint64_t current_time_ns() const noexcept;
     // Reads served from a bank's page buffers (profile page_buffers_per_bank).

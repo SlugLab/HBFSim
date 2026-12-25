@@ -38,12 +38,32 @@ Pages are striped channel first, then bank (CWDP): page p is on bank p mod
 | `chips_per_channel` | independent units per channel | 1 |
 | `read_command_ns` | commands do not occupy the data bus and take this long | unset: ONFI timing, 290 ns of bus time per command |
 | `page_buffers_per_bank` | pages a bank keeps: a repeated read needs no array read | 0 |
+| `request_bytes` | bytes one read request moves, a power of two from 64 to `page_bytes` | unset: `page_bytes` |
 
 With the defaults, dies of one channel do not overlap their reads and a page is
 read again for every request. The older profiles keep that behavior.
 
 `flash_geometry_test` checks one read (20.06 us), bank conflicts, the page
 buffers and a sequential stream (1.52 TB/s).
+
+## Requests smaller than a page
+
+The OCP specification lets a host read a 4 KiB page in commands of 64 bytes (section
+5.3.1). `request_bytes` sets the size of one request in Comprehensive. The page keeps its
+bank and its array read. MQSim simulates the array read, and later requests to a page that
+is still in a buffer of its bank skip it.
+
+MQSim counts sectors of 512 bytes and whole nanoseconds, so it cannot time the transfer of
+64 bytes (0.67 ns on a channel of 96 GB/s). With `request_bytes` the adapter times every
+transfer in femtoseconds: one first-come first-served queue per channel, then the aggregate
+bandwidth of the profile. Requests served from a page buffer pay their transfer too. Each
+request has no further cost on the data bus, because commands have their own path.
+
+Without the key, one request reads `page_bytes` with the timing of MQSim. With
+`request_bytes` equal to `page_bytes`, 4,000 random reads complete within 230 ns of that
+timing (11 ns on average). `request_size_test` checks both, and the stream bandwidth at
+64 B, 512 B, 1 KiB and 4 KiB. The key needs a profile without `pools`. Capacity ranges
+refuse it when it is below `page_bytes`.
 
 ## Bank queues
 

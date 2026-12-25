@@ -22,6 +22,14 @@ inline constexpr std::uint64_t kMagic = 0x4842464c50414745ULL;
 inline constexpr std::uint32_t kWays = 4;
 inline constexpr std::uint64_t kDefaultSets = 1ULL << 18;  // 2^20 pages, 16 MiB
 
+// Small requests need more entries for the same bytes: at 64 bytes 256 MiB.
+constexpr std::uint64_t sets_for(std::uint32_t request_bytes)
+{
+    std::uint64_t sets = kDefaultSets;
+    for (std::uint32_t bytes = request_bytes < 256 ? 256 : request_bytes; bytes < 4096; bytes *= 2) sets *= 2;
+    return sets;
+}
+
 struct Entry {
     std::uint64_t owner;  // tag of the launch and page that use the entry
     std::uint64_t done;   // equal to the tag once the owner's request has finished

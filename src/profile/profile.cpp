@@ -723,6 +723,7 @@ namespace hbfsim
                 profile.read_command_ns = command->get<std::uint64_t>();
             profile.page_buffers_per_bank =
                 document.value("page_buffers_per_bank", std::uint32_t{0});
+            profile.request_bytes = document.value("request_bytes", std::uint32_t{0});
             parse_arch_pools(document, profile);
             validate_profile(profile);
             if (shared_hbf_pool)
@@ -763,6 +764,17 @@ namespace hbfsim
         {
             throw ProfileError(
                 "page_bytes must be at least 512 for MQSim sector alignment");
+        }
+        if (profile.request_bytes != 0 &&
+            (!is_power_of_two(profile.request_bytes) || profile.request_bytes < 64 ||
+             profile.request_bytes > profile.page_bytes))
+        {
+            throw ProfileError("request_bytes must be a power of two from 64 to page_bytes");
+        }
+        if (profile.request_unit() != profile.page_bytes &&
+            (!profile.pools.empty() || profile.empirical_vmem))
+        {
+            throw ProfileError("request_bytes below page_bytes requires a single device timed by MQSim");
         }
         if (profile.read_latency_ns == 0)
         {

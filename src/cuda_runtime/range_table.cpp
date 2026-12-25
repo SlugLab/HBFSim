@@ -7,8 +7,10 @@ namespace hbfsim::runtime {
 
 RangeTable::RangeTable(host_service::ControlView control,
                        std::uint32_t page_bytes,
-                       std::uint64_t media_capacity_bytes) noexcept
+                       std::uint64_t media_capacity_bytes,
+                       std::uint32_t media_page_bytes) noexcept
     : control_(control), page_bytes_(page_bytes),
+      media_page_bytes_(media_page_bytes != 0 ? media_page_bytes : page_bytes),
       media_capacity_bytes_(media_capacity_bytes),
       records_(host_service::kRangeCapacity)
 {
@@ -70,11 +72,11 @@ int RangeTable::add(std::uintptr_t base, std::size_t length,
     }
     const auto length64 = static_cast<std::uint64_t>(length);
     if (length64 > std::numeric_limits<std::uint64_t>::max() -
-                       (page_bytes_ - 1)) {
+                       (media_page_bytes_ - 1)) {
         return HBFSIM_UNSUPPORTED;
     }
     const auto media_extent =
-        ((length64 + page_bytes_ - 1) / page_bytes_) * page_bytes_;
+        ((length64 + media_page_bytes_ - 1) / media_page_bytes_) * media_page_bytes_;
     if (next_file_offset_ > media_capacity_bytes_ ||
         media_extent > media_capacity_bytes_ - next_file_offset_) {
         return HBFSIM_UNSUPPORTED;

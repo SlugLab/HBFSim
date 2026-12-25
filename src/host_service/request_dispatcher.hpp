@@ -55,6 +55,11 @@ public:
         // the shared completion slot is published. Capacity mode uses this
         // boundary to wait for the parent-context page service.
         std::function<void(const HbfRequest&, HbfCompletion&)> finalize;
+        // Runs before a round takes requests from the ring.
+        std::function<void()> begin_round;
+        // An engine with a clock: nullopt means that no further completion is
+        // due yet, and the round ends.
+        bool bounded{false};
     };
 
     RequestDispatcher(ControlView control, Engine engine,

@@ -213,15 +213,16 @@ bool publish_launch_pages(hbfsim_context& context, std::uint32_t timing_model)
         return false;
     }
     if (on && timing_model != HBFSIM_MODEL_FAST) {
-        const auto bytes = hbfsim::launch_pages::kDefaultSets * hbfsim::launch_pages::kWays *
-                           sizeof(hbfsim::launch_pages::Entry);
+        const auto sets = hbfsim::launch_pages::sets_for(
+            context.profile ? context.profile->request_unit() : 4096);
+        const auto bytes = sets * hbfsim::launch_pages::kWays * sizeof(hbfsim::launch_pages::Entry);
         if (::cudaMalloc(&context.launch_pages, bytes) != cudaSuccess ||
             ::cudaMemset(context.launch_pages, 0, bytes) != cudaSuccess) {
             return false;
         }
         table.magic = hbfsim::launch_pages::kMagic;
         table.entries = reinterpret_cast<std::uintptr_t>(context.launch_pages);
-        table.sets = hbfsim::launch_pages::kDefaultSets;
+        table.sets = sets;
     }
     return ::cudaMemcpy(reinterpret_cast<std::byte*>(context.device_timing_state) +
                             host_service::kDeviceStateBytes - sizeof(table),
@@ -2437,7 +2438,7 @@ int create_context(const hbfsim_options* options, const char* daemon_path,
     }
     try {
         context->ranges = std::make_unique<RangeTable>(
-            control, profile.page_bytes, profile.capacity_bytes);
+            control, profile.request_unit(), profile.capacity_bytes, profile.page_bytes);
     } catch (const std::bad_alloc&) {
         release_context(context.release(), false);
         return HBFSIM_IO_ERROR;
@@ -3364,6 +3365,10 @@ extern "C" int hbfsim_map_file(hbfsim_context* context, const char* path,
                      "HBFSim: hbfsim_map_file: capacity range refused (%s): this FAST settle run "
                      "declares HBFSIM_CAPACITY=1 and its modules cannot read it; %s\n",
                      route.reason, hbfsim::fast_capacity::map_refusal_hint(route.reason));
+        return HBFSIM_UNSUPPORTED;
+    }
+    if (context->profile && context->profile->request_unit() != context->profile->page_bytes) {
+        std::fprintf(stderr, "HBFSim: capacity ranges need request_bytes equal to page_bytes\n");
         return HBFSIM_UNSUPPORTED;
     }
     const bool fast_capacity = route.route == hbfsim::fast_capacity::MapRoute::Fast;

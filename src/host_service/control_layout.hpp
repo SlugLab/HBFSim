@@ -25,7 +25,7 @@ inline constexpr std::uint32_t kControlCapabilityUcieBackend =
 inline constexpr std::uint32_t kControlZeroInjectedWait =
     control_flags::kZeroInjectedWait;
 inline constexpr std::uint32_t kMinimumRingCapacity = 2;
-inline constexpr std::uint32_t kMaximumRingCapacity = 4096;
+inline constexpr std::uint32_t kMaximumRingCapacity = 1'048'576;
 inline constexpr std::uint64_t kAdmissionClosedBit = 1ULL << 63;
 inline constexpr std::uint64_t kAdmissionCountMask = ~kAdmissionClosedBit;
 using RequestAdmissionHook = void (*)(void*) noexcept;

@@ -39,6 +39,7 @@ Triton PTX, a module cache) keeps the settings of that time.
 | `HBFSIM_COMPREHENSIVE_RATIO` | unset | Hybrid: share of the timing requests sent to MQSim, 0 to 1. Setting it selects the per-access helper. Any other timing model refuses it | [hybrid](hybrid.md) |
 | `HBFSIM_HYBRID_SEED` | 0 | Hybrid: first phase of the request selection. Refused without a ratio | [hybrid](hybrid.md) |
 | `HBFSIM_COMPREHENSIVE_MERGE` | `off` | `launch_page`: Hybrid and Comprehensive send one request per page and launch | [hybrid](hybrid.md) |
+| `HBFSIM_COMPREHENSIVE_CLOCK` | `free` | `scaled`: MQSim follows the GPU clock `time_scale` times slower, which separates device time from the cost of the host | [hybrid](hybrid.md#device-time-without-the-cost-of-the-host) |
 | `HBFSIM_HBF_WAIT_MODE` | `nominal` | `zero_injected`: do all bookkeeping but never wait. This is the control run for the simulation cost | [timing modes](../perf/fast-timing-modes.md) |
 | `HBFSIM_THERMAL_CONFIG` | unset | Thermal configuration of the daemon (MQSim path only) | [thermal](thermal.md) |
 

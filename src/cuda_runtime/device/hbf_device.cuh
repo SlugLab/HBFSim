@@ -21,7 +21,7 @@ inline constexpr std::uint32_t kProducerModeHostNativeAtomic = 0;
 inline constexpr std::uint32_t kProducerModeGpuExclusive = 1;
 inline constexpr std::uint32_t kRangeCapacity = 32'768;
 inline constexpr std::uint32_t kMinimumRingCapacity = 2;
-inline constexpr std::uint32_t kMaximumRingCapacity = 4096;
+inline constexpr std::uint32_t kMaximumRingCapacity = 1'048'576;
 inline constexpr std::uint64_t kAdmissionClosedBit = 1ULL << 63;
 inline constexpr std::uint64_t kAdmissionCountMask = ~kAdmissionClosedBit;
 

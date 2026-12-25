@@ -471,6 +471,7 @@ struct WaitState {
     std::uint64_t heartbeat_value;
     std::uint64_t heartbeat_observed_ns;
     std::uint32_t sleep_ns{64};
+    std::uint32_t scaled_nap_ns{0};  // longest nap for a slowed device, 0: none
 };
 
 struct CompletionResult {
@@ -772,6 +773,26 @@ __device__ std::uint32_t ring_nap_cap_ns(const hbfsim::device::DeviceTimingState
 }
 constexpr std::uint64_t kRingLivenessIntervalNs = 200'000;
 
+// With a slowed device (time_scale in the thousands, HBFSIM_COMPREHENSIVE_CLOCK)
+// thousands of warps wait for milliseconds. Polling every 65 us, they take the
+// PCIe bandwidth that new requests need. A nap of 32 ns of device time does not
+// show in the result.
+__device__ std::uint32_t scaled_nap_ns(std::uint32_t time_scale)
+{
+    if (time_scale < 1000) return 0;
+    const auto nap = std::uint64_t{time_scale} * 32;
+    return static_cast<std::uint32_t>(nap < kWaitBackoffCapNs ? nap : kWaitBackoffCapNs);
+}
+__device__ std::uint32_t nap_cap_ns(const hbfsim::device::DeviceTimingState* state, const WaitState& wait)
+{
+    const auto cap = ring_nap_cap_ns(state);
+    return cap > wait.scaled_nap_ns ? cap : wait.scaled_nap_ns;
+}
+__device__ std::uint64_t liveness_interval_ns(const WaitState& wait)
+{
+    return kRingLivenessIntervalNs + std::uint64_t{wait.scaled_nap_ns} * 16;
+}
+
 __device__ RequestStatus reserve_request(
     SharedControlHeader* header, hbfsim::device::DeviceTimingState* state,
     SharedRequestSlot* requests, SharedCompletionSlot* completions,
@@ -820,7 +841,7 @@ __device__ RequestStatus reserve_request(
     for (;;) {
         const auto check_ns = state != nullptr ? gpu_time_ns() : 0;
         if (check_ns >= next_admission_check &&
-            (next_admission_check = check_ns + kRingLivenessIntervalNs,
+            (next_admission_check = check_ns + liveness_interval_ns(wait),
              system_acquire(&header->admission_state) &
              hbfsim::device::kAdmissionClosedBit) != 0) {
             state != nullptr
@@ -877,7 +898,7 @@ __device__ RequestStatus reserve_request(
             continue;
         }
         const auto liveness = poll_liveness(header, wait);
-        const auto nap_cap = ring_nap_cap_ns(state);
+        const auto nap_cap = nap_cap_ns(state, wait);
         if (wait.sleep_ns > nap_cap) wait.sleep_ns = nap_cap;
         if (liveness != RequestStatus::Pending) {
             state != nullptr
@@ -911,17 +932,17 @@ __device__ CompletionResult wait_for_completion(
     SharedCompletionSlot* completions, std::uint64_t ticket, WaitState& wait, std::uint64_t arrival_ns)
 {
     auto& slot = completions[ticket & (header->ring_capacity - 1)];
-    auto next_liveness = gpu_time_ns() + kRingLivenessIntervalNs;
+    auto next_liveness = gpu_time_ns() + liveness_interval_ns(wait);
     wait.sleep_ns = 64;
     while (system_acquire(&slot.sequence) != ticket + 1) {
         const auto now = gpu_time_ns();
         if (now < next_liveness && now < wait.deadline_ns) {
             __nanosleep(wait.sleep_ns);
-            const auto nap_cap = ring_nap_cap_ns(state);
+            const auto nap_cap = nap_cap_ns(state, wait);
             wait.sleep_ns = wait.sleep_ns * 2 < nap_cap ? wait.sleep_ns * 2 : nap_cap;
             continue;
         }
-        next_liveness = now + kRingLivenessIntervalNs;
+        next_liveness = now + liveness_interval_ns(wait);
         wait.sleep_ns = 64;
         const auto liveness = poll_liveness(header, wait);
         if (liveness != RequestStatus::Pending) {
@@ -1075,7 +1096,8 @@ __device__ CompletionResult resolve_leader(
     WaitState wait{.deadline_ns = hbfsim::device::saturating_add(
                        arrival, header->request_timeout_ns),
                    .heartbeat_value = system_acquire(&header->heartbeat_ns),
-                   .heartbeat_observed_ns = arrival};
+                   .heartbeat_observed_ns = arrival,
+                   .scaled_nap_ns = scaled_nap_ns(header->time_scale)};
     if (wait.heartbeat_value == 0) {
         return {.status = RequestStatus::DaemonLost, .admitted = 0};
     }

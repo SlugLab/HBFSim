@@ -205,6 +205,20 @@ int main()
     CHECK(::posix_memalign(&storage, 64, bytes) == 0);
     control = hbfsim::host_service::ControlView(storage, bytes);
     CHECK(control.initialize(ring_capacity));
+    {
+        // Requests of 64 bytes: a range still starts on a page of the media.
+        void* small_storage = nullptr;
+        CHECK(::posix_memalign(&small_storage, 64, bytes) == 0);
+        hbfsim::host_service::ControlView small_control(small_storage, bytes);
+        CHECK(small_control.initialize(ring_capacity));
+        PublishState accept;
+        hbfsim::runtime::RangeTable small(small_control, 64, 1ULL << 30, 4096);
+        CHECK(small.add(0x10'0000, 100, timing(), publish, &accept) == HBFSIM_OK);
+        CHECK(small.add(0x20'0000, 4096, timing(), publish, &accept) == HBFSIM_OK);
+        CHECK(small_control.ranges()[0].page_bytes == 64);
+        CHECK(small_control.ranges()[1].file_offset == 4096);
+        std::free(small_storage);
+    }
     hbfsim::runtime::RangeTable concurrent(control, 16'384, 1ULL << 30);
     BlockingPublishState blocked;
     auto first_registration = std::async(std::launch::async, [&] {

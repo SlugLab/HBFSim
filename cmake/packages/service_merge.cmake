@@ -26,6 +26,20 @@ if(HBFSIM_ENABLE_CUDA AND HBFSIM_ENABLE_MQSIM AND BUILD_TESTING)
         HBFSIM_FAST_IMPL=helper "HBFSIM_DAEMON_PATH=$<TARGET_FILE:hbfsimd>"
         "$<TARGET_FILE:service_merge_live_test>" "${merge_ptx}"
         "${CMAKE_CURRENT_SOURCE_DIR}/configs/profiles/arch/a3-single.json" "${CMAKE_BINARY_DIR}/service-merge-report")
+    add_executable(request_size_live_test tests/gpu/request_size_live_test.cpp)
+    target_link_libraries(request_size_live_test PRIVATE hbfsim_core CUDA::cuda_driver)
+    target_include_directories(request_size_live_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ptxpass_hbf" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bpftime/third_party")
+    set_target_properties(request_size_live_test PROPERTIES
+        ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/gpu")
+    add_dependencies(request_size_live_test service_merge_live_ptx hbfsimd)
+    add_test(NAME request_size_live COMMAND ${merge_lock} "${CMAKE_COMMAND}" -E env
+        HBFSIM_FAST_IMPL=helper "HBFSIM_DAEMON_PATH=$<TARGET_FILE:hbfsimd>"
+        "$<TARGET_FILE:request_size_live_test>" "${merge_ptx}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/configs/profiles/arch/a3-flash.json" "${CMAKE_BINARY_DIR}/request-size-report")
+    set_tests_properties(request_size_live PROPERTIES
+        LABELS "tier-fast;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 300)
     set_tests_properties(service_merge_live PROPERTIES
         LABELS "tier-fast;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 300)
 endif()

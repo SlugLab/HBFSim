@@ -214,6 +214,14 @@ namespace hbfsim
         // read of a page that is still in a buffer needs no array read.
         // 0 keeps the previous behavior, one array read per request.
         std::uint32_t page_buffers_per_bank{0};
+        // Bytes one read request moves over the interface, 64 to page_bytes.
+        // The array still senses pages of page_bytes. 0: whole pages, with the
+        // bus timing of MQSim.
+        std::uint32_t request_bytes{0};
+        [[nodiscard]] std::uint32_t request_unit() const noexcept
+        {
+            return request_bytes != 0 ? request_bytes : page_bytes;
+        }
     };
 
     // Host image of the device table for a validated profile with pools.

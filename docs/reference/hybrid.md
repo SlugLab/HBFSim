@@ -64,6 +64,30 @@ way. Hybrid then applies its ratio to the merged requests. The setting is read
 when the context is created and uses 16 MiB of GPU memory. A page whose table
 set is full, a write and a capacity range are sent separately.
 
+## Device time without the cost of the host
+
+A Comprehensive run answers every request on the host, so its wall time contains the time of
+the simulation. Two settings separate them.
+
+```sh
+export HBFSIM_COMPREHENSIVE_CLOCK=scaled   # and "time_scale": 5000 in the profile
+```
+
+The modeled device now runs `time_scale` times slower than the GPU. MQSim receives arrival
+times divided by the scale, the GPU waits the modeled time multiplied by it, and MQSim never
+runs past the time the GPU has reached. The host has `time_scale` times longer to answer.
+The time that HBF adds to a kernel is (Comprehensive - Zero) / `time_scale`.
+
+Choose the scale so that the largest burst of requests reaches the host in a small part of a
+scaled read. The daemon writes `comprehensive-report.json` with the array reads, the
+requests that arrived after MQSim had passed their time, and the largest such delay in device
+time. Double the scale to check a result. Kernels run for seconds, so raise
+`request_timeout_ns`. A slot of the request ring
+is free again when its warp has the data, and slots are used in order, so one slow read can
+hold back later requests. Give `ring_capacity` as many entries as a launch has requests, up
+to 1,048,576 (256 MiB of host memory). Every load waits for its data
+in this path, and the kernel's own work counts at full speed only through the Native run.
+
 ## What the ratio counts
 
 The ratio applies to service requests from timing ranges after warp grouping.

@@ -3,6 +3,7 @@
 #endif
 #include "control_layout.hpp"
 #include "request_dispatcher.hpp"
+#include "service_clock.hpp"
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
 #include "thermal_hook.hpp"
 #endif
@@ -26,10 +27,12 @@
 #include <deque>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -215,6 +218,9 @@ int main(int argc, char** argv)
 #endif
         std::unique_ptr<hbfsim::host_service::RequestDispatcher> dispatcher;
         std::function<bool()> poll_once;
+        std::optional<hbfsim::host_service::ServiceClock> scaled;
+        std::uint64_t round_ns = 0, media_requests = 0;
+        bool advanced = false;  // MQSim has reached the horizon of this round
         // HBFSIM_THERMAL_CONFIG selects the thermal hook of the MQSim reference
         // path. A daemon that cannot honour it refuses to start rather than
         // running without the thermal model.
@@ -307,6 +313,17 @@ int main(int argc, char** argv)
             hbfsim::host_service::kControlCapabilityCapacityMedia |
                 zero_wait_flag | (requested_flags & hbfsim::control_flags::kHybridQuota),
             std::memory_order_release);
+        // HBFSIM_COMPREHENSIVE_CLOCK=scaled: MQSim follows the GPU clock,
+        // time_scale times slower, instead of running ahead.
+        const char* service_clock = std::getenv("HBFSIM_COMPREHENSIVE_CLOCK");
+        const std::string_view clock_name{service_clock ? service_clock : ""};
+        if (clock_name == "scaled") {
+            if (fast_only || thermal_requested || programs != nullptr)
+                throw std::invalid_argument("HBFSIM_COMPREHENSIVE_CLOCK=scaled is for timing reads of MQSim");
+            scaled.emplace(profile.time_scale, 100'000);
+        } else if (!clock_name.empty() && clock_name != "free") {
+            throw std::invalid_argument("HBFSIM_COMPREHENSIVE_CLOCK must be free or scaled");
+        }
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
             control, hbfsim::host_service::RequestDispatcher::Engine{
                          .prepare = [&control,programs](
@@ -319,9 +336,16 @@ int main(int argc, char** argv)
                          },
                          .submit = [&, media](const hbfsim::HbfRequest& request) {
                              auto scheduled = request;
-                             scheduled.arrival_ns = std::max(
-                                 scheduled.arrival_ns,
-                                 media().current_time_ns());
+                             if (scaled) {
+                                 scaled->observe(request.arrival_ns, monotonic_ns());
+                                 scheduled.arrival_ns = scaled->schedule(
+                                     request.arrival_ns, media().current_time_ns());
+                             } else {
+                                 scheduled.arrival_ns = std::max(
+                                     scheduled.arrival_ns,
+                                     media().current_time_ns());
+                             }
+                             ++media_requests;
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
                              if (thermal) {
                                  scheduled = thermal->before_submit(scheduled);
@@ -331,6 +355,14 @@ int main(int argc, char** argv)
                          },
                          .run_next_completion = [&] {
                              if (!engine) return std::optional<hbfsim::HbfCompletion>{};
+                             if (scaled) {
+                                 if (!advanced) {
+                                     engine->advance_to(std::max(scaled->horizon(round_ns),
+                                                                 engine->current_time_ns()));
+                                     advanced = true;
+                                 }
+                                 return engine->take_ready();
+                             }
                              auto completion = engine->run_next_completion();
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
                              if (thermal) {
@@ -339,6 +371,9 @@ int main(int argc, char** argv)
 #endif
                              return completion;
                          },
+                         .finalize = {},
+                         .begin_round = [&] { if (scaled) { round_ns = monotonic_ns(); advanced = false; } },
+                         .bounded = scaled.has_value(),
             }, programs);
 #else
         dispatcher = std::make_unique<hbfsim::host_service::RequestDispatcher>(
@@ -438,6 +473,20 @@ int main(int argc, char** argv)
 
         heartbeat.request_stop();
         heartbeat.join();
+#if defined(HBFSIM_ENABLE_MQSIM_RUNTIME)
+        if (engine && (scaled || profile.request_bytes != 0)) {
+            const auto hits = engine->page_buffer_hits();
+            std::ofstream(std::filesystem::path(arguments.report_dir) / "comprehensive-report.json")
+                << "{\"requests\": " << media_requests << ", \"request_bytes\": " << profile.request_unit()
+                << ", \"page_bytes\": " << profile.page_bytes << ", \"page_buffer_hits\": " << hits
+                << ", \"array_reads\": " << media_requests - hits
+                << ", \"time_scale\": " << profile.time_scale
+                << ", \"scaled_clock\": " << (scaled ? "true" : "false")
+                << ", \"late_requests\": " << (scaled ? scaled->late() : 0)
+                << ", \"max_late_ns\": " << (scaled ? scaled->max_late_ns() : 0)
+                << ", \"max_delivery_ns\": " << (scaled ? scaled->max_delivery_ns() : 0) << "}\n";
+        }
+#endif
 #if defined(HBFSIM_ENABLE_THERMAL_HOOK)
         if (thermal) {
             thermal->write_report(std::filesystem::path(arguments.report_dir) /

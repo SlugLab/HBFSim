@@ -392,6 +392,7 @@ bool RequestDispatcher::poll_once()
     }
 
     bool progressed = false;
+    if (engine_.begin_round) engine_.begin_round();
     HbfRequest request{};
     while (control_.try_pop_request(request)) {
         progressed = true;
@@ -465,6 +466,7 @@ bool RequestDispatcher::poll_once()
             return true;
         }
         if (!completion.has_value()) {
+            if (engine_.bounded) break;
             fail_all();
             return true;
         }

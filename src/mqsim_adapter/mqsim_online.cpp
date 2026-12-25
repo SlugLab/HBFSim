@@ -237,6 +237,15 @@ namespace hbfsim
                         channel->ReadCommandTime[planes] = *profile.read_command_ns * planes;
                 }
             }
+            if (profile.request_bytes != 0)
+            {
+                // MQSim senses the page; transfer() below charges the bus for
+                // the bytes of each request, which MQSim cannot express: it
+                // counts sectors of 512 bytes and whole nanoseconds.
+                for (auto *base : device->Channels)
+                    static_cast<SSD_Components::ONFI_Channel_NVDDR2 *>(base)->TwoUnitDataOutTime = 0;
+                bus_free_fs.resize(geometry.channels);
+            }
             if (profile.page_buffers_per_bank != 0)
             {
                 buffers.resize(static_cast<std::size_t>(geometry.channels) *
@@ -376,10 +385,44 @@ namespace hbfsim
             return true;
         }
 
+        // With request_bytes: the data of a read whose page is in a buffer at
+        // ready_ns crosses the bus of its channel, first come first served,
+        // and counts against the aggregate bandwidth. Times are in fs, because
+        // 64 bytes take 0.67 ns on a channel of 96 GB/s.
+        std::uint64_t transfer(const HbfRequest &request, std::uint64_t ready_ns)
+        {
+            constexpr Femto ns = 1'000'000;
+            const auto page = request.logical_address / profile.page_bytes;
+            const auto cost = [&request](std::uint64_t bytes_per_s)
+            {
+                return static_cast<Femto>(request.bytes) * ns * 1'000'000'000 / bytes_per_s;
+            };
+            auto &bus = bus_free_fs[page % bus_free_fs.size()];
+            bus = std::max(bus, ready_ns * ns) +
+                  cost(std::uint64_t{profile.channel_width_bits} / 8 *
+                       profile.channel_transfer_rate_mtps * 1'000'000);
+            aggregate_fs = std::max(aggregate_fs, request.arrival_ns * ns) +
+                           cost(profile.aggregate_bandwidth_bytes_per_s);
+            return static_cast<std::uint64_t>((std::max(bus, aggregate_fs) + ns - 1) / ns);
+        }
+
+        [[nodiscard]] bool sized_read(const HbfRequest &request) const
+        {
+            return profile.request_bytes != 0 &&
+                   request.operation == static_cast<std::uint32_t>(RequestOperation::Read);
+        }
+
         void complete(const HbfRequest &request, std::uint64_t completion_ns)
         {
             completion_ns = std::max(completion_ns, request.arrival_ns);
-            completions.push_back(HbfCompletion{
+            if (sized_read(request))
+                completion_ns = transfer(request, completion_ns);
+            // Channels drain independently, so a later read can be ready first.
+            auto at = completions.end();
+            if (profile.request_bytes != 0)
+                while (at != completions.begin() && std::prev(at)->modeled_completion_ns > completion_ns)
+                    --at;
+            completions.insert(at, HbfCompletion{
                 .request_id = request.request_id,
                 .modeled_completion_ns = completion_ns,
                 .modeled_ns = completion_ns - request.arrival_ns,
@@ -420,6 +463,16 @@ namespace hbfsim
                     SSD_Components::User_Request *, sim_time_type completion_ns)
                 {
                     auto bounded_completion = static_cast<std::uint64_t>(completion_ns);
+                    if (sized_read(descriptor))
+                    {
+                        complete(descriptor, bounded_completion);
+                        fill_page_buffer(descriptor, bounded_completion);
+                        --in_device;
+                        observe(MqsimEventKind::Completion, descriptor, bounded_completion,
+                                bounded_completion);
+                        release_admission_slots();
+                        return;
+                    }
                     const auto transfer_ns = static_cast<std::uint64_t>(
                         (static_cast<unsigned __int128>(descriptor.bytes) *
                              1000000000ULL +
@@ -470,6 +523,18 @@ namespace hbfsim
             }
         }
 
+        void ensure_clock()
+        {
+            if (clock_injector) return;
+            clock_injector = std::make_unique<ArrivalInjector>(
+                [this](MQSimEngine::Sim_Event* event)
+                {
+                    if (event->Type == 1) horizon_reached = true;
+                    else ready_marker_reached = true;
+                }, "HBFSim.ExternalClock");
+            Simulator->AddObject(clock_injector.get());
+        }
+
         void observe(MqsimEventKind kind, const HbfRequest &request,
                      std::uint64_t time_ns,
                      std::uint64_t modeled_completion_ns = 0)
@@ -505,6 +570,9 @@ namespace hbfsim
         std::deque<HbfCompletion> completions;
         std::size_t pending_requests{0};
         std::uint64_t bandwidth_cursor_ns{0};
+        using Femto = unsigned __int128;
+        std::vector<Femto> bus_free_fs; // per channel, with request_bytes
+        Femto aggregate_fs{0};
         // queue_depth is the profile's declared depth. in_device counts the
         // requests holding one of those slots: handed to MQSim and not yet
         // completed, plus any re-registered at the current time by
@@ -559,8 +627,14 @@ namespace hbfsim
 
     void MqsimOnlineEngine::submit(const HbfRequest &request)
     {
-        if (request.bytes == 0 || request.bytes % kSectorBytes != 0 ||
-            request.logical_address % kSectorBytes != 0)
+        const bool sized = impl_->sized_read(request);
+        if (sized && (request.bytes != impl_->profile.request_bytes ||
+                      request.logical_address % request.bytes != 0))
+        {
+            throw std::invalid_argument("a read must be one aligned unit of request_bytes");
+        }
+        if (!sized && (request.bytes == 0 || request.bytes % kSectorBytes != 0 ||
+                       request.logical_address % kSectorBytes != 0))
         {
             throw std::invalid_argument(
                 "MQSim requests must be non-empty and 512-byte aligned");
@@ -577,9 +651,13 @@ namespace hbfsim
         }
 
         auto mqsim_request = std::make_unique<SSD_Components::User_Request>();
-        mqsim_request->Start_LBA = request.logical_address / kSectorBytes;
-        mqsim_request->Size_in_byte = request.bytes;
-        mqsim_request->SizeInSectors = request.bytes / kSectorBytes;
+        const auto page_bytes = impl_->profile.page_bytes;
+        const auto start = sized ? request.logical_address / page_bytes * page_bytes
+                                 : request.logical_address;
+        const auto length = sized ? page_bytes : request.bytes;
+        mqsim_request->Start_LBA = start / kSectorBytes;
+        mqsim_request->Size_in_byte = length;
+        mqsim_request->SizeInSectors = length / kSectorBytes;
         mqsim_request->Type = request.operation ==
                                       static_cast<std::uint32_t>(
                                           RequestOperation::Write)
@@ -630,16 +708,7 @@ namespace hbfsim
         if (deadline_ns < current_time_ns())
             throw std::invalid_argument("MQSim horizon precedes current simulation time");
         impl_->flush_staged();
-        if (!impl_->clock_injector)
-        {
-            impl_->clock_injector = std::make_unique<ArrivalInjector>(
-                [state = impl_.get()](MQSimEngine::Sim_Event* event)
-                {
-                    if (event->Type == 1) state->horizon_reached = true;
-                    else state->ready_marker_reached = true;
-                }, "HBFSim.ExternalClock");
-            Simulator->AddObject(impl_->clock_injector.get());
-        }
+        impl_->ensure_clock();
         impl_->horizon_reached = false;
         impl_->ready_marker_reached = false;
         auto* horizon = Simulator->Register_sim_event(
@@ -685,6 +754,30 @@ namespace hbfsim
             cancel_markers();
             throw;
         }
+    }
+
+    void MqsimOnlineEngine::advance_to(std::uint64_t deadline_ns)
+    {
+        if (deadline_ns < current_time_ns())
+            throw std::invalid_argument("MQSim horizon precedes current simulation time");
+        impl_->flush_staged();
+        impl_->ensure_clock();
+        impl_->horizon_reached = false;
+        Simulator->Register_sim_event(deadline_ns, impl_->clock_injector.get(), nullptr, 1);
+        while (!impl_->horizon_reached)
+            if (!Simulator->Run_next_event())
+                throw std::runtime_error("MQSim stopped before external clock horizon");
+    }
+
+    std::optional<HbfCompletion> MqsimOnlineEngine::take_ready()
+    {
+        if (impl_->completions.empty() ||
+            impl_->completions.front().modeled_completion_ns > current_time_ns())
+            return std::nullopt;
+        auto completion = impl_->completions.front();
+        impl_->completions.pop_front();
+        --impl_->pending_requests;
+        return completion;
     }
 
     std::size_t MqsimOnlineEngine::pending() const noexcept

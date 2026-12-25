@@ -54,13 +54,13 @@ reported when each file was produced:
 - `hao2026-nvllm-3d-nand-edge-inference.txt`, 50,029 bytes
 - `hsu2026-haven-hbf-vector-search.txt`, 39,097 bytes
 
-The remaining ten `.txt` files are named at the end of this section, together
-with the record that is still missing for each of the ten.
+The remaining ten `.txt` files belong to papers and one fact sheet recorded at the
+end of this README.
 
 Three of the thirty-seven `.txt` files have no PDF beside them:
 `semiinsights2026-can-hbf-work-cn.txt` was captured from a WeChat page as text
-rather than as a PDF; `liu2012-retention-relaxation-nand-ssd.txt`, 5 KB, and
-`sandisk2025-hbf-fact-sheet.txt`, 116 KB, also stand alone, and how each of the
+rather than as a PDF; `liu2012-retention-relaxation-nand-ssd.txt`, 116 KB, and
+`sandisk2025-hbf-fact-sheet.txt`, 6 KB, also stand alone, and how each of the
 two files was obtained is not recorded anywhere in this README.
 
 Web pages captured into this directory follow the same rule: the capture is
@@ -91,24 +91,6 @@ appears in a source, the PDF settles the question; the `.txt` exists so the text
 can be searched directly and cited by line. Extraction can also put text from a
 multi-column page out of order, so read the PDF wherever a passage does not read
 as coherent prose.
-
-**Ten files in this directory are not yet recorded below.** The rule at the top
-of this README asks every file for a full citation, a stable link, a SHA-256, a
-page count, and a statement of what this project uses from that file. The ten
-names listed next have no such record anywhere in this README, and no citation
-or link is guessed at here to fill the gap; obtaining the citation and the link
-for each of the ten from the file itself is outstanding work:
-
-- `cho2024-aero-adaptive-erase-operation`
-- `jeong2014-dynamic-program-erase-scaling`
-- `jouppi2023-tpu-v4-optically-reconfigurable`
-- `juravsky2024-hydragen-shared-prefix-attention`
-- `liu2012-retention-relaxation-nand-ssd`
-- `luo2018-3d-nand-early-retention-loss`
-- `pope2022-efficiently-scaling-transformer-inference`
-- `sandisk2025-hbf-fact-sheet`
-- `yuan2024-llm-inference-roofline-survey`
-- `yun2024-duplex-moe-attention-accelerator`
 
 ---
 
@@ -1716,3 +1698,168 @@ commentary above -- 40MB SRAM, 1.25x at 1M, 6.14x at 10M, 20 µs, 16x capacity,
 and power up to 4 times that of HBM -- and all six are second-hand until the
 paper itself is read. What the 1M and the 10M count is not recorded in this
 entry either.
+
+---
+
+## cho2024-aero-adaptive-erase-operation.pdf
+
+> Sungjun Cho, Beomjun Kim, Hyunuk Cho, Gyeongseob Seo, Onur Mutlu, Myungsuk Kim, Jisung Park. *AERO: Adaptive Erase Operation for Improving Lifetime and Performance of Modern NAND Flash-Based SSDs.* Proceedings of the 29th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 3 (ASPLOS), pages 101-118, 2024. This copy is arXiv:2404.10355v1.
+
+- Link: <https://arxiv.org/abs/2404.10355>. DOI: `10.1145/3620666.3651341`.
+- SHA-256: `058a1e580aeb948e40ad307a3ebcb46dd3f8cb569e5ac619fd9be117c00760d3`.
+- 18 pages, 2,775,709 bytes.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: Background on erase and lifetime. Not in refs.bib.
+
+## dubey2024-llama-3-herd-of-models.pdf
+
+> Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, and others. *The Llama 3 Herd of Models.* arXiv:2407.21783, 2024.
+
+- Link: <https://arxiv.org/abs/2407.21783>.
+- SHA-256: `481f1599468f95a07d05e97fafe55bbe786dc1624c6f881bcb4c7d14c933d083`.
+- 92 pages, 9,833,173 bytes.
+- Citation key `grattafiori2024llama3`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: Table 3: the model configuration used in the lead-time calculation. Version 3, byline "Llama Team, AI at Meta".
+
+## jedec-jesd218b-ssd-endurance-requirements.pdf
+
+> JEDEC Solid State Technology Association. *Solid-State Drive (SSD) Requirements and Endurance Test Method.* JEDEC Standard JESD218B, revision of JESD218A of February 2011, 2016.
+
+- Link: no verified public link.
+- SHA-256: `7e009cb63039dfd5af99f1a596e9374f87d5ce3f9ed12925364d34215d4f2b40`.
+- 36 pages, 7,132,405 bytes.
+- Citation key `jedec2016jesd218b`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: Table 1, Enterprise class: retention use (power off) 40 C, 3 months.
+
+## jeong2014-dynamic-program-erase-scaling.pdf
+
+> Jaeyong Jeong, Sangwook Shane Hahn, Sungjin Lee, Jihong Kim. *Lifetime Improvement of NAND Flash-based Storage Systems Using Dynamic Program and Erase Scaling.* 12th USENIX Conference on File and Storage Technologies (FAST 14), pages 61-74, 2014.
+
+- Link: <https://www.usenix.org/conference/fast14/technical-sessions/presentation/jeong>.
+- SHA-256: `51fd79d711174d43da3dcd769249f69f717c56dfea7f53244e17e2944c263a13`.
+- 15 pages, 966,905 bytes.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: Background on lifetime. Not in refs.bib.
+
+## jouppi2023-tpu-v4-optically-reconfigurable.pdf
+
+> Norman P. Jouppi, George Kurian, Sheng Li, Peter Ma, Rahul Nagarajan, Lifeng Nai, Nishant Patil, Suvinay Subramanian, Andy Swing, Brian Towles, Cliff Young, Xiang Zhou, Zongwei Zhou, David Patterson. *TPU v4: An Optically Reconfigurable Supercomputer for Machine Learning with Hardware Support for Embeddings.* Proceedings of the 50th Annual International Symposium on Computer Architecture (ISCA), 2023.
+
+- Link: <https://doi.org/10.1145/3579371.3589350>.
+- SHA-256: `94f08ac4cd041e46e5037876793761df8043296ac374aa5372af7afb0bdf3ce2`.
+- 14 pages, 3,011,399 bytes.
+- Citation key `jouppi2023tpuv4`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: In refs.bib, not cited by the current paper.
+
+## juravsky2024-hydragen-shared-prefix-attention.pdf
+
+> Jordan Juravsky, Bradley Brown, Ryan Ehrlich, Daniel Y. Fu, Christopher Ré, Azalia Mirhoseini. *Hydragen: High-Throughput LLM Inference with Shared Prefixes.* arXiv:2402.05099, 2024.
+
+- Link: <https://arxiv.org/abs/2402.05099>.
+- SHA-256: `b669ad4e150869e26ef62ce489e6cd9e54bda897fdcb75002e04c0ae8addd7f2`.
+- 23 pages, 1,332,784 bytes.
+- Citation key `juravsky2024hydragen`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: A shared prefix is read for every sequence of a batch.
+
+## li2021-retention-acceleration-goes-wrong-slides.pdf
+
+> Qiao Li, Min Ye, Tei-Wei Kuo, Chun Jason Xue. *How the Common Retention Acceleration Method of 3D NAND Flash Memory Goes Wrong?* 13th ACM Workshop on Hot Topics in Storage and File Systems (HotStorage), pages 1-7, 2021. This copy is the slide deck.
+
+- Link: <https://doi.org/10.1145/3465332.3470877>.
+- SHA-256: `31b40dfaeca95836008ba124d413db0d78540f2847297bfc638d0b92a61016cc`.
+- 18 pages, 1,284,267 bytes.
+- Citation key `li2021retention`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: Slides. In refs.bib, not cited by the current paper.
+
+## liu2012-retention-relaxation-nand-ssd.txt
+
+> Ren-Shuo Liu, Chia-Lin Yang, Wei Wu. *Optimizing NAND Flash-Based SSDs via Retention Relaxation.* 10th USENIX Conference on File and Storage Technologies (FAST 12), 2012.
+
+- Link: <https://www.usenix.org/conference/fast12/optimizing-nand-flash-based-ssds-retention-relaxation>.
+- SHA-256 of the text: `ca964e790c8967ce263031f0e4798184c7871870ad69893874a22c444c613bac`.
+- Text only, 118,787 bytes; no PDF is stored here, so no page count is recorded. How the text was obtained was not recorded.
+- Citation key `liu2012retention`.
+
+What this project uses it for: Background on retention. In refs.bib, not cited by the current paper.
+
+## luo2018-3d-nand-early-retention-loss.pdf
+
+> Yixin Luo, Saugata Ghose, Yu Cai, Erich F. Haratsch, Onur Mutlu. *Improving 3D NAND Flash Memory Lifetime by Tolerating Early Retention Loss and Process Variation.* Proceedings of the ACM on Measurement and Analysis of Computing Systems (POMACS), 2(3), pages 1-48, 2018.
+
+- Link: <https://arxiv.org/abs/1807.05140>.
+- SHA-256: `4ef025c24b566247328e0c295c767ad84b6f23c9f4cd9b0caa89c45e25bd68ea`.
+- 48 pages, 4,733,270 bytes.
+- Citation key `luo20183dnand`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: In refs.bib, not cited by the current paper.
+
+## pope2022-efficiently-scaling-transformer-inference.pdf
+
+> Reiner Pope, Sholto Douglas, Aakanksha Chowdhery, Jacob Devlin, James Bradbury, Anselm Levskaya, Jonathan Heek, Kefan Xiao, Shivani Agrawal, Jeff Dean. *Efficiently Scaling Transformer Inference.* Proceedings of Machine Learning and Systems, volume 5, pages 606-624, 2023.
+
+- Link: <https://arxiv.org/abs/2211.05102>.
+- SHA-256: `a34aacd15d1d4918da0001697a01b4ae8f547fec0169fe886f5f10a529529a93`.
+- 18 pages, 1,036,959 bytes.
+- Citation key `pope2022scaling`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: LLM serving needs both memory capacity and a large memory bandwidth. The MLSys BibTeX omits Anselm Levskaya; the paper lists ten authors.
+
+## sandisk2025-hbf-fact-sheet.txt
+
+> Sandisk Corporation. *HBF Fact Sheet: Sandisk Unveils the Future of Memory Architecture for AI.* Tech brief, July 2025.
+
+- Link: <https://documents.sandisk.com/content/dam/asset-library/en_us/assets/public/sandisk/collateral/company/Sandisk-HBF-Fact-Sheet.pdf>.
+- SHA-256 of the text: `1addeca6a426cfa827be8d9d2dd4acda673596548ccb006c8141b9c14d6c40fa`.
+- Text only, 5,893 bytes; no PDF is stored here, so no page count is recorded. How the text was obtained was not recorded.
+- Citation key `sandisk2025factsheet`.
+
+What this project uses it for: Sandisk's statements on HBF capacity and cost relative to HBM.
+
+## yoon2026-cylon-cxl-ssd-emulation.pdf
+
+> Dongha Yoon, Hansen Idden, Jinshu Liu, Berkay Inceisci, Sam H. Noh, Huaicheng Li. *Cylon: Fast and Accurate Full-System Emulation of CXL-SSDs.* 24th USENIX Conference on File and Storage Technologies (FAST), 2026.
+
+- Link: <https://www.usenix.org/conference/fast26/presentation/yoon>.
+- SHA-256: `7f4ce2561fd1e858e9d83be440e4e2379cfeec3e62fabbde934d70dc1d44154f`.
+- 16 pages, 1,287,474 bytes.
+- Citation key `yoon2026cylon`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: CXL-SSD emulation on the host CPU side. Pages 313-327.
+
+## yuan2024-llm-inference-roofline-survey.pdf
+
+> Zhihang Yuan, Yuzhang Shang, Yang Zhou, Zhen Dong, Zhe Zhou, Chenhao Xue, Bingzhe Wu, Zhikai Li, Qingyi Gu, Yong Jae Lee, Yan Yan, Beidi Chen, Guangyu Sun, Kurt Keutzer. *LLM Inference Unveiled: Survey and Roofline Model Insights.* arXiv:2402.16363, 2024.
+
+- Link: <https://arxiv.org/abs/2402.16363>.
+- SHA-256: `e99940e7acc5930ca35b0311a53cc0fb3f358ec85c69353980d7433b822a6708`.
+- 38 pages, 1,539,243 bytes.
+- Citation key `yuan2024roofline`.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: "in the decode stage, all computations are memory-bound".
+
+## yun2024-duplex-moe-attention-accelerator.pdf
+
+> Sungmin Yun, Kwanhee Kyung, Juhwan Cho, Jaewan Choi, Jongmin Kim, Byeongho Kim, Sukhan Lee, Kyomin Sohn, Jung Ho Ahn. *Duplex: A Device for Large Language Models with Mixture of Experts, Grouped Query Attention, and Continuous Batching.* 2024 57th IEEE/ACM International Symposium on Microarchitecture (MICRO), pages 1429-1443, 2024. This copy is arXiv:2409.01141v1.
+
+- Link: <https://arxiv.org/abs/2409.01141>. DOI: `10.1109/MICRO61859.2024.00105`.
+- SHA-256: `665514817e2e33a820a650d92e84df6e2f00ecafd8d3ec11e363b24f2e103520`.
+- 15 pages, 2,342,464 bytes.
+- The date this copy was obtained was not recorded; this record was added on 2026-12-24.
+
+What this project uses it for: Read-only traffic share. Not in refs.bib.

@@ -10,6 +10,9 @@ if(HBFSIM_ENABLE_CUDA AND HBFSIM_ENABLE_MQSIM AND BUILD_TESTING)
         DEPENDS "${merge_source}"
         VERBATIM)
     add_custom_target(service_merge_live_ptx DEPENDS "${merge_ptx}")
+    add_executable(test_launch_gate_test tests/gpu/test_launch_gate_test.cpp)
+    target_link_libraries(test_launch_gate_test PRIVATE hbfsim_core CUDA::cuda_driver)
+    add_test(NAME test_launch_gate COMMAND test_launch_gate_test)
     add_executable(service_merge_live_test tests/gpu/service_merge_live_test.cpp)
     target_link_libraries(service_merge_live_test PRIVATE hbfsim_core CUDA::cuda_driver)
     target_include_directories(service_merge_live_test PRIVATE

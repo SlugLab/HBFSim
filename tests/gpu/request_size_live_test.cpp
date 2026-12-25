@@ -2,9 +2,9 @@
 // output, one request per unit and launch, one array read per page, and the
 // launch lasts at least one array read of the slowed device.
 #include "settle_live_fixture.hpp"
+#include "test_launch_gate.hpp"
 
 #include <hbfsim/api.h>
-#include <hbfsim/launch_gate_abi.hpp>
 
 #include <json.hpp>
 
@@ -17,41 +17,11 @@
 using namespace settle_live;
 
 namespace {
-// The test is its own launch gate: one context, one module, no agent.
-std::uintptr_t alias{}, current{};
-int activate(std::uintptr_t owner, std::uintptr_t device, std::uintptr_t, int, std::uint64_t* generation) noexcept
-{
-    if (current || !device || !owner) return -1;
-    alias = device;
-    current = owner;
-    *generation = kGeneration;
-    return 0;
-}
-int publish(std::uintptr_t owner, std::uint64_t generation, std::uintptr_t begin, std::uintptr_t end,
-            hbfsim::LaunchGatePublishRange callback, void* argument) noexcept
-{
-    return current == owner && generation == kGeneration && callback && end > begin ? callback(argument) : -1;
-}
-int retire(std::uintptr_t owner, std::uint64_t generation, std::uintptr_t* token) noexcept
-{
-    if (current != owner || generation != kGeneration || cuCtxSynchronize() != CUDA_SUCCESS) return -1;
-    *token = owner;
-    return 0;
-}
-int invalidate(std::uintptr_t token) noexcept { return token == current ? (alias = 0, 0) : -1; }
-int finish(std::uintptr_t token) noexcept { return token == current ? (current = 0, 0) : -1; }
-int quarantine(std::uintptr_t) noexcept { return -1; }
-const hbfsim::LaunchGateApiV2 api{2, sizeof(hbfsim::LaunchGateApiV2), activate, publish, publish,
-                                  retire, invalidate, finish, quarantine};
 void need(bool ok, const char* what)
 {
     if (!ok) throw std::runtime_error(what);
 }
 }  // namespace
-extern "C" const void* hbfsim_launch_gate_get_api(std::uint32_t version) noexcept
-{
-    return version == 2 ? &api : nullptr;
-}
 
 int main(int argc, char** argv)
 {
@@ -108,8 +78,8 @@ int main(int argc, char** argv)
             ck(cuModuleGetGlobal(&at, &size, module, name), name);
             ck(cuMemcpyHtoD(at, &value, sizeof(value)), name);
         };
-        put("__hbfsim_control", alias);
-        put("__hbfsim_control_generation", kGeneration);
+        put("__hbfsim_control", test_gate::alias);
+        put("__hbfsim_control_generation", test_gate::generation);
         CUfunction kernel{};
         ck(cuModuleGetFunction(&kernel, module, unit == 64 ? "wide_read" : "merge_read"), "kernel");
         const unsigned grid = unit == 64 ? blocks / 4 : blocks;  // the same bytes
@@ -133,7 +103,7 @@ int main(int argc, char** argv)
         need(stats.requests_submitted == std::uint64_t{blocks} * launches * (kPage / unit), "request count");
         need(hbfsim_unregister(simulator, reinterpret_cast<void*>(data)) == HBFSIM_OK, "unregister");
         hbfsim_context_destroy(simulator);
-        need(current == 0, "the context did not retire");
+        need(test_gate::current == 0, "the context did not retire");
         const auto r = nlohmann::json::parse(std::ifstream(report / "comprehensive-report.json"));
         std::cout << r << std::endl;
         need(r["requests"] == stats.requests_submitted && r["request_bytes"] == unit, "report");

@@ -6,7 +6,7 @@
     {
       "public_path": "CONTRIBUTING.md",
       "bytes": 8789,
-      "sha256": "0105805d91ee75601867c91bd9dc2fbcd728654494ad618b3fee27aa0e0f9be7",
+      "sha256": "6906601ff5a9f69e43709867d7899835eefaf6e754139525e3e3424322672bad",
       "source_original_sha256": "6aaa0542b61693b9a5606e028df1f2f476856f804347ab2ceebcab536a3e563a",
       "kind": "path-normalized public derivative",
       "publication_update": {
@@ -414,8 +414,8 @@
     },
     {
       "public_path": "docs/build/cpu-build-and-tests.md",
-      "bytes": 6895,
-      "sha256": "8aa9736963b8f3b0d0f792d5573810ae29fce8914583f7d2e8cd6b6de19eca05",
+      "bytes": 7176,
+      "sha256": "8c905bcae16904ef0597a85c33bf2e3137a084d07dd55020f1bee8ebe9893bd5",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {
@@ -1419,8 +1419,8 @@
     },
     {
       "public_path": "docs/ref_article/README.md",
-      "bytes": 87752,
-      "sha256": "2608da9145013e5a8fb437687fc8524411f3a4e8510f7a0764a294192178174e",
+      "bytes": 96444,
+      "sha256": "5c9fc4e7c12d4a0642898ec79d93f871267a2178481582582e075ea9f2f87115",
       "source_original_sha256": "6ea80098f16eafbd6cc788b529a0ff71afc0e814e83faf1d7ab871c2472b5041",
       "kind": "path-normalized public derivative"
     },
@@ -1440,8 +1440,8 @@
     },
     {
       "public_path": "docs/reference/configuration-details.md",
-      "bytes": 20201,
-      "sha256": "3266af0bfe3dc0fe21e8a16210b315665139abf7e8aafdfd28134ba01b84fea9",
+      "bytes": 20578,
+      "sha256": "ebce1f1f0c8b085c9c1cc3e474af88ba66d9a6beb915fb41bf6e89974f1e331d",
       "source_original_sha256": null,
       "kind": "new public documentation",
       "publication_update": {

@@ -638,6 +638,19 @@ void check_row_labels()
             request.full_ptx = text;
             CHECK(count(entry_of(hbfsim::ptx::transform_ptx(request).output_ptx, "tile_kernel"), use) == 2);
         }
+        // The lifter writes some rows as a block with registers of its own. Without the row's
+        // label the wait for what the block uses still goes before the brace: the label that
+        // the code at the kernel's end jumps back to is not visible inside.
+        request.fast_wait_each_load = each;
+        request.full_ptx = replaced(kTile, "L_0050:\n", "L_0050:\n\t{ .reg .b32 packed_one;\n\tmov.b32 packed_one, 0x3f803f80;\n"
+                                                        "\tfma.rn.bf16x2 \t%r9, %r2, packed_one, %r6;\n\t}\n");
+        const auto output = hbfsim::ptx::transform_ptx(request).output_ptx;
+        const auto scoped = entry_of(output, "tile_kernel");
+        CHECK(scoped.find(use) < scoped.find("{ .reg .b32 packed_one;"));
+#if defined(HBFSIM_TEST_PTXAS)
+        std::ofstream("wait_row_scope.ptx") << output;
+        CHECK(std::system((std::string(HBFSIM_TEST_PTXAS) + " -arch=sm_120 wait_row_scope.ptx -o wait_row_scope.cubin").c_str()) == 0);
+#endif
     }
 }
 #endif

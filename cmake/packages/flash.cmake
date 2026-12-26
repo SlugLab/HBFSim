@@ -27,6 +27,11 @@ if(HBFSIM_ENABLE_MQSIM)
     add_test(NAME request_size COMMAND request_size_test)
     set_tests_properties(request_size PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+    add_executable(mqsim_schedule_test tests/integration/mqsim_schedule_test.cpp)
+    target_link_libraries(mqsim_schedule_test PRIVATE hbfsim_core)
+    add_test(NAME mqsim_schedule COMMAND mqsim_schedule_test)
+    set_tests_properties(mqsim_schedule PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
     # Reads of a device slower than the host, in real time against the daemon.
     add_executable(live_clock_test tests/integration/live_clock_test.cpp)
     target_link_libraries(live_clock_test PRIVATE hbfsim_core)

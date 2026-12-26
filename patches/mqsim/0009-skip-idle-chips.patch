@@ -1,0 +1,135 @@
+diff --git a/src/ssd/TSU_OutofOrder.cpp b/src/ssd/TSU_OutofOrder.cpp
+index aec3f58..f645a62 100644
+--- a/src/ssd/TSU_OutofOrder.cpp
++++ b/src/ssd/TSU_OutofOrder.cpp
+@@ -11,7 +11,8 @@ TSU_OutOfOrder::TSU_OutOfOrder(const sim_object_id_type &id, FTL *ftl, NVM_PHY_O
+ 							   bool EraseSuspensionEnabled, bool ProgramSuspensionEnabled)
+ 	: TSU_Base(id, ftl, NVMController, Flash_Scheduling_Type::OUT_OF_ORDER, ChannelCount, chip_no_per_channel, DieNoPerChip, PlaneNoPerDie,
+ 			   WriteReasonableSuspensionTimeForRead, EraseReasonableSuspensionTimeForRead, EraseReasonableSuspensionTimeForWrite,
+-			   EraseSuspensionEnabled, ProgramSuspensionEnabled)
++			   EraseSuspensionEnabled, ProgramSuspensionEnabled),
++	  waiting(ChannelCount, 0)
+ {
+ 	UserReadTRQueue = new Flash_Transaction_Queue *[channel_count];
+ 	UserWriteTRQueue = new Flash_Transaction_Queue *[channel_count];
+@@ -161,6 +162,7 @@ void TSU_OutOfOrder::Schedule()
+ 
+ 	for (std::list<NVM_Transaction_Flash *>::iterator it = transaction_receive_slots.begin(); it != transaction_receive_slots.end(); it++)
+ 	{
++		waiting[(*it)->Address.ChannelID]++;
+ 		switch ((*it)->Type)
+ 		{
+ 		case Transaction_Type::READ:
+@@ -214,7 +216,8 @@ void TSU_OutOfOrder::Schedule()
+ 
+ 	for (flash_channel_ID_type channelID = 0; channelID < channel_count; channelID++)
+ 	{
+-		if (_NVMController->Get_channel_status(channelID) == BusChannelStatus::IDLE)
++		//A turn around chips without transactions issues nothing and ends where it began
++		if (waiting[channelID] > 0 && _NVMController->Get_channel_status(channelID) == BusChannelStatus::IDLE)
+ 		{
+ 			for (unsigned int i = 0; i < chip_no_per_channel; i++)
+ 			{
+@@ -231,6 +234,21 @@ void TSU_OutOfOrder::Schedule()
+ 	}
+ }
+ 
++bool TSU_OutOfOrder::collection_first(NVM::FlashMemory::Flash_Chip *chip)
++{
++	return (GCReadTRQueue[chip->ChannelID][chip->ChipID].size() > 0 || GCWriteTRQueue[chip->ChannelID][chip->ChipID].size() > 0 || GCEraseTRQueue[chip->ChannelID][chip->ChipID].size() > 0) &&
++		   ftl->GC_and_WL_Unit->GC_is_in_urgent_mode(chip);
++}
++
++bool TSU_OutOfOrder::issue(Flash_Transaction_Queue *sourceQueue1, Flash_Transaction_Queue *sourceQueue2, Transaction_Type type, bool suspensionRequired)
++{
++	const flash_channel_ID_type channelID = sourceQueue1->front()->Address.ChannelID;
++	const size_t before = sourceQueue1->size() + (sourceQueue2 == NULL ? 0 : sourceQueue2->size());
++	const bool issued = issue_command_to_chip(sourceQueue1, sourceQueue2, type, suspensionRequired);
++	waiting[channelID] -= before - sourceQueue1->size() - (sourceQueue2 == NULL ? 0 : sourceQueue2->size());
++	return issued;
++}
++
+ bool TSU_OutOfOrder::service_read_transaction(NVM::FlashMemory::Flash_Chip *chip)
+ {
+ 	Flash_Transaction_Queue *sourceQueue1 = NULL, *sourceQueue2 = NULL;
+@@ -239,7 +257,7 @@ bool TSU_OutOfOrder::service_read_transaction(NVM::FlashMemory::Flash_Chip *chip
+ 	if (MappingReadTRQueue[chip->ChannelID][chip->ChipID].size() > 0)
+ 	{
+ 		sourceQueue1 = &MappingReadTRQueue[chip->ChannelID][chip->ChipID];
+-		if (ftl->GC_and_WL_Unit->GC_is_in_urgent_mode(chip) && GCReadTRQueue[chip->ChannelID][chip->ChipID].size() > 0)
++		if (collection_first(chip) && GCReadTRQueue[chip->ChannelID][chip->ChipID].size() > 0)
+ 		{
+ 			sourceQueue2 = &GCReadTRQueue[chip->ChannelID][chip->ChipID];
+ 		}
+@@ -248,7 +266,7 @@ bool TSU_OutOfOrder::service_read_transaction(NVM::FlashMemory::Flash_Chip *chip
+ 			sourceQueue2 = &UserReadTRQueue[chip->ChannelID][chip->ChipID];
+ 		}
+ 	}
+-	else if (ftl->GC_and_WL_Unit->GC_is_in_urgent_mode(chip))
++	else if (collection_first(chip))
+ 	{
+ 		//If flash transactions related to GC are prioritzed (non-preemptive execution mode of GC), then GC queues are checked first
+ 
+@@ -333,7 +351,7 @@ bool TSU_OutOfOrder::service_read_transaction(NVM::FlashMemory::Flash_Chip *chip
+ 		return false;
+ 	}
+ 
+-	issue_command_to_chip(sourceQueue1, sourceQueue2, Transaction_Type::READ, suspensionRequired);
++	issue(sourceQueue1, sourceQueue2, Transaction_Type::READ, suspensionRequired);
+ 
+ 	return true;
+ }
+@@ -343,7 +361,7 @@ bool TSU_OutOfOrder::service_write_transaction(NVM::FlashMemory::Flash_Chip *chi
+ 	Flash_Transaction_Queue *sourceQueue1 = NULL, *sourceQueue2 = NULL;
+ 
+ 	//If flash transactions related to GC are prioritzed (non-preemptive execution mode of GC), then GC queues are checked first
+-	if (ftl->GC_and_WL_Unit->GC_is_in_urgent_mode(chip))
++	if (collection_first(chip))
+ 	{
+ 		if (GCWriteTRQueue[chip->ChannelID][chip->ChipID].size() > 0)
+ 		{
+@@ -403,7 +421,7 @@ bool TSU_OutOfOrder::service_write_transaction(NVM::FlashMemory::Flash_Chip *chi
+ 		return false;
+ 	}
+ 
+-	issue_command_to_chip(sourceQueue1, sourceQueue2, Transaction_Type::WRITE, suspensionRequired);
++	issue(sourceQueue1, sourceQueue2, Transaction_Type::WRITE, suspensionRequired);
+ 
+ 	return true;
+ }
+@@ -421,7 +439,7 @@ bool TSU_OutOfOrder::service_erase_transaction(NVM::FlashMemory::Flash_Chip *chi
+ 		return false;
+ 	}
+ 
+-	issue_command_to_chip(source_queue, NULL, Transaction_Type::ERASE, false);
++	issue(source_queue, NULL, Transaction_Type::ERASE, false);
+ 
+ 	return true;
+ }
+diff --git a/src/ssd/TSU_OutofOrder.h b/src/ssd/TSU_OutofOrder.h
+index b8c4339..2c6c188 100644
+--- a/src/ssd/TSU_OutofOrder.h
++++ b/src/ssd/TSU_OutofOrder.h
+@@ -2,6 +2,7 @@
+ #define TSU_OUTOFORDER_H
+ 
+ #include <list>
++#include <vector>
+ #include "TSU_Base.h"
+ #include "NVM_Transaction_Flash.h"
+ #include "NVM_PHY_ONFI_NVDDR2.h"
+@@ -51,6 +52,14 @@ private:
+ 	Flash_Transaction_Queue **MappingReadTRQueue;
+ 	Flash_Transaction_Queue **MappingWriteTRQueue;
+ 
++	//Transactions in the queues of each channel
++	std::vector<size_t> waiting;
++
++	//GC_is_in_urgent_mode() counts the free blocks of every plane of the chip. Its answer orders the GC queues
++	//before or after those of the user, so it is only asked for when one of the GC queues holds something.
++	bool collection_first(NVM::FlashMemory::Flash_Chip *chip);
++	bool issue(Flash_Transaction_Queue *sourceQueue1, Flash_Transaction_Queue *sourceQueue2, Transaction_Type type, bool suspensionRequired);
++
+ 	bool service_read_transaction(NVM::FlashMemory::Flash_Chip *chip);
+ 	bool service_write_transaction(NVM::FlashMemory::Flash_Chip *chip);
+ 	bool service_erase_transaction(NVM::FlashMemory::Flash_Chip *chip);

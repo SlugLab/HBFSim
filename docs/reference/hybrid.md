@@ -104,7 +104,7 @@ export HBFSIM_COMPREHENSIVE_CLOCK=live     # "time_scale": 1
 MQSim now stays with the GPU's clock and the kernel time is the prediction. The daemon may run
 `HBFSIM_COMPREHENSIVE_LOOKAHEAD_NS` (default 20,000) ahead, so that a completion reaches the GPU
 before its time. A read that arrives in between keeps its full latency. The device must need
-longer per read than MQSim (about 10 us on a server core); otherwise use `scaled`.
+longer per read than MQSim (up to about 7 us on a server core); otherwise use `scaled`.
 
 ## What the ratio counts
 
